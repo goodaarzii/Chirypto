@@ -1,0 +1,689 @@
+# 11 — Full implementation roadmap
+
+This is the project execution plan. The phases are intentionally granular and generally follow their dependencies. Where an overlap is called out below, work may proceed in parallel without treating later milestones as complete.
+
+**Rule:** the coding agent receives one phase or a small vertical slice at a time. Do not give it the entire roadmap as one implementation request.
+
+## Roadmap overview
+
+| Phase | Name | Main outcome |
+|---|---|---|
+| 0 | Product and architecture decisions | Approved scope, ADRs, provider/legal gate |
+| 1 | Repository and toolchain foundation | Reproducible monorepo and developer commands |
+| 2 | Local infrastructure | Compose dependencies and health checks |
+| 3 | Contracts and CI foundation | OpenAPI, Protobuf, CI quality gates |
+| 4 | Go service foundations | Config, logging, lifecycle, health, telemetry |
+| 5 | Identity and application security | Auth/session foundations and authorization |
+| 6 | Market domain and provider adapter | Canonical assets and one provider fixture/adapter |
+| 7 | Ingestion pipeline | Scheduler, quota manager, normalization, outbox |
+| 8 | Market query API | Public REST market endpoints and history |
+| 9 | Realtime quotes | WSS gateway with bounded subscriptions |
+| 10 | Watchlists and preferences | User-owned synchronized state |
+| 11 | Alerts and notifications | Durable event-driven alert processing |
+| 12 | Web client | Responsive market intelligence experience |
+| 13 | Android and iOS clients | KMP mobile applications |
+| 14 | Security hardening | Threat-model controls and negative testing |
+| 15 | Observability and operations | Dashboards, SLOs, runbooks, recovery |
+| 16 | Containerization and Compose E2E | Every backend service runs as a container |
+| 17 | Kubernetes baseline | Local kind deployment with Helm |
+| 18 | Kubernetes hardening | Network, pod, RBAC and scaling policies |
+| 19 | CI/CD and release engineering | Build, scan, publish, deploy, rollback |
+| 20 | Performance and resilience | Load, soak, chaos/failure tests |
+| 21 | Release candidate | End-to-end acceptance and operational handover |
+| 22 | Future expansion | News, on-chain, order book/trades only after review |
+
+---
+
+## Phase 0 — Product and architecture decisions
+
+### Goal
+Remove ambiguity before code exists.
+
+### Tasks
+1. Confirm product name and repository/module path.
+2. Confirm initial data sources and whether use is personal/private or shared with other users.
+3. Complete provider license/terms review for display, attribution, caching, retention and redistribution.
+4. Select initial quote currency (USD first is a reasonable proposal; keep the model extensible).
+5. Select initial asset coverage and supported candle intervals.
+6. Define freshness labels and initial thresholds.
+7. Approve the four service boundaries and database ownership.
+8. Approve REST/gRPC/WebSocket/NATS communication.
+9. Create ADRs for service topology, persistence ownership, messaging, mobile approach and provider policy.
+10. Record non-functional targets and identify which are provisional.
+
+### Deliverables
+- Approved product scope.
+- Context diagram.
+- Service responsibility matrix.
+- Provider due-diligence record.
+- Initial data dictionary.
+- ADRs 0001–0006.
+
+### Exit criteria
+- No unresolved question about whether source data can be displayed to intended users.
+- Initial product and non-goals are accepted.
+- Service ownership and contracts are clear enough to scaffold.
+
+## Phase 1 — Repository and toolchain foundation
+
+### Goal
+Create a clean monorepo that works on the owner's Windows/PowerShell environment and in CI.
+
+### Tasks
+1. Create repository and `.gitignore`.
+2. Add `.editorconfig`.
+3. Add `AGENTS.md` and the approved documentation.
+4. Create root `go.mod` using the selected module path and current supported Go toolchain.
+5. Pin tool versions in a documented toolchain file or Taskfile/tool installer.
+6. Create `cmd/` entry-point placeholders for API, Market Data, Realtime Gateway and Alert Worker.
+7. Create `internal/platform/` package skeletons.
+8. Create bounded-context package skeletons without prematurely implementing domain logic.
+9. Add `Taskfile.yml` (or another cross-platform task runner) for common commands.
+10. Add `.env.example` containing variable names and placeholders only.
+11. Verify `.env`, local certificates, generated binaries and IDE files are ignored.
+12. Add a short `CONTRIBUTING.md` explaining branch and test workflow.
+13. Confirm `go test ./...` succeeds on the empty skeleton.
+14. Confirm `go build` produces all initial service binaries.
+
+### Suggested root structure
+
+```text
+chirypto/
+  AGENTS.md
+  README.md
+  go.mod
+  go.sum
+  Taskfile.yml
+  .gitignore
+  .editorconfig
+  .env.example
+
+  cmd/
+    api/
+    marketdata/
+    realtime/
+    alertworker/
+
+  internal/
+    app/
+      identity/
+      preferences/
+      watchlist/
+      alert/
+    market/
+      domain/
+      application/
+      ports/
+      adapters/
+    realtime/
+    alertworker/
+    platform/
+      config/
+      logging/
+      postgres/
+      redis/
+      nats/
+      grpc/
+      security/
+      observability/
+      httpserver/
+
+  api/
+    openapi/
+    proto/
+      marketdata/v1/
+
+  db/
+    migrations/
+      app/
+      market/
+      alert/
+    queries/
+      app/
+      market/
+      alert/
+
+  web/
+  mobile/
+
+  deploy/
+    compose/
+    kind/
+    k8s/
+  charts/
+    chirypto/
+
+  scripts/
+  docs/
+    02-system-architecture.md
+    06-security-architecture.md
+    08-kubernetes-and-infrastructure.md
+    11-implementation-roadmap.md
+```
+
+Do not create every directory with empty packages if it makes the repo noisy. Add packages when the relevant phase starts.
+
+### Exit criteria
+- Clean clone builds on Windows and CI.
+- No secrets in Git.
+- Agent rules and phase boundaries are in place.
+
+## Phase 2 — Local infrastructure
+
+### Goal
+Provide deterministic local dependencies.
+
+### Tasks
+1. Add Compose for PostgreSQL, Redis and NATS JetStream.
+2. Add named volumes and health checks.
+3. Keep service ports bound to localhost for local development.
+4. Add NATS JetStream config and local CLI instructions.
+5. Add database creation and separate service roles.
+6. Add a lightweight migration command.
+7. Add OTel Collector/Prometheus/Grafana profiles or a later optional Compose overlay.
+8. Add startup scripts that work in PowerShell.
+9. Document reset/clean-volume commands and make destructive commands explicit.
+10. Test service recovery after dependency restart.
+
+### Exit criteria
+- One documented command starts dependencies.
+- Health checks become healthy.
+- Developers can connect using TablePlus/psql and NATS CLI.
+- A clean volume can be initialized repeatably.
+
+## Phase 3 — Contracts and CI foundation
+
+### Goal
+Establish source-of-truth contracts before handlers and clients grow.
+
+### Tasks
+1. Add OpenAPI 3.1 skeleton with common error envelope.
+2. Add Protobuf `marketdata.v1` service skeleton.
+3. Add Buf configuration and lint/breaking checks.
+4. Define event envelope and initial subjects.
+5. Define WebSocket message schemas and state machine.
+6. Add CI workflow for Go format, vet, unit tests and build.
+7. Add SQLC generation check.
+8. Add Goose migration validation.
+9. Add `govulncheck` and dependency scanning.
+10. Add secret scanning.
+11. Cache Go modules safely in CI.
+12. Record build metadata/version.
+
+### Exit criteria
+- CI passes for an empty service skeleton.
+- Generated outputs are reproducible.
+- Breaking contract changes are detected.
+
+## Phase 4 — Go service foundations
+
+### Goal
+Every service starts, validates configuration, exposes health, logs consistently and shuts down safely.
+
+### Tasks
+1. Typed configuration loader with environment-specific defaults.
+2. Validate required settings at startup; fail fast with safe errors.
+3. No `log.Fatal` inside reusable `run` functions; return errors to `main`.
+4. Structured logs using `log/slog` or an approved logger.
+5. Common request ID and correlation ID middleware.
+6. HTTP server with read-header, read, write and idle timeouts.
+7. gRPC server with deadlines and graceful stop.
+8. DB connection pool configuration and health.
+9. Redis/NATS client constructors with bounded connect/reconnect.
+10. Startup, liveness and readiness probes.
+11. Signal handling and bounded graceful shutdown.
+12. OpenTelemetry resource identity and trace propagation.
+13. Consistent error mapping.
+14. Add tests for invalid config, shutdown and dependency failure.
+
+### Exit criteria
+- All service processes start and stop predictably.
+- Readiness reflects required dependencies.
+- No panics or process exits hidden inside library packages.
+
+## Phase 5 — Identity and application security
+
+### Goal
+Implement a secure baseline for user-owned data before watchlists and alerts.
+
+### Tasks
+1. Design user/session schema and migrations.
+2. Implement password hashing with a modern memory-hard algorithm and versioned parameters.
+3. Registration and login use cases.
+4. Short-lived access credential validation.
+5. Opaque refresh token issuance, hashed storage and rotation.
+6. Reuse detection and session-family revocation.
+7. Logout and per-device session revocation.
+8. User profile and preference endpoint.
+9. Authorization middleware and ownership helpers.
+10. Browser cookie/CSRF design; mobile bearer/session handling.
+11. Login/register rate limits and body-size bounds.
+12. Audit security-relevant actions.
+13. Add negative authorization tests.
+14. Threat-model password reset/email verification before adding them.
+
+### Exit criteria
+- Auth and refresh lifecycle tests pass.
+- Cross-user resource access tests fail safely.
+- Tokens are never logged or stored raw.
+- Web and mobile credential storage designs are documented.
+
+## Phase 6 — Market domain and provider adapter
+
+### Goal
+Create provider-neutral asset and quote models with one approved data source or fixture-backed adapter.
+
+### Tasks
+1. Define canonical asset, quote, candle and provider domain types.
+2. Define provider capability interface.
+3. Create market DB migrations.
+4. Create SQLC queries and repository ports.
+5. Create one provider adapter from an approved contract.
+6. Store provider-to-canonical asset mappings.
+7. Build fixture-based adapter tests.
+8. Implement decimal/timestamp parsing.
+9. Implement asset mapping review/unresolved state.
+10. Implement freshness classifier and quality checks.
+11. Document source attribution and provider usage in the provider matrix.
+12. Expose a development-only fixture provider for deterministic tests.
+
+### Exit criteria
+- The same canonical domain can accept provider fixtures and the approved live adapter.
+- Duplicate symbols do not merge assets.
+- Invalid data is rejected/quarantined with metrics.
+- No provider-specific model leaks into public API types.
+
+## Phase 7 — Ingestion pipeline
+
+### Goal
+Collect, normalize, persist and publish market data with quota control.
+
+### Tasks
+1. Provider-specific HTTP client with timeouts and response size limits.
+2. Central quota/rate budget.
+3. Bounded scheduler and job queue.
+4. Ensure only intended collector leader executes a scheduled poll.
+5. Batch and coalesce quote requests.
+6. Retry transient errors with jitter and Retry-After.
+7. Circuit breaker and provider health state.
+8. Ingest global overview and selected asset quotes.
+9. Persist latest quote snapshots transactionally.
+10. Persist outbox events in the same transaction.
+11. Outbox publisher to NATS JetStream.
+12. Deduplicate observations and reject older updates under source policy.
+13. Persist supported candles and backfill gaps.
+14. Add retention and cleanup jobs.
+15. Add ingestion metrics and provider dashboards.
+
+### Exit criteria
+- One provider can be polled within its approved budget.
+- Provider errors do not crash the collector.
+- Outbox events survive broker downtime.
+- Duplicate/out-of-order observations do not corrupt the latest snapshot.
+
+## Phase 8 — Market query API
+
+### Goal
+Expose useful market information through stable public REST endpoints.
+
+### Tasks
+1. Implement Market Data gRPC query server.
+2. Implement Public API gRPC client with deadlines.
+3. Add overview, asset listing, search and asset details.
+4. Add latest quote and source/freshness metadata.
+5. Add historical candle API with supported intervals/time range bounds.
+6. Add gainers/losers with documented windows and calculations.
+7. Add pagination and maximum page limits.
+8. Add Redis caching with cache key versioning and TTL.
+9. Add stale-cache behavior and explicit freshness.
+10. Add OpenAPI schema and contract tests.
+11. Add repository and handler integration tests.
+12. Add read API metrics and query plans for hot SQL.
+
+### Exit criteria
+- Web/mobile clients can browse the core market.
+- All responses have source and freshness where relevant.
+- Provider outages return documented degraded responses.
+
+## Phase 9 — Realtime quote gateway
+
+### Goal
+Deliver normal quote updates without pretending to provide tick-level trading feeds.
+
+### Tasks
+1. Build WSS server and handshake authentication.
+2. Origin allowlist for browser clients.
+3. Subscription and unsubscribe protocol.
+4. Validate canonical asset IDs and quote currencies.
+5. Enforce max subscriptions per connection/user.
+6. Add heartbeat, idle timeout and write deadlines.
+7. Add bounded outbound queues and slow-client disconnect.
+8. Consume quote events from NATS using per-gateway broadcast semantics.
+9. Add reconnect/re-authentication policy.
+10. Add client snapshot recovery requirements.
+11. Add WebSocket metrics and trace correlation.
+12. Add integration tests for duplicate events, slow client and gateway restart.
+
+### Exit criteria
+- Authenticated client can subscribe to a bounded asset list.
+- Quote updates carry source/freshness metadata.
+- Gateway memory remains bounded for slow clients.
+- Clients recover with REST snapshot after reconnect.
+
+## Phase 10 — Watchlists and preferences
+
+### Goal
+Create useful personalized market views.
+
+### Tasks
+1. Add watchlist and item migrations.
+2. Implement owner-scoped repositories.
+3. Create/rename/delete watchlists.
+4. Add/remove/reorder assets.
+5. Enforce list/item limits and uniqueness.
+6. Add preference endpoints (default quote currency, display preferences, notification choices).
+7. Add audit events as appropriate.
+8. Add integration tests for cross-user access.
+9. Add sync behavior across clients.
+
+### Exit criteria
+- Multiple clients see consistent watchlist state.
+- Authorization is enforced in API and data access.
+- Limits and duplicate behavior are deterministic.
+
+## Phase 11 — Alerts and notifications
+
+### Goal
+Implement durable event-driven price alert evaluation.
+
+### Tasks
+1. Define alert rule types and exact evaluation semantics.
+2. Add API-owned alert schema and CRUD endpoints.
+3. Write alert-rule change events through API outbox.
+4. Add Alert Worker projection schema.
+5. Consume alert-rule and market quote events durably.
+6. Implement consumer deduplication.
+7. Implement price-above/below evaluation.
+8. Implement percentage-change evaluation using supported reference data.
+9. Add cooldown and duplicate-trigger prevention.
+10. Persist trigger before attempting notification.
+11. Add notification outbox/delivery attempts.
+12. Add retry and dead-letter policy.
+13. Add push provider adapter (FCM/APNs) only after credentials and app setup.
+14. Add trigger history and notification state API.
+15. Add end-to-end tests for worker restart and duplicate events.
+
+### Exit criteria
+- An alert is triggered once per defined condition window despite duplicate delivery.
+- Worker restarts do not lose durable events.
+- Notification provider failure does not block market ingestion.
+- User can inspect trigger/delivery status.
+
+## Phase 12 — Web client
+
+### Sequencing note
+
+Begin the web client when roughly 60% of the planned API scope is implemented and the core contracts are stable enough to support real client work. This is a planning checkpoint, not a precise metric or a phase exit criterion; web and backend work can continue in parallel. Mobile remains a later phase.
+
+### Goal
+Deliver a polished responsive web market terminal.
+
+### Tasks
+1. Create React + TypeScript app.
+2. Establish lint, formatting, test and build tooling.
+3. Generate or hand-author typed API client from OpenAPI.
+4. Implement secure browser session flow.
+5. Market overview and asset table.
+6. Asset detail, chart and freshness display.
+7. Search, filters, sort and pagination.
+8. WebSocket quote subscription with reconnect/snapshot.
+9. Watchlists and preferences.
+10. Alert CRUD and trigger history.
+11. Loading, error, empty, offline and stale states.
+12. Accessibility and keyboard support.
+13. Browser security headers, CORS and CSRF integration tests.
+14. Playwright end-to-end tests.
+
+### Exit criteria
+- Core journeys work against the real backend.
+- Long-lived credentials are not stored in localStorage.
+- Market freshness/source is visible.
+- E2E tests cover important success and failure states.
+
+## Phase 13 — Android and iOS clients
+
+### Goal
+Build shared mobile capabilities with Kotlin Multiplatform and Compose Multiplatform while retaining native platform integration.
+
+### Tasks
+1. Create KMP project and validate Android build.
+2. Add iOS target and confirm Xcode/macOS build requirements.
+3. Define shared domain and API models.
+4. Add shared networking and serialization.
+5. Add secure token storage abstractions with Android/iOS implementations.
+6. Implement authentication/session refresh.
+7. Implement market overview and asset pages.
+8. Add chart presentation and data-gap handling.
+9. Add WebSocket client lifecycle and snapshot recovery.
+10. Add watchlists and preferences.
+11. Add alert management.
+12. Integrate FCM/APNs push when Phase 11 is ready.
+13. Add platform-specific lifecycle/background behavior.
+14. Add offline/stale UI states and accessibility.
+15. Add Android and iOS UI/integration tests.
+
+### Exit criteria
+- Android builds and runs independently.
+- iOS builds on a macOS/Xcode environment.
+- Secrets use platform secure storage.
+- Shared code has explicit platform boundaries.
+- Both platforms use the same API and event semantics.
+
+## Phase 14 — Security hardening
+
+### Goal
+Validate the threat model against the actual running application.
+
+### Tasks
+1. Run OWASP API risk review.
+2. Audit all owner-scoped endpoints.
+3. Review authentication/refresh lifecycle.
+4. Verify rate limits and resource budgets.
+5. Verify CORS/CSRF/Origin policies.
+6. Test request body and WebSocket size limits.
+7. Test provider outbound URL/redirect restrictions.
+8. Review database roles and grants.
+9. Review NATS authentication/subject ACLs/TLS.
+10. Scan secrets and repository history.
+11. Run dependency vulnerability scan.
+12. Scan container images and produce SBOM.
+13. Review log/trace redaction.
+14. Add security runbooks and credential rotation procedure.
+15. Record accepted risks and remediation tasks.
+
+### Exit criteria
+- No unresolved critical/high findings without explicit risk acceptance.
+- Negative authorization and abuse tests pass.
+- Secrets and service identities are scoped.
+- Security review is documented.
+
+## Phase 15 — Observability and operations
+
+### Goal
+Make the system operable, not just runnable.
+
+### Tasks
+1. Add OpenTelemetry traces to all service boundaries.
+2. Add metrics for API, providers, freshness, NATS, realtime and alerts.
+3. Add OpenTelemetry Collector.
+4. Add Prometheus scraping.
+5. Build Grafana dashboards.
+6. Define initial SLIs/SLOs and error budgets.
+7. Add actionable alerts.
+8. Create provider outage, quota and stale-data runbooks.
+9. Create DB/NATS/Redis outage runbooks.
+10. Create deployment rollback and credential rotation runbooks.
+11. Define RPO/RTO.
+12. Implement and test DB backups and restore.
+13. Test NATS stream recovery as appropriate.
+
+### Exit criteria
+- A developer can trace a request and event end-to-end.
+- Stale data and provider failures are visible.
+- Backup restore has been demonstrated.
+
+## Phase 16 — Containerization and Compose end-to-end
+
+### Goal
+Build every backend component as a safe, reproducible container.
+
+### Tasks
+1. Add multi-stage Dockerfiles.
+2. Run as non-root.
+3. Use minimal runtime image.
+4. Add health checks.
+5. Remove build tools from runtime.
+6. Add Compose services for all application components.
+7. Add startup dependency behavior without depending on Compose ordering alone.
+8. Add persistent local volumes.
+9. Add local secret/config handling.
+10. Run end-to-end scenario using only containers.
+11. Scan images and verify runtime user/filesystem.
+
+### Exit criteria
+- Clean checkout can build and run the complete backend via documented commands.
+- Containers run with least privilege.
+- App survives dependency restart according to documented behavior.
+
+## Phase 17 — Kubernetes baseline
+
+### Goal
+Run the backend on a local Kubernetes cluster.
+
+### Tasks
+1. Create `kind` cluster configuration.
+2. Build/load images.
+3. Create namespaces.
+4. Deploy PostgreSQL/Redis/NATS for local learning or connect approved external dependencies.
+5. Deploy Public API, Market Query, Collector, Realtime Gateway and Alert Worker.
+6. Add Services and Ingress.
+7. Configure ConfigMaps/secret references.
+8. Add startup/readiness/liveness probes.
+9. Add resources.
+10. Add Helm chart and environment values.
+11. Run smoke tests.
+12. Test pod restart and rolling update.
+
+### Exit criteria
+- All backend functions run on kind.
+- Ingress serves HTTPS/WSS in the documented local setup.
+- Workloads recover from ordinary pod restart.
+
+## Phase 18 — Kubernetes hardening
+
+### Goal
+Apply and verify cluster/application security controls.
+
+### Tasks
+1. Apply Pod Security Admission Restricted to app namespace.
+2. Add non-root security contexts.
+3. Drop capabilities, prevent privilege escalation, configure seccomp.
+4. Use read-only filesystems where possible.
+5. Create dedicated ServiceAccounts.
+6. Add least-privilege RBAC.
+7. Disable service account token mount where not needed.
+8. Add default-deny ingress/egress NetworkPolicies.
+9. Add explicit required network rules and DNS.
+10. Verify policy enforcement with a capable CNI.
+11. Add quotas/limits.
+12. Add HPA where metrics and workload justify.
+13. Add PDB for availability-critical workloads.
+14. Add graceful connection drain for realtime.
+15. Add image digest and registry scanning.
+16. Test denied traffic and privilege boundaries.
+
+### Exit criteria
+- Security policies are enforced, not merely present.
+- Workloads operate without privileged access.
+- Negative network and RBAC tests prove intended restrictions.
+
+## Phase 19 — CI/CD and release engineering
+
+### Goal
+Create a repeatable, auditable release path.
+
+### Tasks
+1. CI runs format, vet, unit/integration/contract tests.
+2. Generate SQLC and API/proto code and fail on drift.
+3. Run `govulncheck`, dependency and secret scans.
+4. Build multi-architecture images if needed.
+5. Generate SBOM.
+6. Scan images.
+7. Tag immutable versions and record commit/build metadata.
+8. Publish images to registry.
+9. Deploy to test environment.
+10. Run post-deploy smoke tests.
+11. Add manual approval for production-like environment.
+12. Deploy with Helm.
+13. Test rollback to previous image/chart.
+14. Keep credentials short-lived and scoped; use workload identity/OIDC where supported.
+
+### Exit criteria
+- Release artifact is traceable to a commit.
+- Failed tests block promotion.
+- Deployment and rollback are repeatable.
+- Secrets are not exposed in pipeline logs.
+
+## Phase 20 — Performance and resilience
+
+### Goal
+Prove behavior under realistic load and dependency failure.
+
+### Tasks
+1. Build load model from expected API usage and WebSocket connections.
+2. Benchmark cached API endpoints.
+3. Load-test asset search and candles.
+4. Soak-test WebSocket connections.
+5. Measure DB pool behavior.
+6. Test cache stampede and Redis outage.
+7. Test provider latency/429/5xx.
+8. Test NATS redelivery and consumer lag.
+9. Test worker scaling and duplicate delivery.
+10. Test rolling deployment with live WebSocket clients.
+11. Test graceful shutdown.
+12. Test backup restore and service recovery.
+13. Tune only measured bottlenecks.
+14. Record before/after results.
+
+### Exit criteria
+- No unbounded queue/goroutine/connection growth.
+- Capacity baseline and limitations documented.
+- Failure modes recover according to the design.
+
+## Phase 21 — Release candidate
+
+### Goal
+Demonstrate a coherent, secure, observable, reproducible application.
+
+### Checklist
+- product scope implemented;
+- provider use rights recorded;
+- mobile/web clients complete core journeys;
+- API and event contracts documented;
+- data freshness visible;
+- auth/session lifecycle tested;
+- cross-user authorization tests pass;
+- retries/idempotency/outbox tested;
+- provider outage and broker outage tested;
+- security scan reviewed;
+- Kubernetes policies verified;
+- dashboards and runbooks complete;
+- backup restore tested;
+- CI/CD release/rollback demonstrated;
+- known limitations and operational costs documented.
+
+## Phase 22 — Future expansion
+
+Only after the release candidate is stable: news aggregation; on-chain/DeFi analytics; additional providers; richer indicators; deeper exchange comparison; live trade streams; order-book depth; regional deployment; more advanced event replay and historical analytics.
+
+Each new source or capability requires a data model, licensing review, quota budget, threat-model review and observability plan.

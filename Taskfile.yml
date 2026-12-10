@@ -1,0 +1,133 @@
+version: '3.54.0'
+
+tasks:
+  fmt:
+    desc: Format all Go packages.
+    cmds:
+      - go fmt ./...
+
+  test:
+    desc: Run all Go tests.
+    cmds:
+      - go test ./...
+
+  vet:
+    desc: Run go vet for all Go packages.
+    cmds:
+      - go vet ./...
+
+  build:
+    desc: Build each service scaffold in the repository root.
+    cmds:
+      - go build -o chirypto-api.exe ./cmd/api
+      - go build -o chirypto-marketdata.exe ./cmd/marketdata
+      - go build -o chirypto-realtime.exe ./cmd/realtime
+      - go build -o chirypto-alertworker.exe ./cmd/alertworker
+
+  check:
+    desc: Format, vet, test, and build all Go packages.
+    cmds:
+      - task: fmt
+      - task: vet
+      - task: test
+      - task: build
+
+  app:run:
+    desc: Run the Public API scaffold (prints a message and exits).
+    cmds:
+      - go run ./cmd/api
+
+  marketdata:run:
+    desc: Run the Market Data scaffold (prints a message and exits).
+    cmds:
+      - go run ./cmd/marketdata
+
+  realtime:run:
+    desc: Run the Realtime Gateway scaffold (prints a message and exits).
+    cmds:
+      - go run ./cmd/realtime
+
+  alertworker:run:
+    desc: Run the Alert Worker scaffold (prints a message and exits).
+    cmds:
+      - go run ./cmd/alertworker
+
+  infra:validate:
+    desc: Validate the local Docker Compose configuration.
+    cmds:
+      - docker compose config --quiet
+
+  infra:up:
+    desc: Start local dependencies and wait for healthy status.
+    cmds:
+      - task: infra:validate
+      - docker compose up --detach --wait
+
+  infra:status:
+    desc: Show local dependency status and health.
+    cmds:
+      - docker compose ps
+
+  infra:logs:
+    desc: Follow local dependency logs.
+    cmds:
+      - docker compose logs --follow
+
+  infra:down:
+    desc: Stop local dependencies without deleting their data volumes.
+    cmds:
+      - docker compose down --remove-orphans
+
+  db:migrate:
+    desc: Apply available Goose migrations to each service database.
+    cmds:
+      - task: db:migrate:app
+      - task: db:migrate:market
+      - task: db:migrate:alert
+
+  db:migrate:app:
+    desc: Apply Public API database migrations.
+    dotenv: ['.env']
+    env:
+      GOOSE_DRIVER: postgres
+      GOOSE_DBSTRING: "postgres://chirypto_app:{{.CHIRYPTO_APP_DB_PASSWORD}}@localhost:5432/app_db?sslmode=disable"
+    cmds:
+      - go run github.com/pressly/goose/v3/cmd/goose@v3.28.0 -dir db/migrations/app up
+
+  db:migrate:market:
+    desc: Apply Market Data database migrations.
+    dotenv: ['.env']
+    env:
+      GOOSE_DRIVER: postgres
+      GOOSE_DBSTRING: "postgres://chirypto_market:{{.CHIRYPTO_MARKET_DB_PASSWORD}}@localhost:5432/market_db?sslmode=disable"
+    cmds:
+      - go run github.com/pressly/goose/v3/cmd/goose@v3.28.0 -dir db/migrations/market up
+
+  db:migrate:alert:
+    desc: Apply Alert Worker database migrations.
+    dotenv: ['.env']
+    env:
+      GOOSE_DRIVER: postgres
+      GOOSE_DBSTRING: "postgres://chirypto_alert:{{.CHIRYPTO_ALERT_DB_PASSWORD}}@localhost:5432/alert_db?sslmode=disable"
+    cmds:
+      - go run github.com/pressly/goose/v3/cmd/goose@v3.28.0 -dir db/migrations/alert up
+
+  run-api:
+    desc: Compatibility alias for app:run.
+    cmds:
+      - task: app:run
+
+  run-marketdata:
+    desc: Compatibility alias for marketdata:run.
+    cmds:
+      - task: marketdata:run
+
+  run-realtime:
+    desc: Compatibility alias for realtime:run.
+    cmds:
+      - task: realtime:run
+
+  run-alertworker:
+    desc: Compatibility alias for alertworker:run.
+    cmds:
+      - task: alertworker:run

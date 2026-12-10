@@ -1,0 +1,167 @@
+# 06 — Security architecture and threat model
+
+## 1. Security objectives
+
+- Preserve confidentiality of user data and secrets.
+- Prevent cross-user/resource access.
+- Preserve integrity of watchlists, alert rules and market-data records.
+- Protect service availability from abuse and accidental load.
+- Ensure provider credentials never reach clients.
+- Reduce blast radius through least privilege.
+- Make security-relevant activity observable.
+- Keep the product read-only and outside custody/trading scope.
+
+Use OWASP API Security Top 10 as a review baseline, not a claim of certification.
+
+## 2. Assets to protect
+
+- User password hashes and session records.
+- Access/refresh credentials.
+- Provider API keys.
+- Notification device tokens and push-provider credentials.
+- User preferences, watchlists and alert definitions.
+- Internal service credentials and NATS credentials.
+- Database backups and event streams.
+- Build artifacts, container images and signing identities.
+- Audit data and operational dashboards.
+
+## 3. Threat actors and trust boundaries
+
+Threat actors include unauthenticated internet clients, authenticated malicious users, compromised client devices, compromised dependencies, misconfigured services, malicious/buggy providers, and a compromised workload.
+
+Trust boundaries:
+1. Untrusted client to public edge.
+2. Public API to internal gRPC.
+3. Workload to PostgreSQL/Redis/NATS.
+4. Market Data to external provider.
+5. Alert Worker to push provider.
+6. Build pipeline to image registry and cluster.
+7. Operator to deployment/secret-management control plane.
+
+## 4. Authentication
+
+### Password-based identity
+- Use a modern password hashing algorithm such as Argon2id with parameters reviewed against current guidance and deployment hardware.
+- Store algorithm/version/parameters with the encoded hash so parameters can be upgraded.
+- Apply login and registration rate limiting.
+- Avoid account-enumeration responses where appropriate.
+- Use secure password reset/token workflow if password reset enters scope.
+- Require email verification only after an email delivery provider and abuse policy are defined.
+
+### Access and refresh lifecycle
+- Short-lived access token.
+- Opaque random refresh token; store only a cryptographic hash.
+- Rotate refresh token on every use.
+- Detect token reuse and revoke affected session/family.
+- Revoke on logout, explicit session deletion, password reset and relevant security events.
+- Include key ID and asymmetric signing-key rotation plan if JWT is used.
+- Validate issuer, audience, expiry, signature and permitted scopes.
+- Never log credential values.
+
+### Browser
+Prefer an HttpOnly, Secure, SameSite cookie-backed session or BFF approach. Avoid long-lived bearer tokens in `localStorage`. Add CSRF tokens/controls and strict Origin checking for state-changing requests.
+
+### Mobile
+Use Android Keystore-backed secure storage and iOS Keychain through an approved platform library. Do not place refresh tokens in ordinary preferences, logs, backups or analytics events.
+
+## 5. Authorization
+
+- Deny by default.
+- Enforce ownership for each user-owned object.
+- Include owner ID in repository predicates, not only in an earlier handler check.
+- Use RBAC for administrative functions.
+- Avoid trusting client-supplied role, user ID, organization ID or scope.
+- Separate user permissions from service-to-service identities.
+- Add negative tests for guessed IDs, cross-user watchlist access, alert access and device deletion.
+- Do not return different error details where doing so leaks another user's resource existence.
+
+## 6. API controls
+
+- HTTPS only outside local development.
+- Rate-limit by IP, user, route and sensitive operation as appropriate.
+- Apply body-size limits and strict content-type checks.
+- Bound pagination, query ranges, asset subscriptions and response sizes.
+- Set request/read/write/idle timeouts.
+- Validate path/query/body values.
+- Use CORS allowlists for browser clients; never wildcard credentialed origins.
+- Add security headers at the web edge.
+- Reject unsupported methods and content types.
+- Use idempotency keys for retryable writes.
+- Return stable error codes without stack traces.
+- Apply request deadlines and cancellation to downstream calls.
+
+## 7. Provider and SSRF considerations
+
+The initial product does not fetch arbitrary user-supplied URLs. Keep it that way.
+
+- Provider base URLs are configured by trusted deployment configuration, not user input.
+- Allowlist provider hosts where practical.
+- Restrict outbound network access from Market Data to required provider endpoints.
+- Validate redirects and DNS/IP resolution if HTTP clients follow redirects.
+- Protect against SSRF, DNS rebinding and redirects to internal/link-local/metadata addresses.
+- Never accept user-controlled proxy URLs, image URLs or callback URLs without a separate threat model and egress design.
+- Set outbound HTTP timeouts, response-size limits and concurrency caps.
+- Keep provider keys in secret management and redact them.
+
+## 8. Secrets and cryptography
+
+- Local `.env` is ignored and never committed.
+- `.env.example` contains placeholders only.
+- Production secrets are injected through a dedicated secret-management mechanism.
+- Rotate credentials and define ownership.
+- Encrypt traffic with TLS.
+- Encrypt backups and managed storage at rest using platform capabilities.
+- Hash refresh tokens and API keys with a suitable one-way construction; use constant-time comparisons where appropriate.
+- Use HMAC for webhook-like signature verification only if such feature is later approved; never reuse one secret across purposes.
+- Do not invent custom cryptography.
+- Define signing-key storage, key ID, rotation and emergency revocation.
+
+## 9. Database and messaging security
+
+- Separate DB roles per service.
+- API cannot write Market Data tables.
+- Market Data cannot read user credentials.
+- Alert Worker accesses only its owned database and broker subjects required for evaluation.
+- Redis uses authentication/ACLs and private networking.
+- NATS has authentication, authorization, TLS and subject-level permissions.
+- NATS clients do not use administrator credentials.
+- PostgreSQL, Redis and NATS are not public internet services.
+- Backup access is separate from application runtime credentials.
+
+## 10. Kubernetes security
+
+- Dedicated namespace(s) and service accounts.
+- Restricted Pod Security Admission where compatible.
+- Non-root, no privilege escalation, drop capabilities, seccomp RuntimeDefault.
+- Read-only root filesystem when compatible.
+- No hostPath/hostNetwork/hostPID unless a reviewed exception exists.
+- Resource requests and limits.
+- Default-deny ingress/egress NetworkPolicies with explicit DNS, ingress, DB, Redis, NATS and provider egress rules.
+- Verify CNI enforcement; a NetworkPolicy object alone is not proof that the cluster enforces policy.
+- Least-privilege RBAC and no wildcard verbs/resources without explicit justification.
+- Immutable image digests for release deployments.
+- Image/dependency scanning and SBOM.
+- Secrets not committed as plaintext manifests.
+- Admission controls and deployment review in later hardening phases.
+
+## 11. Logging, audit and privacy
+
+- Never log passwords, access tokens, refresh tokens, API keys, HMAC secrets or push tokens.
+- Use structured logs with correlation IDs and service identity.
+- Audit changes to credentials, sessions, watchlists, alert rules, administrative settings and provider configuration.
+- Redact or minimize personal data.
+- Avoid logging full market provider payloads by default; they may be large and may have retention restrictions.
+- Access to audit logs is limited and itself auditable.
+
+## 12. Security test cases
+
+Required negative cases include: missing/expired/invalid token; refresh-token replay; access to another user's resource; role escalation by changing request payload; request body too large; malformed JSON/invalid decimal/extreme time range; rate-limit bypass attempts; WebSocket Origin not allowed; too many subscriptions or oversized WebSocket messages; provider redirect to private IP; database account lacks another service's table permissions; NATS identity cannot publish/subscribe outside allowed subjects; container runs as non-root and cannot write to root filesystem; pod cannot reach disallowed namespace/service.
+
+## 13. Security review cadence
+
+- Review threat model before adding a new external integration or data flow.
+- Run dependency vulnerability checks in CI.
+- Scan container images before release.
+- Review permissions when a service gains a new database/broker/API capability.
+- Reassess provider terms and external dependency risk periodically.
+- Record accepted risks and mitigation owners in an issue or ADR.
