@@ -1,0 +1,46 @@
+openapi: 3.1.0
+info:
+  title: Chirypto Public API
+  version: 1.0.0
+  description: >-
+    Contract foundation only. No public API operations are implemented yet.
+jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
+servers:
+  - url: /api/v1
+paths: {}
+components:
+  schemas:
+    ErrorEnvelope:
+      type: object
+      additionalProperties: false
+      required:
+        - error
+      properties:
+        error:
+          $ref: '#/components/schemas/APIError'
+    APIError:
+      type: object
+      additionalProperties: false
+      required:
+        - code
+        - message
+        - request_id
+      properties:
+        code:
+          type: string
+          enum:
+            - BAD_REQUEST
+            - UNAUTHENTICATED
+            - FORBIDDEN
+            - NOT_FOUND
+            - CONFLICT
+            - RATE_LIMITED
+            - INTERNAL_ERROR
+        message:
+          type: string
+          description: Safe, client-facing description; never contains stack or infrastructure details.
+        request_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Opaque identifier for correlating the response with redacted server-side logs.

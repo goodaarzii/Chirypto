@@ -18,15 +18,17 @@ The design documents describe a Go monorepo with a versioned public REST API (`/
 
 ## Current status
 
-The repository has a Go toolchain foundation and is starting Phase 2 local infrastructure. `compose.yaml` defines PostgreSQL, Redis, and NATS JetStream with persistent volumes, localhost-only ports, authentication, and health checks. The four Go entry points remain scaffolds that print a message and exit; there is no functional API, worker, or provider integration yet. The roadmap is a guide; complete one reviewed milestone or vertical slice at a time, and do not silently mark future work as done.
+The Phase 2 local-infrastructure exit criteria have been verified on Windows with Docker Desktop: `task infra:up` starts PostgreSQL, Redis, and NATS healthy; `task infra:check` validates host-port database logins and role isolation, Redis authentication, and authenticated NATS JetStream access; and `task infra:acceptance` repeats clean initialization twice and verifies dependency restart recovery using isolated temporary volumes. The optional observability overlay remains deferred until services emit telemetry. The initial Phase 3 contract foundations are defined: the Public API has an error-envelope schema, Market Data has an internal Protobuf query contract, and event/WebSocket messages have versioned schemas. Phase 3 remains in progress; these are specifications only, and the Go entry points remain scaffolds with no functional API, worker, or provider integration.
 
 ## Running locally
 
-Install the tools described in [CONTRIBUTING.md](CONTRIBUTING.md). Copy `.env.example` to `.env` and replace each placeholder with a unique, URL-safe local value, then run `task infra:validate` and `task infra:up` from the repository root. The latter waits for PostgreSQL, Redis, and NATS health checks.
+Install the tools described in [CONTRIBUTING.md](CONTRIBUTING.md). Copy `.env.example` to `.env` and replace each placeholder with a unique, URL-safe local value, then run `task infra:validate`, `task infra:up`, and `task infra:check` from the repository root. The startup command waits for PostgreSQL, Redis, and NATS health checks; the check command verifies authentication and database isolation.
 
-`task app:run` (or `go run ./cmd/api`) still runs the Public API scaffold, prints a message, and exits; HTTP behavior is not implemented yet. Other scaffolds are available as `task marketdata:run`, `task realtime:run`, and `task alertworker:run`. Use `task infra:status`, `task infra:logs`, and `task infra:down` to inspect, troubleshoot, and stop local dependencies. `task infra:down` preserves data. To intentionally delete all local database, cache, and JetStream data, run `docker compose down --volumes --remove-orphans`.
+`task infra:acceptance` verifies repeatable clean initialization and restart recovery in a separate Compose project; it temporarily stops and then restores the normal stack if it was running, without deleting its volumes. `task app:run` (or `go run ./cmd/api`) still runs the Public API scaffold, prints a message, and exits; HTTP behavior is not implemented yet. Other scaffolds are available as `task marketdata:run`, `task realtime:run`, and `task alertworker:run`. Use `task infra:status`, `task infra:logs`, and `task infra:down` to inspect, troubleshoot, and stop local dependencies. `task infra:down` preserves data. To intentionally delete all local database, cache, and JetStream data, run `docker compose down --volumes --remove-orphans`.
 
-The initial PostgreSQL bootstrap creates separate `app_db`, `market_db`, and `alert_db` databases and service roles on the first initialization of its data volume. `task db:migrate` runs the pinned Goose CLI against each service database; migration folders are currently empty of SQL migrations, so no domain tables are created yet. To re-run the first-start bootstrap after changing credentials, remove the local volumes only with the destructive command above.
+The initial PostgreSQL bootstrap creates separate `app_db`, `market_db`, and `alert_db` databases and service roles on the first initialization of its data volume, and prevents each role from connecting to another service's database. `task db:migrate` runs the pinned Goose CLI against each service database when SQL migrations exist; it reports a successful skip while the migration folders are empty, so no domain tables are created yet. To re-run the first-start bootstrap after changing credentials, remove the local volumes only with the destructive command above.
+
+Run `task contracts:check` to lint the OpenAPI and Protobuf contracts, build a descriptor, and run JSON-schema sanity tests. The command requires Node.js `22.12+`/npm and downloads pinned CLI versions on first use. The generated `marketdata.binpb` file is ignored by Git. These contracts do not imply that routes, gRPC servers, event producers, or WebSocket handlers exist.
 
 ## Documentation
 
@@ -36,6 +38,8 @@ The initial PostgreSQL bootstrap creates separate `app_db`, `market_db`, and `al
 | [System architecture](docs/02-system-architecture.md) | Service responsibilities, communication, ownership, and resilience |
 | [Security architecture](docs/06-security-architecture.md) | Threat model, authentication, authorization, and security controls |
 | [Infrastructure](docs/08-kubernetes-and-infrastructure.md) | Local development, containers, Kubernetes, and deployment learning path |
+| [Event contracts](docs/event-contracts.md) | Event envelope, subjects, and delivery expectations |
+| [WebSocket protocol](docs/websocket-protocol.md) | Message schemas and connection lifecycle |
 | [Agent guidelines](AGENTS.md) | Engineering, security, testing, and scope rules for coding work |
 
 ## Data and provider caution

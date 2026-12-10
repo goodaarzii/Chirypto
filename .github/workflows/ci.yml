@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Go and contract checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: 1.27.5
+          cache-dependency-path: go.mod
+
+      - name: Verify Go formatting
+        run: test -z "$(gofmt -l $(git ls-files '*.go'))"
+
+      - name: Vet Go packages
+        run: go vet ./...
+
+      - name: Test Go packages
+        run: go test ./...
+
+      - name: Build service entry points
+        run: go build ./cmd/...
+
+      - name: Check Go dependencies for known vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+
+      - name: Set up Node.js for OpenAPI linting
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Lint OpenAPI contract
+        run: npx --yes @redocly/cli@2.81.0 lint --config .redocly.yaml api/openapi/openapi.yaml
+
+      - name: Lint Protobuf contract
+        run: go run github.com/bufbuild/buf/cmd/buf@v1.75.0 lint api/proto
+
+      - name: Build Protobuf descriptor
+        run: go run github.com/bufbuild/buf/cmd/buf@v1.75.0 build api/proto --as-file-descriptor-set --output "$RUNNER_TEMP/marketdata.binpb"
+
+      - name: Check Protobuf compatibility
+        if: github.event_name == 'pull_request'
+        run: go run github.com/bufbuild/buf/cmd/buf@v1.75.0 breaking api/proto --against '.git#branch=main,subdir=api/proto'
+
+  secret-scan:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Check out full history
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Scan for leaked secrets
+        uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

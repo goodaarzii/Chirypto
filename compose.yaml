@@ -1,0 +1,68 @@
+services:
+  postgres:
+    image: postgres:18.7-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_USER: chirypto_admin
+      POSTGRES_PASSWORD: ${CHIRYPTO_POSTGRES_ADMIN_PASSWORD:?Set CHIRYPTO_POSTGRES_ADMIN_PASSWORD in .env}
+      CHIRYPTO_APP_DB_PASSWORD: ${CHIRYPTO_APP_DB_PASSWORD:?Set CHIRYPTO_APP_DB_PASSWORD in .env}
+      CHIRYPTO_MARKET_DB_PASSWORD: ${CHIRYPTO_MARKET_DB_PASSWORD:?Set CHIRYPTO_MARKET_DB_PASSWORD in .env}
+      CHIRYPTO_ALERT_DB_PASSWORD: ${CHIRYPTO_ALERT_DB_PASSWORD:?Set CHIRYPTO_ALERT_DB_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready --username=\"$${POSTGRES_USER}\" --dbname=\"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  redis:
+    image: redis:8.10.3-alpine3.23
+    restart: unless-stopped
+    command:
+      - /bin/sh
+      - -ec
+      - 'exec redis-server --appendonly yes --requirepass "$${CHIRYPTO_REDIS_PASSWORD}"'
+    environment:
+      CHIRYPTO_REDIS_PASSWORD: ${CHIRYPTO_REDIS_PASSWORD:?Set CHIRYPTO_REDIS_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$${CHIRYPTO_REDIS_PASSWORD}\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
+  nats:
+    image: nats:2.15.3-alpine
+    restart: unless-stopped
+    command:
+      - /bin/sh
+      - -ec
+      - 'exec nats-server --jetstream --store_dir /data --http_port 8222 --user "$${CHIRYPTO_NATS_USER}" --pass "$${CHIRYPTO_NATS_PASSWORD}"'
+    environment:
+      CHIRYPTO_NATS_USER: ${CHIRYPTO_NATS_USER:?Set CHIRYPTO_NATS_USER in .env}
+      CHIRYPTO_NATS_PASSWORD: ${CHIRYPTO_NATS_PASSWORD:?Set CHIRYPTO_NATS_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:4222:4222"
+    volumes:
+      - nats_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null 'http://127.0.0.1:8222/healthz?js-enabled-only=true'"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
+volumes:
+  postgres_data:
+  redis_data:
+  nats_data:

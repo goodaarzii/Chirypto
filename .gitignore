@@ -17,6 +17,7 @@
 *.exe
 *.test
 *.out
+*.binpb
 coverage.*
 /dist/
 /bin/

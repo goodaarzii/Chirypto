@@ -1,0 +1,15 @@
+# Event contracts
+
+The common JSON Schema envelope is `api/events/v1/envelope.schema.json`. Each event carries a stable event ID, event type, schema version, occurrence time, producer, correlation ID, optional causation ID, and an event-specific payload. Producers must not include credentials, secrets, or unnecessary personal data in the envelope or payload.
+
+Initial NATS subjects follow the architecture document:
+
+- `market.quote.updated.v1`
+- `market.candle.closed.v1`
+- `market.provider.status_changed.v1`
+- `app.alert_rule.upserted.v1`
+- `app.alert_rule.deleted.v1`
+- `alert.triggered.v1`
+- `notification.delivery.updated.v1`
+
+These names and the shared envelope are contract scaffolding; event-specific payload schemas and producers/consumers are not implemented. JetStream delivery is at least once, not exactly once. Consumers must deduplicate by event identity and commit their side effect before acknowledging a durable message.

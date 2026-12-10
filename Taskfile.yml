@@ -32,6 +32,14 @@ tasks:
       - task: test
       - task: build
 
+  contracts:check:
+    desc: Lint API contracts, build the Protobuf descriptor, and check JSON schemas.
+    cmds:
+      - npx --yes @redocly/cli@2.81.0 lint --config .redocly.yaml api/openapi/openapi.yaml
+      - go run github.com/bufbuild/buf/cmd/buf@v1.75.0 lint api/proto
+      - go run github.com/bufbuild/buf/cmd/buf@v1.75.0 build api/proto --as-file-descriptor-set --output marketdata.binpb
+      - go test ./api/contracts
+
   app:run:
     desc: Run the Public API scaffold (prints a message and exits).
     cmds:
@@ -68,6 +76,22 @@ tasks:
     cmds:
       - docker compose ps
 
+  infra:check:
+    desc: Start dependencies and verify service database isolation and authenticated clients.
+    cmds:
+      - task: infra:up
+      - powershell -NoProfile -ExecutionPolicy Bypass -File scripts/infra-check-postgres.ps1
+      - docker compose exec -T postgres sh -ec 'if PGPASSWORD="$CHIRYPTO_APP_DB_PASSWORD" psql -h 127.0.0.1 -U chirypto_app -d market_db -w -c "SELECT 1;" >/dev/null 2>&1; then echo "Public API role unexpectedly connected to Market Data database"; exit 1; fi'
+      - docker compose exec -T postgres sh -ec 'if PGPASSWORD="$CHIRYPTO_MARKET_DB_PASSWORD" psql -h 127.0.0.1 -U chirypto_market -d alert_db -w -c "SELECT 1;" >/dev/null 2>&1; then echo "Market Data role unexpectedly connected to Alert Worker database"; exit 1; fi'
+      - docker compose exec -T postgres sh -ec 'if PGPASSWORD="$CHIRYPTO_ALERT_DB_PASSWORD" psql -h 127.0.0.1 -U chirypto_alert -d app_db -w -c "SELECT 1;" >/dev/null 2>&1; then echo "Alert Worker role unexpectedly connected to Public API database"; exit 1; fi'
+      - docker compose exec -T redis sh -ec 'REDISCLI_AUTH="$CHIRYPTO_REDIS_PASSWORD" redis-cli ping | grep -q PONG'
+      - powershell -NoProfile -ExecutionPolicy Bypass -File scripts/infra-check-nats.ps1
+
+  infra:acceptance:
+    desc: Verify clean-volume initialization twice and dependency restart recovery.
+    cmds:
+      - powershell -NoProfile -ExecutionPolicy Bypass -File scripts/infra-phase2-acceptance.ps1
+
   infra:logs:
     desc: Follow local dependency logs.
     cmds:
@@ -92,7 +116,7 @@ tasks:
       GOOSE_DRIVER: postgres
       GOOSE_DBSTRING: "postgres://chirypto_app:{{.CHIRYPTO_APP_DB_PASSWORD}}@localhost:5432/app_db?sslmode=disable"
     cmds:
-      - go run github.com/pressly/goose/v3/cmd/goose@v3.28.0 -dir db/migrations/app up
+      - go run ./cmd/dbmigrate db/migrations/app
 
   db:migrate:market:
     desc: Apply Market Data database migrations.
@@ -101,7 +125,7 @@ tasks:
       GOOSE_DRIVER: postgres
       GOOSE_DBSTRING: "postgres://chirypto_market:{{.CHIRYPTO_MARKET_DB_PASSWORD}}@localhost:5432/market_db?sslmode=disable"
     cmds:
-      - go run github.com/pressly/goose/v3/cmd/goose@v3.28.0 -dir db/migrations/market up
+      - go run ./cmd/dbmigrate db/migrations/market
 
   db:migrate:alert:
     desc: Apply Alert Worker database migrations.
@@ -110,7 +134,7 @@ tasks:
       GOOSE_DRIVER: postgres
       GOOSE_DBSTRING: "postgres://chirypto_alert:{{.CHIRYPTO_ALERT_DB_PASSWORD}}@localhost:5432/alert_db?sslmode=disable"
     cmds:
-      - go run github.com/pressly/goose/v3/cmd/goose@v3.28.0 -dir db/migrations/alert up
+      - go run ./cmd/dbmigrate db/migrations/alert
 
   run-api:
     desc: Compatibility alias for app:run.

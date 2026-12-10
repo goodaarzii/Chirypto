@@ -1,0 +1,140 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:chirypto:websocket-messages:v1",
+  "title": "Chirypto WebSocket messages",
+  "oneOf": [
+    { "$ref": "#/$defs/Subscribe" },
+    { "$ref": "#/$defs/Unsubscribe" },
+    { "$ref": "#/$defs/Ping" },
+    { "$ref": "#/$defs/Subscribed" },
+    { "$ref": "#/$defs/QuoteUpdate" },
+    { "$ref": "#/$defs/Error" },
+    { "$ref": "#/$defs/Pong" }
+  ],
+  "$defs": {
+    "Identifier": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "Subscribe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "request_id", "asset_ids", "quote_currency"],
+      "properties": {
+        "type": { "const": "subscribe" },
+        "request_id": { "$ref": "#/$defs/Identifier" },
+        "asset_ids": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/Identifier" }
+        },
+        "quote_currency": {
+          "type": "string",
+          "pattern": "^[A-Z0-9]{3,12}$"
+        }
+      }
+    },
+    "Unsubscribe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "request_id", "subscription_id"],
+      "properties": {
+        "type": { "const": "unsubscribe" },
+        "request_id": { "$ref": "#/$defs/Identifier" },
+        "subscription_id": { "$ref": "#/$defs/Identifier" }
+      }
+    },
+    "Ping": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "request_id"],
+      "properties": {
+        "type": { "const": "ping" },
+        "request_id": { "$ref": "#/$defs/Identifier" }
+      }
+    },
+    "Subscribed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "request_id", "subscription_id", "asset_ids", "quote_currency"],
+      "properties": {
+        "type": { "const": "subscribed" },
+        "request_id": { "$ref": "#/$defs/Identifier" },
+        "subscription_id": { "$ref": "#/$defs/Identifier" },
+        "asset_ids": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/Identifier" }
+        },
+        "quote_currency": {
+          "type": "string",
+          "pattern": "^[A-Z0-9]{3,12}$"
+        }
+      }
+    },
+    "QuoteUpdate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "asset_id",
+        "quote_currency",
+        "price",
+        "provider_id",
+        "event_time",
+        "received_at",
+        "processed_at",
+        "is_stale"
+      ],
+      "properties": {
+        "type": { "const": "quote_update" },
+        "asset_id": { "$ref": "#/$defs/Identifier" },
+        "quote_currency": {
+          "type": "string",
+          "pattern": "^[A-Z0-9]{3,12}$"
+        },
+        "price": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "description": "Non-negative decimal string; never a JSON floating-point value."
+        },
+        "provider_id": { "$ref": "#/$defs/Identifier" },
+        "event_time": { "type": "string", "format": "date-time" },
+        "received_at": { "type": "string", "format": "date-time" },
+        "processed_at": { "type": "string", "format": "date-time" },
+        "is_stale": { "type": "boolean" }
+      }
+    },
+    "Error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "code", "message"],
+      "properties": {
+        "type": { "const": "error" },
+        "request_id": { "$ref": "#/$defs/Identifier" },
+        "code": {
+          "type": "string",
+          "enum": ["INVALID_MESSAGE", "UNAUTHENTICATED", "FORBIDDEN", "RATE_LIMITED", "INTERNAL_ERROR"]
+        },
+        "message": {
+          "type": "string",
+          "description": "Safe client-facing description; never contains stack or infrastructure details."
+        }
+      }
+    },
+    "Pong": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "request_id"],
+      "properties": {
+        "type": { "const": "pong" },
+        "request_id": { "$ref": "#/$defs/Identifier" }
+      }
+    }
+  }
+}

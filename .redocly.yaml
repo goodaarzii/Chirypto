@@ -1,0 +1,6 @@
+extends:
+  - minimal
+
+rules:
+  # The shared error envelope is intentionally unused until API operations are added.
+  no-unused-components: off

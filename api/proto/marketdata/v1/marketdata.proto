@@ -1,0 +1,72 @@
+syntax = "proto3";
+
+package marketdata.v1;
+
+option go_package = "github.com/goodaarzii/Chirypto/api/proto/marketdata/v1;marketdatav1";
+
+import "google/protobuf/timestamp.proto";
+
+// MarketDataService exposes internal, read-only market queries to the Public API.
+service MarketDataService {
+  rpc GetQuote(GetQuoteRequest) returns (GetQuoteResponse);
+  rpc GetCandles(GetCandlesRequest) returns (GetCandlesResponse);
+}
+
+message GetQuoteRequest {
+  // Stable internal asset ID; a ticker symbol is not an asset identity.
+  string asset_id = 1;
+  string quote_currency = 2;
+}
+
+message GetQuoteResponse {
+  Quote quote = 1;
+}
+
+message Quote {
+  string asset_id = 1;
+  string quote_currency = 2;
+  // Decimal string to avoid floating-point rounding in market values.
+  string price = 3;
+  string provider_id = 4;
+  google.protobuf.Timestamp event_time = 5;
+  google.protobuf.Timestamp received_at = 6;
+  google.protobuf.Timestamp processed_at = 7;
+  bool is_stale = 8;
+}
+
+message GetCandlesRequest {
+  // Stable internal asset ID; a ticker symbol is not an asset identity.
+  string asset_id = 1;
+  string quote_currency = 2;
+  // Interval is a provider-independent interval identifier; supported values remain a product decision.
+  string interval = 3;
+  // Both bounds are required UTC instants, with start_time earlier than end_time.
+  google.protobuf.Timestamp start_time = 4;
+  google.protobuf.Timestamp end_time = 5;
+  // Zero requests the service default; all non-zero values are bounded by the service.
+  uint32 page_size = 6;
+  // Opaque continuation token returned by the service.
+  string page_token = 7;
+}
+
+message GetCandlesResponse {
+  repeated Candle candles = 1;
+  string next_page_token = 2;
+}
+
+message Candle {
+  string asset_id = 1;
+  string quote_currency = 2;
+  string interval = 3;
+  // OHLCV values are decimal strings, never binary floating-point values.
+  string open = 4;
+  string high = 5;
+  string low = 6;
+  string close = 7;
+  string volume = 8;
+  google.protobuf.Timestamp open_time = 9;
+  google.protobuf.Timestamp close_time = 10;
+  string provider_id = 11;
+  google.protobuf.Timestamp received_at = 12;
+  google.protobuf.Timestamp processed_at = 13;
+}
