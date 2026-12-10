@@ -1,0 +1,28 @@
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Local certificates and credentials
+*.key
+*.pem
+*.p12
+*.pfx
+*.crt
+*.cer
+/certs/
+/certificates/
+
+# Go build and test outputs
+*.exe
+*.test
+*.out
+coverage.*
+/dist/
+/bin/
+
+# IDE and operating system files
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
