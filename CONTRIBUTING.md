@@ -8,13 +8,18 @@
 - OpenAPI breaking-change checks use the pinned `oasdiff` CLI `v1.11.7` in CI; the workflow compares pull requests with their base commit.
 - `task infra:check` uses the pinned NATS CLI `v0.5.2` through `go run`; its PowerShell helper reads the resolved Compose credentials in memory and does not place them in command arguments or output.
 - Docker Desktop or a compatible Docker Engine with Docker Compose is required for local dependencies.
-- The service binaries do not add third-party Go modules. SQLC generation uses pinned `v1.30.0` when `sqlc.yaml` exists; Goose migration and validation commands use pinned `v3.28.0` when SQL migrations are available.
+- Runtime dependencies are kept to PostgreSQL (`pgx`), Redis (`go-redis`), NATS (`nats.go`), gRPC, and OpenTelemetry; each supports the Phase 4 service foundations. SQLC generation uses pinned `v1.30.0` when `sqlc.yaml` exists; Goose migration and validation commands use pinned `v3.28.0` when SQL migrations are available.
 
 ## Branch and change workflow
 
 Keep `main` for reviewed, buildable work. Create a short-lived branch such as `feature/<topic>` or `fix/<topic>`, make a focused change, and run `task check` before opening a pull request. Do not commit `.env` files, local certificates, credentials, or generated binaries.
 
 ## Developer commands
+Service entry points accept `CHIRYPTO_ENVIRONMENT` (`development`, `test`, or `production`; defaults to `development`), `CHIRYPTO_LOG_LEVEL` (`debug`, `info`, `warn`, or `error`; defaults to `debug` in development and `info` otherwise), and service-specific HTTP addresses (`CHIRYPTO_API_HTTP_ADDR`, `CHIRYPTO_MARKETDATA_HTTP_ADDR`, `CHIRYPTO_REALTIME_HTTP_ADDR`, or `CHIRYPTO_ALERTWORKER_HTTP_ADDR`). Outside production, HTTP addresses default to distinct loopback ports `8080`–`8083`; Market Data gRPC defaults to `127.0.0.1:9090`. Production must explicitly configure bind addresses and dependency URLs; PostgreSQL URLs require `sslmode=verify-full`, Redis requires `rediss://`, and NATS requires `tls://`.
+
+For local development, the `task *:run` commands load ignored `.env`. When direct URLs are not supplied, development URLs are assembled from the existing service database passwords (`CHIRYPTO_APP_DB_PASSWORD`, `CHIRYPTO_MARKET_DB_PASSWORD`, `CHIRYPTO_ALERT_DB_PASSWORD`), `CHIRYPTO_REDIS_PASSWORD`, and `CHIRYPTO_NATS_USER`/`CHIRYPTO_NATS_PASSWORD`, targeting the Compose ports on `127.0.0.1`. Direct URLs can override those defaults: `CHIRYPTO_API_DATABASE_URL`, `CHIRYPTO_MARKETDATA_DATABASE_URL`, `CHIRYPTO_ALERTWORKER_DATABASE_URL`, `CHIRYPTO_REDIS_URL`, and `CHIRYPTO_NATS_URL`. API uses PostgreSQL, Redis, and NATS; Market Data uses those dependencies and gRPC; Realtime uses NATS; Alert Worker uses PostgreSQL and NATS. Configured dependencies must connect during startup with bounded timeouts, then readiness rechecks them. In development, if a dependency URL is omitted, the process can start but `/health/ready` returns `503` until a required check is configured. Production must set all dependency URLs required by that service and `CHIRYPTO_MARKETDATA_GRPC_ADDR` for Market Data. Errors and logs do not include connection credentials.
+
+All services expose `GET /health/startup`, `GET /health/live`, and `GET /health/ready`; liveness is independent of dependency outages. Every service runtime uses JSON `slog`, generates request IDs, validates/propagates correlation IDs, and propagates OpenTelemetry trace context. Service shutdown is bounded and graceful on interrupt or termination; Market Data also exposes the standard gRPC health service with bounded RPC deadlines. The `--version` option does not load runtime configuration.
 
 Run these from the repository root in PowerShell or another shell. Before starting dependencies, copy `.env.example` to `.env` and replace every placeholder with a unique, URL-safe local value.
 
@@ -27,7 +32,7 @@ Run these from the repository root in PowerShell or another shell. Before starti
 | `task check` | Run formatting, vet, tests, and builds |
 | `task contracts:check` | Lint API contracts, verify reproducible Protobuf descriptor generation, and check JSON schemas |
 | `task db:contracts:check` | Verify SQLC output and Goose migrations when their source files exist |
-| `task app:run` | Run the Public API scaffold; it prints a message and exits |
+| `task app:run` | Run the Public API runtime and health endpoints until interrupted |
 | `task infra:validate` | Validate Compose configuration and required local settings |
 | `task infra:up` | Start PostgreSQL, Redis, and NATS and wait for health checks |
 | `task infra:check` | Verify host-port PostgreSQL role logins and isolation, Redis auth, and authenticated NATS JetStream access |
@@ -37,6 +42,6 @@ Run these from the repository root in PowerShell or another shell. Before starti
 | `task infra:down` | Stop dependencies while preserving data volumes |
 | `task db:migrate` | Apply Goose migrations, or report a no-op while all migration directories are empty |
 
-The other service scaffolds run as `task marketdata:run`, `task realtime:run`, and `task alertworker:run`. Legacy `task run-api` and `task run-*` aliases remain available. No database schema migrations exist yet. To intentionally remove all local database, Redis, and JetStream data, run `docker compose down --volumes --remove-orphans`; the normal `task infra:down` command does not delete volumes.
+The other runtimes run as `task marketdata:run`, `task realtime:run`, and `task alertworker:run`. Legacy `task run-api` and `task run-*` aliases remain available. These are service platform shells; product API routes, provider integrations, domain workers, and database schemas are not implemented yet. To intentionally remove all local database, Redis, and JetStream data, run `docker compose down --volumes --remove-orphans`; the normal `task infra:down` command does not delete volumes.
 
 GitHub Actions runs Go formatting, vet, tests, builds with version/commit metadata, `govulncheck`, OpenAPI lint and breaking checks, Protobuf lint/build/reproducibility/breaking checks, SQLC generation and Goose migration validation when configured, and Gitleaks. The SQL checks explicitly skip while `sqlc.yaml`, SQL queries, and migrations are absent; do not add placeholder domain schema merely to make those checks run.

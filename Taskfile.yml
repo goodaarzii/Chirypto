@@ -50,22 +50,26 @@ tasks:
       - powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-sql-contracts.ps1
 
   app:run:
-    desc: Run the Public API scaffold (prints a message and exits).
+    desc: Run the Public API runtime and health endpoints until interrupted.
+    dotenv: ['.env']
     cmds:
       - go run ./cmd/api
 
   marketdata:run:
-    desc: Run the Market Data scaffold (prints a message and exits).
+    desc: Run the Market Data HTTP and gRPC runtime until interrupted.
+    dotenv: ['.env']
     cmds:
       - go run ./cmd/marketdata
 
   realtime:run:
-    desc: Run the Realtime Gateway scaffold (prints a message and exits).
+    desc: Run the Realtime Gateway runtime and health endpoints until interrupted.
+    dotenv: ['.env']
     cmds:
       - go run ./cmd/realtime
 
   alertworker:run:
-    desc: Run the Alert Worker scaffold (prints a message and exits).
+    desc: Run the Alert Worker runtime and health endpoints until interrupted.
+    dotenv: ['.env']
     cmds:
       - go run ./cmd/alertworker
 

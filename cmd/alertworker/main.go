@@ -1,10 +1,16 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/goodaarzii/Chirypto/internal/platform/buildinfo"
+	"github.com/goodaarzii/Chirypto/internal/platform/config"
+	"github.com/goodaarzii/Chirypto/internal/platform/runtime"
 )
 
 func main() {
@@ -13,5 +19,14 @@ func main() {
 		return
 	}
 
-	fmt.Println("Chirypto Alert Worker scaffold: runtime behavior is not implemented yet.")
+	if err := run(); err != nil {
+		slog.New(slog.NewJSONHandler(os.Stderr, nil)).Error("service stopped", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runtime.Run(ctx, config.AlertWorker)
 }
