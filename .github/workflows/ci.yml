@@ -35,7 +35,7 @@ jobs:
         run: go test ./...
 
       - name: Build service entry points
-        run: go build ./cmd/...
+        run: go build -ldflags "-X github.com/goodaarzii/Chirypto/internal/platform/buildinfo.Version=${GITHUB_REF_NAME} -X github.com/goodaarzii/Chirypto/internal/platform/buildinfo.Commit=${GITHUB_SHA}" ./cmd/...
 
       - name: Check Go dependencies for known vulnerabilities
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
@@ -43,7 +43,7 @@ jobs:
       - name: Set up Node.js for OpenAPI linting
         uses: actions/setup-node@v6
         with:
-          node-version: 22
+          node-version: 22.12.0
 
       - name: Lint OpenAPI contract
         run: npx --yes @redocly/cli@2.81.0 lint --config .redocly.yaml api/openapi/openapi.yaml
@@ -51,12 +51,21 @@ jobs:
       - name: Lint Protobuf contract
         run: go run github.com/bufbuild/buf/cmd/buf@v1.75.0 lint api/proto
 
-      - name: Build Protobuf descriptor
-        run: go run github.com/bufbuild/buf/cmd/buf@v1.75.0 build api/proto --as-file-descriptor-set --output "$RUNNER_TEMP/marketdata.binpb"
+      - name: Check Protobuf descriptor reproducibility
+        shell: pwsh
+        run: ./scripts/check-protobuf-reproducibility.ps1
+
+      - name: Check SQLC generation and Goose migrations
+        shell: pwsh
+        run: ./scripts/check-sql-contracts.ps1
+
+      - name: Check OpenAPI compatibility
+        if: github.event_name == 'pull_request'
+        run: go run github.com/oasdiff/oasdiff@v1.11.7 breaking '${{ github.event.pull_request.base.sha }}:api/openapi/openapi.yaml' api/openapi/openapi.yaml --fail-on ERR
 
       - name: Check Protobuf compatibility
         if: github.event_name == 'pull_request'
-        run: go run github.com/bufbuild/buf/cmd/buf@v1.75.0 breaking api/proto --against '.git#branch=main,subdir=api/proto'
+        run: go run github.com/bufbuild/buf/cmd/buf@v1.75.0 breaking api/proto --against '.git#branch=${{ github.event.pull_request.base.ref }},subdir=api/proto'
 
   secret-scan:
     name: Secret scan

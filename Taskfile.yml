@@ -1,5 +1,9 @@
 version: '3.54.0'
 
+vars:
+  BUILD_VERSION: '{{default "dev" .VERSION}}'
+  BUILD_COMMIT: '{{default "unknown" .COMMIT}}'
+
 tasks:
   fmt:
     desc: Format all Go packages.
@@ -17,12 +21,12 @@ tasks:
       - go vet ./...
 
   build:
-    desc: Build each service scaffold in the repository root.
+    desc: Build each service scaffold with version and commit metadata.
     cmds:
-      - go build -o chirypto-api.exe ./cmd/api
-      - go build -o chirypto-marketdata.exe ./cmd/marketdata
-      - go build -o chirypto-realtime.exe ./cmd/realtime
-      - go build -o chirypto-alertworker.exe ./cmd/alertworker
+      - go build -ldflags "-X github.com/goodaarzii/Chirypto/internal/platform/buildinfo.Version={{.BUILD_VERSION}} -X github.com/goodaarzii/Chirypto/internal/platform/buildinfo.Commit={{.BUILD_COMMIT}}" -o chirypto-api.exe ./cmd/api
+      - go build -ldflags "-X github.com/goodaarzii/Chirypto/internal/platform/buildinfo.Version={{.BUILD_VERSION}} -X github.com/goodaarzii/Chirypto/internal/platform/buildinfo.Commit={{.BUILD_COMMIT}}" -o chirypto-marketdata.exe ./cmd/marketdata
+      - go build -ldflags "-X github.com/goodaarzii/Chirypto/internal/platform/buildinfo.Version={{.BUILD_VERSION}} -X github.com/goodaarzii/Chirypto/internal/platform/buildinfo.Commit={{.BUILD_COMMIT}}" -o chirypto-realtime.exe ./cmd/realtime
+      - go build -ldflags "-X github.com/goodaarzii/Chirypto/internal/platform/buildinfo.Version={{.BUILD_VERSION}} -X github.com/goodaarzii/Chirypto/internal/platform/buildinfo.Commit={{.BUILD_COMMIT}}" -o chirypto-alertworker.exe ./cmd/alertworker
 
   check:
     desc: Format, vet, test, and build all Go packages.
@@ -33,12 +37,17 @@ tasks:
       - task: build
 
   contracts:check:
-    desc: Lint API contracts, build the Protobuf descriptor, and check JSON schemas.
+    desc: Lint API contracts, verify reproducible Protobuf output, and check JSON schemas.
     cmds:
       - npx --yes @redocly/cli@2.81.0 lint --config .redocly.yaml api/openapi/openapi.yaml
       - go run github.com/bufbuild/buf/cmd/buf@v1.75.0 lint api/proto
-      - go run github.com/bufbuild/buf/cmd/buf@v1.75.0 build api/proto --as-file-descriptor-set --output marketdata.binpb
+      - powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-protobuf-reproducibility.ps1
       - go test ./api/contracts
+
+  db:contracts:check:
+    desc: Check SQLC output and validate Goose migrations when sources exist.
+    cmds:
+      - powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-sql-contracts.ps1
 
   app:run:
     desc: Run the Public API scaffold (prints a message and exits).
