@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
+	appidentity "github.com/goodaarzii/Chirypto/internal/app/identity"
+	"github.com/goodaarzii/Chirypto/internal/app/identity/password"
+	"github.com/goodaarzii/Chirypto/internal/platform/authjwt"
 	"github.com/goodaarzii/Chirypto/internal/platform/config"
 	"github.com/goodaarzii/Chirypto/internal/platform/grpcserver"
 	"github.com/goodaarzii/Chirypto/internal/platform/health"
@@ -16,8 +20,11 @@ import (
 	"github.com/goodaarzii/Chirypto/internal/platform/logging"
 	"github.com/goodaarzii/Chirypto/internal/platform/messaging"
 	"github.com/goodaarzii/Chirypto/internal/platform/postgres"
+	"github.com/goodaarzii/Chirypto/internal/platform/postgres/identityrepo"
 	"github.com/goodaarzii/Chirypto/internal/platform/rediscache"
+	"github.com/goodaarzii/Chirypto/internal/platform/refreshtoken"
 	"github.com/goodaarzii/Chirypto/internal/platform/telemetry"
+	"github.com/goodaarzii/Chirypto/internal/transport/httpapi"
 )
 
 func Run(ctx context.Context, service config.Service) (runErr error) {
@@ -42,6 +49,8 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 
 	checks := make([]health.Check, 0, 3)
 	closers := make([]func() error, 0, 3)
+	var identityRepository appidentity.Repository
+	var rateLimiter httpapi.RateLimiter
 	defer func() {
 		for i := len(closers) - 1; i >= 0; i-- {
 			if err := closers[i](); err != nil {
@@ -60,6 +69,12 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 			return nil
 		})
 		checks = append(checks, health.Check{Name: "postgresql", Run: pool.Ping})
+		if service == config.API {
+			identityRepository, err = identityrepo.New(pool)
+			if err != nil {
+				return fmt.Errorf("initialize identity repository: %w", err)
+			}
+		}
 	} else if service != config.Realtime {
 		checks = append(checks, unconfiguredDependencyCheck("postgresql"))
 	}
@@ -70,6 +85,9 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 		}
 		closers = append(closers, client.Close)
 		checks = append(checks, health.Check{Name: "redis", Run: client.Check})
+		if service == config.API {
+			rateLimiter = client
+		}
 	} else if service == config.API || service == config.MarketData {
 		checks = append(checks, unconfiguredDependencyCheck("redis"))
 	}
@@ -84,10 +102,52 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 		checks = append(checks, unconfiguredDependencyCheck("nats"))
 	}
 
-	handler := otelhttp.NewHandler(
-		httpmiddleware.Middleware(logger, health.NewHandler(logger, checks...)),
-		"http.server",
-	)
+	router := http.NewServeMux()
+	router.Handle("/health/", health.NewHandler(logger, checks...))
+	if service == config.API {
+		var authService httpapi.AuthService
+		if identityRepository != nil {
+			var accessTokens appidentity.AccessTokens
+			if len(cfg.AuthJWT.SigningKey) > 0 {
+				manager, err := authjwt.New(cfg.AuthJWT.ActiveKeyID, cfg.AuthJWT.SigningKey, cfg.AuthJWT.VerificationKeys)
+				if err != nil {
+					return fmt.Errorf("initialize JWT manager: %w", err)
+				}
+				accessTokens = manager
+			} else {
+				manager, err := authjwt.NewEphemeral()
+				if err != nil {
+					return err
+				}
+				accessTokens = manager
+			}
+			var refreshDeriver appidentity.RefreshTokenDeriver
+			if len(cfg.RefreshTokenKeys.Keys) > 0 {
+				deriver, err := refreshtoken.New(cfg.RefreshTokenKeys.ActiveKeyID, cfg.RefreshTokenKeys.Keys)
+				if err != nil {
+					return fmt.Errorf("initialize refresh-token derivation keys: %w", err)
+				}
+				refreshDeriver = deriver
+			} else {
+				deriver, err := refreshtoken.NewEphemeral()
+				if err != nil {
+					return err
+				}
+				refreshDeriver = deriver
+			}
+			hasher, err := password.New(password.DefaultParameters())
+			if err != nil {
+				return fmt.Errorf("initialize password hasher: %w", err)
+			}
+			service, err := appidentity.NewService(identityRepository, hasher, accessTokens, refreshDeriver, time.Now)
+			if err != nil {
+				return fmt.Errorf("initialize identity service: %w", err)
+			}
+			authService = service
+		}
+		httpapi.NewAuthHandler(authService, rateLimiter).RegisterRoutes(router)
+	}
+	handler := otelhttp.NewHandler(httpmiddleware.Middleware(logger, router), "http.server")
 	servers := []func(context.Context) error{
 		func(serverCtx context.Context) error {
 			return httpserver.Run(serverCtx, cfg.HTTPAddress, handler, logger)

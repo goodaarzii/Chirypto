@@ -50,9 +50,9 @@ Trust boundaries:
 
 ### Access and refresh lifecycle
 - Short-lived access token.
-- Opaque random refresh token; store only a cryptographic hash.
-- Rotate refresh token on every use.
-- Detect token reuse and revoke affected session/family.
+- Opaque refresh token; generate the initial token with cryptographically secure randomness and store only a cryptographic hash.
+- Rotate refresh token on every use. The Public API uses a UUID v4 idempotency key and the ADR 0002 HMAC-SHA-256 derivation for retry-safe successors; persist only the successor hash, idempotency-key hash, and derivation-key ID.
+- Recover a matching retry only while its successor remains unconsumed; a different key or later replay revokes the affected session/family.
 - Revoke on logout, explicit session deletion, password reset and relevant security events.
 - Include key ID and asymmetric signing-key rotation plan if JWT is used.
 - Validate issuer, audience, expiry, signature and permitted scopes.
@@ -112,7 +112,7 @@ The initial product does not fetch arbitrary user-supplied URLs. Keep it that wa
 - Encrypt traffic with TLS.
 - Encrypt backups and managed storage at rest using platform capabilities.
 - Hash refresh tokens and API keys with a suitable one-way construction; use constant-time comparisons where appropriate.
-- Use HMAC for webhook-like signature verification only if such feature is later approved; never reuse one secret across purposes.
+- Use HMAC-SHA-256 for refresh-token successor derivation only as recorded in ADR 0002; use a separate key per cryptographic purpose. Webhook signature verification still requires separate approval.
 - Do not invent custom cryptography.
 - Define signing-key storage, key ID, rotation and emergency revocation.
 

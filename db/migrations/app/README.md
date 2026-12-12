@@ -1,3 +1,3 @@
 # Public API database migrations
 
-Goose migrations for the Public API-owned `app_db` belong here. No application schema has been introduced yet.
+Goose migrations for the Public API-owned `app_db` belong here. The identity migrations create users, sessions, hash-only refresh-token history, and metadata for retry-safe rotation; see [ADR 0001](../../../docs/decisions/0001-user-and-session-storage.md) and [ADR 0002](../../../docs/decisions/0002-password-authentication-and-refresh-idempotency.md) for schema/security decisions and rollback cautions. Authentication setup and limitations are documented in [authentication.md](../../../docs/authentication.md).

@@ -12,13 +12,16 @@ import (
 type Code string
 
 const (
-	BadRequest      Code = "BAD_REQUEST"
-	Unauthenticated Code = "UNAUTHENTICATED"
-	Forbidden       Code = "FORBIDDEN"
-	NotFound        Code = "NOT_FOUND"
-	Conflict        Code = "CONFLICT"
-	RateLimited     Code = "RATE_LIMITED"
-	InternalError   Code = "INTERNAL_ERROR"
+	BadRequest         Code = "BAD_REQUEST"
+	Unauthenticated    Code = "UNAUTHENTICATED"
+	Forbidden          Code = "FORBIDDEN"
+	NotFound           Code = "NOT_FOUND"
+	Conflict           Code = "CONFLICT"
+	RateLimited        Code = "RATE_LIMITED"
+	MethodNotAllowed   Code = "METHOD_NOT_ALLOWED"
+	ServiceUnavailable Code = "SERVICE_UNAVAILABLE"
+	PayloadTooLarge    Code = "PAYLOAD_TOO_LARGE"
+	InternalError      Code = "INTERNAL_ERROR"
 )
 
 type fault struct {
@@ -97,6 +100,12 @@ func publicDetails(code Code) (status int, message string, ok bool) {
 		return http.StatusConflict, "request conflicts with current state", true
 	case RateLimited:
 		return http.StatusTooManyRequests, "too many requests", true
+	case MethodNotAllowed:
+		return http.StatusMethodNotAllowed, "method not allowed", true
+	case ServiceUnavailable:
+		return http.StatusServiceUnavailable, "service temporarily unavailable", true
+	case PayloadTooLarge:
+		return http.StatusRequestEntityTooLarge, "request body is too large", true
 	case InternalError:
 		return http.StatusInternalServerError, "internal server error", true
 	default:

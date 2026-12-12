@@ -1,0 +1,332 @@
+package identityrepo
+
+import (
+	"context"
+	"crypto/subtle"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/goodaarzii/Chirypto/internal/app/identity"
+	"github.com/goodaarzii/Chirypto/internal/platform/postgres/dbgen"
+)
+
+type Repository struct {
+	pool *pgxpool.Pool
+}
+
+func New(pool *pgxpool.Pool) (*Repository, error) {
+	if pool == nil {
+		return nil, errors.New("PostgreSQL pool is required")
+	}
+	return &Repository{pool: pool}, nil
+}
+
+func (r *Repository) Register(ctx context.Context, user identity.NewUser, session identity.SessionRecord) error {
+	tx, queries, err := r.begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin registration transaction: %w", err)
+	}
+	if err := queries.CreateUser(ctx, dbgen.CreateUserParams{
+		ID:           uuidValue(user.ID),
+		Email:        user.Email,
+		PasswordHash: user.PasswordHash,
+		CreatedAt:    timestampValue(user.CreatedAt),
+	}); err != nil {
+		if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+			return fmt.Errorf("insert user: %w", errors.Join(err, rollbackErr))
+		}
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "users_email_lowercase_uq" {
+			return identity.ErrEmailTaken
+		}
+		return fmt.Errorf("insert user: %w", err)
+	}
+	if err := createSessionAndRefresh(ctx, queries, session); err != nil {
+		if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+			return fmt.Errorf("create registration session: %w", errors.Join(err, rollbackErr))
+		}
+		return fmt.Errorf("create registration session: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit registration transaction: %w", err)
+	}
+	return nil
+}
+
+func (r *Repository) UserByEmail(ctx context.Context, email string) (identity.User, error) {
+	row, err := dbgen.New(r.pool).FindUserByEmail(ctx, email)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return identity.User{}, identity.ErrNotFound
+	}
+	if err != nil {
+		return identity.User{}, fmt.Errorf("query user by email: %w", err)
+	}
+	userID, err := uuidValueFromDB(row.ID)
+	if err != nil {
+		return identity.User{}, fmt.Errorf("decode user ID: %w", err)
+	}
+	return identity.User{
+		ID:           userID,
+		Email:        row.Email,
+		PasswordHash: row.PasswordHash,
+		Disabled:     row.DisabledAt.Valid,
+	}, nil
+}
+
+func (r *Repository) CreateSession(ctx context.Context, session identity.SessionRecord) error {
+	tx, queries, err := r.begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin session transaction: %w", err)
+	}
+	if err := createSessionAndRefresh(ctx, queries, session); err != nil {
+		if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+			return fmt.Errorf("create session: %w", errors.Join(err, rollbackErr))
+		}
+		return fmt.Errorf("create session: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit session transaction: %w", err)
+	}
+	return nil
+}
+
+func (r *Repository) RefreshTokenByHash(ctx context.Context, hash []byte) (identity.RefreshTokenState, error) {
+	row, err := dbgen.New(r.pool).FindRefreshToken(ctx, hash)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return identity.RefreshTokenState{}, identity.ErrNotFound
+	}
+	if err != nil {
+		return identity.RefreshTokenState{}, fmt.Errorf("query refresh token: %w", err)
+	}
+	return refreshState(row.RefreshTokenID, row.SessionID, row.UserID, row.ConsumedAt, row.ExpiresAt, row.RevokedAt, row.DisabledAt, row.IdempotencyKeyHash, row.DerivationKeyID)
+}
+
+func (r *Repository) RotateRefreshToken(ctx context.Context, oldHash, idempotencyKeyHash []byte, replacement *identity.RefreshTokenRecord, now time.Time) (identity.RotationResult, error) {
+	tx, queries, err := r.begin(ctx)
+	if err != nil {
+		return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("begin refresh rotation: %w", err)
+	}
+	row, err := queries.LockRefreshToken(ctx, oldHash)
+	if errors.Is(err, pgx.ErrNoRows) {
+		if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+			return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("finish unknown refresh token: %w", rollbackErr)
+		}
+		return identity.RotationResult{Outcome: identity.RotationInvalid}, nil
+	}
+	if err != nil {
+		if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+			return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("lock refresh token: %w", errors.Join(err, rollbackErr))
+		}
+		return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("lock refresh token: %w", err)
+	}
+	state, err := refreshState(row.RefreshTokenID, row.SessionID, row.UserID, row.ConsumedAt, row.ExpiresAt, row.RevokedAt, row.DisabledAt, row.IdempotencyKeyHash, row.DerivationKeyID)
+	if err != nil {
+		if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+			return identity.RotationResult{Outcome: identity.RotationInvalid}, errors.Join(err, rollbackErr)
+		}
+		return identity.RotationResult{Outcome: identity.RotationInvalid}, err
+	}
+	if state.SessionRevoked || state.UserDisabled || !state.ExpiresAt.After(now) {
+		if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+			return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("finish inactive refresh token: %w", rollbackErr)
+		}
+		return identity.RotationResult{Outcome: identity.RotationInvalid}, nil
+	}
+	if state.Consumed {
+		if len(state.IdempotencyKeyHash) == 32 && len(idempotencyKeyHash) == 32 &&
+			subtle.ConstantTimeCompare(state.IdempotencyKeyHash, idempotencyKeyHash) == 1 &&
+			state.DerivationKeyID != "" && row.ReplacedByTokenID.Valid {
+			successorHash, lookupErr := queries.FindUnconsumedSuccessorHash(ctx, row.ReplacedByTokenID)
+			if lookupErr == nil && len(successorHash) == 32 {
+				if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+					return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("finish idempotent refresh: %w", rollbackErr)
+				}
+				return identity.RotationResult{
+					Outcome:         identity.RotationDuplicate,
+					SuccessorHash:   successorHash,
+					DerivationKeyID: state.DerivationKeyID,
+				}, nil
+			}
+			if lookupErr != nil && !errors.Is(lookupErr, pgx.ErrNoRows) {
+				if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+					return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("look up replacement refresh token: %w", errors.Join(lookupErr, rollbackErr))
+				}
+				return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("look up replacement refresh token: %w", lookupErr)
+			}
+		}
+		if err := queries.RevokeSessionFamily(ctx, dbgen.RevokeSessionFamilyParams{ID: uuidValue(state.SessionID), RevokedAt: timestampValue(now)}); err != nil {
+			if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+				return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("revoke replayed session family: %w", errors.Join(err, rollbackErr))
+			}
+			return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("revoke replayed session family: %w", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("commit replay revocation: %w", err)
+		}
+		return identity.RotationResult{Outcome: identity.RotationReused}, nil
+	}
+	if replacement == nil || len(replacement.Hash) != 32 || len(replacement.IdempotencyKeyHash) != 32 ||
+		len(replacement.DerivationKeyID) == 0 || len(replacement.DerivationKeyID) > 64 ||
+		subtle.ConstantTimeCompare(replacement.IdempotencyKeyHash, idempotencyKeyHash) != 1 {
+		if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+			return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("finish invalid refresh token: %w", rollbackErr)
+		}
+		return identity.RotationResult{Outcome: identity.RotationInvalid}, nil
+	}
+	consumed, err := queries.ConsumeRefreshToken(ctx, dbgen.ConsumeRefreshTokenParams{
+		ID:                 uuidValue(state.RefreshTokenID),
+		ReplacedByTokenID:  uuidValue(replacement.ID),
+		ConsumedAt:         timestampValue(now),
+		IdempotencyKeyHash: replacement.IdempotencyKeyHash,
+		DerivationKeyID:    pgtype.Text{String: replacement.DerivationKeyID, Valid: true},
+	})
+	if err != nil {
+		if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+			return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("consume old refresh token: %w", errors.Join(err, rollbackErr))
+		}
+		return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("consume old refresh token: %w", err)
+	}
+	if consumed != 1 {
+		if err := queries.RevokeSessionFamily(ctx, dbgen.RevokeSessionFamilyParams{ID: uuidValue(state.SessionID), RevokedAt: timestampValue(now)}); err != nil {
+			if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+				return identity.RotationResult{Outcome: identity.RotationInvalid}, errors.Join(err, rollbackErr)
+			}
+			return identity.RotationResult{Outcome: identity.RotationInvalid}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("commit concurrent replay revocation: %w", err)
+		}
+		return identity.RotationResult{Outcome: identity.RotationReused}, nil
+	}
+	if err := queries.CreateRefreshToken(ctx, dbgen.CreateRefreshTokenParams{
+		ID:        uuidValue(replacement.ID),
+		SessionID: uuidValue(replacement.SessionID),
+		TokenHash: replacement.Hash,
+		CreatedAt: timestampValue(replacement.CreatedAt),
+	}); err != nil {
+		if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+			return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("insert replacement refresh token: %w", errors.Join(err, rollbackErr))
+		}
+		return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("insert replacement refresh token: %w", err)
+	}
+	if err := queries.UpdateSessionLastUsed(ctx, dbgen.UpdateSessionLastUsedParams{ID: uuidValue(state.SessionID), LastUsedAt: timestampValue(now)}); err != nil {
+		if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+			return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("update session activity: %w", errors.Join(err, rollbackErr))
+		}
+		return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("update session activity: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("commit refresh rotation: %w", err)
+	}
+	return identity.RotationResult{Outcome: identity.RotationSucceeded}, nil
+}
+
+func (r *Repository) RevokeSession(ctx context.Context, userID, sessionID uuid.UUID, now time.Time) error {
+	_, err := dbgen.New(r.pool).RevokeSession(ctx, dbgen.RevokeSessionParams{
+		ID:        uuidValue(sessionID),
+		UserID:    uuidValue(userID),
+		RevokedAt: timestampValue(now),
+	})
+	if err != nil {
+		return fmt.Errorf("revoke user session: %w", err)
+	}
+	return nil
+}
+
+func (r *Repository) SessionActive(ctx context.Context, userID, sessionID uuid.UUID, now time.Time) (bool, error) {
+	active, err := dbgen.New(r.pool).IsSessionActive(ctx, dbgen.IsSessionActiveParams{
+		ID:        uuidValue(sessionID),
+		UserID:    uuidValue(userID),
+		ExpiresAt: timestampValue(now),
+	})
+	if err != nil {
+		return false, fmt.Errorf("check active session: %w", err)
+	}
+	return active, nil
+}
+
+func (r *Repository) begin(ctx context.Context) (pgx.Tx, *dbgen.Queries, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return tx, dbgen.New(tx), nil
+}
+
+func createSessionAndRefresh(ctx context.Context, queries *dbgen.Queries, session identity.SessionRecord) error {
+	if err := queries.CreateSession(ctx, dbgen.CreateSessionParams{
+		ID:        uuidValue(session.ID),
+		UserID:    uuidValue(session.UserID),
+		CreatedAt: timestampValue(session.CreatedAt),
+		ExpiresAt: timestampValue(session.ExpiresAt),
+	}); err != nil {
+		return fmt.Errorf("insert session: %w", err)
+	}
+	if err := queries.CreateRefreshToken(ctx, dbgen.CreateRefreshTokenParams{
+		ID:        uuidValue(session.RefreshTokenID),
+		SessionID: uuidValue(session.ID),
+		TokenHash: session.RefreshTokenHash,
+		CreatedAt: timestampValue(session.CreatedAt),
+	}); err != nil {
+		return fmt.Errorf("insert initial refresh token: %w", err)
+	}
+	return nil
+}
+
+func refreshState(tokenID, sessionID, userID pgtype.UUID, consumedAt, expiresAt, revokedAt, disabledAt pgtype.Timestamptz, idempotencyHash []byte, derivationKeyID pgtype.Text) (identity.RefreshTokenState, error) {
+	tokenUUID, err := uuidValueFromDB(tokenID)
+	if err != nil {
+		return identity.RefreshTokenState{}, fmt.Errorf("decode refresh-token ID: %w", err)
+	}
+	sessionUUID, err := uuidValueFromDB(sessionID)
+	if err != nil {
+		return identity.RefreshTokenState{}, fmt.Errorf("decode session ID: %w", err)
+	}
+	userUUID, err := uuidValueFromDB(userID)
+	if err != nil {
+		return identity.RefreshTokenState{}, fmt.Errorf("decode user ID: %w", err)
+	}
+	if !expiresAt.Valid {
+		return identity.RefreshTokenState{}, errors.New("database session expiry is null")
+	}
+	return identity.RefreshTokenState{
+		RefreshTokenID:     tokenUUID,
+		UserID:             userUUID,
+		SessionID:          sessionUUID,
+		Consumed:           consumedAt.Valid,
+		SessionRevoked:     revokedAt.Valid,
+		UserDisabled:       disabledAt.Valid,
+		ExpiresAt:          expiresAt.Time.UTC(),
+		IdempotencyKeyHash: append([]byte(nil), idempotencyHash...),
+		DerivationKeyID:    derivationKeyID.String,
+	}, nil
+}
+
+func uuidValue(value uuid.UUID) pgtype.UUID {
+	return pgtype.UUID{Bytes: [16]byte(value), Valid: true}
+}
+
+func uuidValueFromDB(value pgtype.UUID) (uuid.UUID, error) {
+	if !value.Valid {
+		return uuid.Nil, errors.New("database UUID is null")
+	}
+	return uuid.UUID(value.Bytes), nil
+}
+
+func timestampValue(value time.Time) pgtype.Timestamptz {
+	return pgtype.Timestamptz{Time: value.UTC(), Valid: true}
+}
+
+func rollback(ctx context.Context, tx pgx.Tx) error {
+	if err := tx.Rollback(ctx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+		return err
+	}
+	return nil
+}

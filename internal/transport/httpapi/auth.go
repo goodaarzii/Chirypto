@@ -1,0 +1,354 @@
+package httpapi
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/goodaarzii/Chirypto/internal/app/identity"
+	"github.com/goodaarzii/Chirypto/internal/platform/apierror"
+)
+
+const maximumRequestBody = 8 * 1024
+
+type AuthService interface {
+	Register(context.Context, string, string) (identity.TokenPair, error)
+	Login(context.Context, string, string) (identity.TokenPair, error)
+	Refresh(context.Context, string, uuid.UUID) (identity.TokenPair, error)
+	Logout(context.Context, string) error
+	ValidateAccess(context.Context, string) (identity.AccessClaims, error)
+}
+
+type RateLimiter interface {
+	Allow(context.Context, string, int64, time.Duration) (bool, error)
+}
+
+type AuthHandler struct {
+	service AuthService
+	limiter RateLimiter
+}
+
+type credentialsRequest struct {
+	Email    string `json:"email"`
+	Password string `json:"password"`
+}
+
+type refreshRequest struct {
+	RefreshToken string `json:"refresh_token"`
+}
+
+type tokenResponse struct {
+	UserID       string `json:"user_id"`
+	Email        string `json:"email,omitempty"`
+	TokenType    string `json:"token_type"`
+	AccessToken  string `json:"access_token"`
+	ExpiresIn    int64  `json:"expires_in"`
+	RefreshToken string `json:"refresh_token"`
+}
+
+type principalContextKey struct{}
+
+func NewAuthHandler(service AuthService, limiter RateLimiter) *AuthHandler {
+	return &AuthHandler{service: service, limiter: limiter}
+}
+
+func (h *AuthHandler) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/api/v1/auth/register", h.register)
+	mux.HandleFunc("/api/v1/auth/login", h.login)
+	mux.HandleFunc("/api/v1/auth/refresh", h.refresh)
+	mux.HandleFunc("/api/v1/auth/logout", h.logout)
+}
+
+func (h *AuthHandler) register(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeFault(w, r, apierror.MethodNotAllowed, nil)
+		return
+	}
+	var request credentialsRequest
+	if err := decodeJSON(w, r, &request); err != nil {
+		writeDecodeError(w, r, err)
+		return
+	}
+	if !h.allow(w, r, "register-ip", requestPeer(r), 5, time.Hour) {
+		return
+	}
+	if h.service == nil {
+		writeFault(w, r, apierror.ServiceUnavailable, identity.ErrUnavailable)
+		return
+	}
+	pair, err := h.service.Register(r.Context(), request.Email, request.Password)
+	if err != nil {
+		switch {
+		case errors.Is(err, identity.ErrInvalidInput):
+			writeFault(w, r, apierror.BadRequest, err)
+		case errors.Is(err, identity.ErrEmailTaken):
+			writeFault(w, r, apierror.Conflict, err)
+		case errors.Is(err, identity.ErrUnavailable):
+			writeFault(w, r, apierror.ServiceUnavailable, err)
+		default:
+			writeFault(w, r, apierror.InternalError, err)
+		}
+		return
+	}
+	writeTokenResponse(w, r, http.StatusCreated, pair)
+}
+
+func (h *AuthHandler) login(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeFault(w, r, apierror.MethodNotAllowed, nil)
+		return
+	}
+	var request credentialsRequest
+	if err := decodeJSON(w, r, &request); err != nil {
+		writeDecodeError(w, r, err)
+		return
+	}
+	if !h.allow(w, r, "login-ip", requestPeer(r), 30, 15*time.Minute) {
+		return
+	}
+	if email, err := identity.NormalizeEmail(request.Email); err == nil && !h.allow(w, r, "login-email", strings.ToLower(email), 8, 15*time.Minute) {
+		return
+	}
+	if h.service == nil {
+		writeFault(w, r, apierror.ServiceUnavailable, identity.ErrUnavailable)
+		return
+	}
+	pair, err := h.service.Login(r.Context(), request.Email, request.Password)
+	if err != nil {
+		switch {
+		case errors.Is(err, identity.ErrInvalidInput):
+			writeFault(w, r, apierror.BadRequest, err)
+		case errors.Is(err, identity.ErrInvalidCredentials), errors.Is(err, identity.ErrInvalidToken):
+			writeFault(w, r, apierror.Unauthenticated, err)
+		case errors.Is(err, identity.ErrUnavailable):
+			writeFault(w, r, apierror.ServiceUnavailable, err)
+		default:
+			writeFault(w, r, apierror.InternalError, err)
+		}
+		return
+	}
+	writeTokenResponse(w, r, http.StatusOK, pair)
+}
+
+func (h *AuthHandler) refresh(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeFault(w, r, apierror.MethodNotAllowed, nil)
+		return
+	}
+	var request refreshRequest
+	if err := decodeJSON(w, r, &request); err != nil {
+		writeDecodeError(w, r, err)
+		return
+	}
+	idempotencyKey, ok := refreshIdempotencyKey(r)
+	if !ok {
+		writeFault(w, r, apierror.BadRequest, identity.ErrInvalidInput)
+		return
+	}
+	if !h.allow(w, r, "refresh-ip", requestPeer(r), 60, time.Minute) {
+		return
+	}
+	if h.service == nil {
+		writeFault(w, r, apierror.ServiceUnavailable, identity.ErrUnavailable)
+		return
+	}
+	pair, err := h.service.Refresh(r.Context(), request.RefreshToken, idempotencyKey)
+	if err != nil {
+		switch {
+		case errors.Is(err, identity.ErrInvalidToken):
+			writeFault(w, r, apierror.Unauthenticated, err)
+		case errors.Is(err, identity.ErrUnavailable):
+			writeFault(w, r, apierror.ServiceUnavailable, err)
+		default:
+			writeFault(w, r, apierror.InternalError, err)
+		}
+		return
+	}
+	writeTokenResponse(w, r, http.StatusOK, pair)
+}
+
+func (h *AuthHandler) logout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeFault(w, r, apierror.MethodNotAllowed, nil)
+		return
+	}
+	token, ok := bearerToken(r)
+	if !ok {
+		writeBearerFault(w, r, apierror.Unauthenticated, identity.ErrInvalidToken)
+		return
+	}
+	if !h.allow(w, r, "logout-ip", requestPeer(r), 60, time.Minute) {
+		return
+	}
+	if h.service == nil {
+		writeFault(w, r, apierror.ServiceUnavailable, identity.ErrUnavailable)
+		return
+	}
+	if err := h.service.Logout(r.Context(), token); err != nil {
+		switch {
+		case errors.Is(err, identity.ErrInvalidToken):
+			writeBearerFault(w, r, apierror.Unauthenticated, err)
+		case errors.Is(err, identity.ErrUnavailable):
+			writeFault(w, r, apierror.ServiceUnavailable, err)
+		default:
+			writeFault(w, r, apierror.InternalError, err)
+		}
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *AuthHandler) RequireAuthentication(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token, ok := bearerToken(r)
+		if !ok {
+			writeBearerFault(w, r, apierror.Unauthenticated, identity.ErrInvalidToken)
+			return
+		}
+		if h.service == nil {
+			writeFault(w, r, apierror.ServiceUnavailable, identity.ErrUnavailable)
+			return
+		}
+		claims, err := h.service.ValidateAccess(r.Context(), token)
+		if err != nil {
+			if errors.Is(err, identity.ErrInvalidToken) {
+				writeBearerFault(w, r, apierror.Unauthenticated, err)
+			} else if errors.Is(err, identity.ErrUnavailable) {
+				writeFault(w, r, apierror.ServiceUnavailable, err)
+			} else {
+				writeFault(w, r, apierror.InternalError, err)
+			}
+			return
+		}
+		ctx := context.WithValue(r.Context(), principalContextKey{}, claims)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func PrincipalFromContext(ctx context.Context) (identity.AccessClaims, bool) {
+	principal, ok := ctx.Value(principalContextKey{}).(identity.AccessClaims)
+	return principal, ok
+}
+
+func (h *AuthHandler) allow(w http.ResponseWriter, r *http.Request, purpose, subject string, limit int64, window time.Duration) bool {
+	if h.limiter == nil {
+		writeFault(w, r, apierror.ServiceUnavailable, identity.ErrUnavailable)
+		return false
+	}
+	allowed, err := h.limiter.Allow(r.Context(), rateLimitKey(purpose, subject), limit, window)
+	if err != nil {
+		writeFault(w, r, apierror.ServiceUnavailable, identity.ErrUnavailable)
+		return false
+	}
+	if !allowed {
+		writeFault(w, r, apierror.RateLimited, nil)
+		return false
+	}
+	return true
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, destination any) error {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		return errors.New("request content type must be application/json")
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maximumRequestBody)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(destination); err != nil {
+		return err
+	}
+	var extra any
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("request body must contain one JSON value")
+		}
+		return err
+	}
+	return nil
+}
+
+func writeDecodeError(w http.ResponseWriter, r *http.Request, err error) {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		writeFault(w, r, apierror.PayloadTooLarge, err)
+		return
+	}
+	writeFault(w, r, apierror.BadRequest, err)
+}
+
+func writeTokenResponse(w http.ResponseWriter, r *http.Request, status int, pair identity.TokenPair) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	response := tokenResponse{
+		UserID:       pair.UserID.String(),
+		Email:        pair.Email,
+		TokenType:    "Bearer",
+		AccessToken:  pair.AccessToken,
+		ExpiresIn:    pair.ExpiresIn,
+		RefreshToken: pair.RefreshToken,
+	}
+	if err := json.NewEncoder(w).Encode(response); err != nil {
+		return
+	}
+}
+
+func writeFault(w http.ResponseWriter, r *http.Request, code apierror.Code, cause error) {
+	apierror.Write(w, r, apierror.New(code, cause))
+}
+
+func writeBearerFault(w http.ResponseWriter, r *http.Request, code apierror.Code, cause error) {
+	w.Header().Set("WWW-Authenticate", `Bearer realm="chirypto-api"`)
+	writeFault(w, r, code, cause)
+}
+
+func bearerToken(r *http.Request) (string, bool) {
+	values := r.Header.Values("Authorization")
+	if len(values) != 1 {
+		return "", false
+	}
+	parts := strings.SplitN(values[0], " ", 2)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || parts[1] == "" || strings.ContainsAny(parts[1], " \t\r\n") {
+		return "", false
+	}
+	return parts[1], true
+}
+
+func refreshIdempotencyKey(r *http.Request) (uuid.UUID, bool) {
+	values := r.Header.Values("Idempotency-Key")
+	if len(values) != 1 {
+		return uuid.Nil, false
+	}
+	key, err := uuid.Parse(values[0])
+	if err != nil || key.Version() != 4 || key.Variant() != uuid.RFC4122 {
+		return uuid.Nil, false
+	}
+	return key, true
+}
+
+func requestPeer(r *http.Request) string {
+	peer := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(peer); err == nil {
+		peer = host
+	}
+	if len(peer) > 256 {
+		peer = peer[:256]
+	}
+	return peer
+}
+
+func rateLimitKey(purpose, subject string) string {
+	digest := sha256.Sum256([]byte(subject))
+	return "auth:rate:v1:" + purpose + ":" + hex.EncodeToString(digest[:])
+}

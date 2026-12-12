@@ -1,6 +1,9 @@
 package config
 
 import (
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net"
@@ -28,13 +31,26 @@ const (
 )
 
 type Config struct {
-	Environment Environment
-	LogLevel    slog.Level
-	HTTPAddress string
-	GRPCAddress string
-	DatabaseURL string
-	RedisURL    string
-	NATSURL     string
+	Environment      Environment
+	LogLevel         slog.Level
+	HTTPAddress      string
+	GRPCAddress      string
+	DatabaseURL      string
+	RedisURL         string
+	NATSURL          string
+	AuthJWT          JWTKeyConfig
+	RefreshTokenKeys RefreshTokenKeyConfig
+}
+
+type JWTKeyConfig struct {
+	ActiveKeyID      string
+	SigningKey       ed25519.PrivateKey
+	VerificationKeys map[string]ed25519.PublicKey
+}
+
+type RefreshTokenKeyConfig struct {
+	ActiveKeyID string
+	Keys        map[string][]byte
 }
 
 func Load() (Config, error) {
@@ -100,7 +116,115 @@ func loadFor(lookupEnv func(string) (string, bool), service Service) (Config, er
 		}
 		cfg.GRPCAddress = grpcAddress
 	}
+	if service == API {
+		cfg.AuthJWT, err = loadJWTKeyConfig(lookupEnv, cfg.Environment)
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.RefreshTokenKeys, err = loadRefreshTokenKeyConfig(lookupEnv, cfg.Environment)
+		if err != nil {
+			return Config{}, err
+		}
+	}
 	return cfg, nil
+}
+
+func loadRefreshTokenKeyConfig(lookupEnv func(string) (string, bool), environment Environment) (RefreshTokenKeyConfig, error) {
+	activeKeyID, hasActiveKeyID := lookupEnv("CHIRYPTO_AUTH_REFRESH_DERIVATION_ACTIVE_KEY_ID")
+	rawKeys, hasKeys := lookupEnv("CHIRYPTO_AUTH_REFRESH_DERIVATION_KEYS")
+	if !hasActiveKeyID && !hasKeys {
+		if environment == Production {
+			return RefreshTokenKeyConfig{}, errors.New("refresh-token derivation key configuration must be set in production")
+		}
+		return RefreshTokenKeyConfig{}, nil
+	}
+	activeKeyID = strings.TrimSpace(activeKeyID)
+	if !hasActiveKeyID || !hasKeys || !validJWTKeyID(activeKeyID) || strings.TrimSpace(rawKeys) == "" || len(rawKeys) > 8192 {
+		return RefreshTokenKeyConfig{}, errors.New("refresh-token derivation active key ID and key ring must be configured together")
+	}
+	var encodedKeys map[string]string
+	if err := json.Unmarshal([]byte(rawKeys), &encodedKeys); err != nil || len(encodedKeys) == 0 || len(encodedKeys) > 16 {
+		return RefreshTokenKeyConfig{}, errors.New("CHIRYPTO_AUTH_REFRESH_DERIVATION_KEYS must be a JSON key-ID map")
+	}
+	keys := make(map[string][]byte, len(encodedKeys))
+	for keyID, encodedKey := range encodedKeys {
+		if !validJWTKeyID(keyID) {
+			return RefreshTokenKeyConfig{}, errors.New("refresh-token derivation key ring contains an invalid key ID")
+		}
+		key, err := base64.StdEncoding.Strict().DecodeString(encodedKey)
+		if err != nil || len(key) != 32 {
+			return RefreshTokenKeyConfig{}, errors.New("refresh-token derivation key ring contains an invalid key")
+		}
+		keys[keyID] = key
+	}
+	if _, ok := keys[activeKeyID]; !ok {
+		return RefreshTokenKeyConfig{}, errors.New("active refresh-token derivation key is not in the key ring")
+	}
+	return RefreshTokenKeyConfig{ActiveKeyID: activeKeyID, Keys: keys}, nil
+}
+
+func loadJWTKeyConfig(lookupEnv func(string) (string, bool), environment Environment) (JWTKeyConfig, error) {
+	keyID, hasKeyID := lookupEnv("CHIRYPTO_AUTH_JWT_ACTIVE_KEY_ID")
+	rawSigningKey, hasSigningKey := lookupEnv("CHIRYPTO_AUTH_JWT_SIGNING_KEY")
+	rawVerificationKeys, hasVerificationKeys := lookupEnv("CHIRYPTO_AUTH_JWT_PUBLIC_KEYS")
+	configured := 0
+	for _, present := range []bool{hasKeyID, hasSigningKey, hasVerificationKeys} {
+		if present {
+			configured++
+		}
+	}
+	if configured == 0 {
+		if environment == Production {
+			return JWTKeyConfig{}, errors.New("JWT signing key configuration must be set in production")
+		}
+		return JWTKeyConfig{}, nil
+	}
+	if configured != 3 || strings.TrimSpace(keyID) == "" || strings.TrimSpace(rawSigningKey) == "" ||
+		strings.TrimSpace(rawVerificationKeys) == "" || len(rawSigningKey) > 256 || len(rawVerificationKeys) > 8192 {
+		return JWTKeyConfig{}, errors.New("JWT active key ID, signing key, and public keys must be configured together")
+	}
+	keyID = strings.TrimSpace(keyID)
+	if !validJWTKeyID(keyID) {
+		return JWTKeyConfig{}, errors.New("CHIRYPTO_AUTH_JWT_ACTIVE_KEY_ID is invalid")
+	}
+	signingBytes, err := base64.StdEncoding.Strict().DecodeString(strings.TrimSpace(rawSigningKey))
+	if err != nil || len(signingBytes) != ed25519.PrivateKeySize {
+		return JWTKeyConfig{}, errors.New("CHIRYPTO_AUTH_JWT_SIGNING_KEY must be a base64-encoded Ed25519 private key")
+	}
+	var encodedKeys map[string]string
+	if err := json.Unmarshal([]byte(rawVerificationKeys), &encodedKeys); err != nil || len(encodedKeys) == 0 || len(encodedKeys) > 16 {
+		return JWTKeyConfig{}, errors.New("CHIRYPTO_AUTH_JWT_PUBLIC_KEYS must be a JSON key-ID map")
+	}
+	verificationKeys := make(map[string]ed25519.PublicKey, len(encodedKeys))
+	for id, encodedKey := range encodedKeys {
+		if !validJWTKeyID(id) {
+			return JWTKeyConfig{}, errors.New("CHIRYPTO_AUTH_JWT_PUBLIC_KEYS contains an invalid key ID")
+		}
+		decodedKey, err := base64.StdEncoding.Strict().DecodeString(encodedKey)
+		if err != nil || len(decodedKey) != ed25519.PublicKeySize {
+			return JWTKeyConfig{}, errors.New("CHIRYPTO_AUTH_JWT_PUBLIC_KEYS contains an invalid Ed25519 public key")
+		}
+		verificationKeys[id] = ed25519.PublicKey(decodedKey)
+	}
+	privateKey := ed25519.PrivateKey(signingBytes)
+	publicKey, ok := verificationKeys[keyID]
+	if !ok || !ed25519.PublicKey(privateKey.Public().(ed25519.PublicKey)).Equal(publicKey) {
+		return JWTKeyConfig{}, errors.New("active JWT signing key does not match the configured public key ring")
+	}
+	return JWTKeyConfig{ActiveKeyID: keyID, SigningKey: privateKey, VerificationKeys: verificationKeys}, nil
+}
+
+func validJWTKeyID(keyID string) bool {
+	if len(keyID) == 0 || len(keyID) > 64 {
+		return false
+	}
+	for _, char := range keyID {
+		if (char < 'a' || char > 'z') && (char < 'A' || char > 'Z') &&
+			(char < '0' || char > '9') && char != '-' && char != '_' && char != '.' {
+			return false
+		}
+	}
+	return true
 }
 
 func databaseEnvironmentName(service Service) string {

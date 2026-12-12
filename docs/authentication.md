@@ -1,0 +1,85 @@
+# Public API authentication
+
+## Implemented endpoints
+
+The current backend slice provides:
+
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/api/v1/auth/register` | Create an email/password account and session |
+| `POST` | `/api/v1/auth/login` | Verify credentials and create a session |
+| `POST` | `/api/v1/auth/refresh` | Rotate or recover the matching idempotent refresh result |
+| `POST` | `/api/v1/auth/logout` | Revoke the session family identified by the bearer access token |
+
+Registration and login return a short-lived access JWT and an opaque refresh token in a `Cache-Control: no-store` JSON response. Logout requires `Authorization: Bearer <access-token>`. Refresh requires a JSON `refresh_token` and an `Idempotency-Key` header containing a client-generated UUID v4. A client must persist and reuse the same idempotency key when retrying that refresh attempt.
+
+Refresh idempotency is deliberately bounded: the same key can recover the same successor while that successor is still unconsumed and the session remains active. A different key or reuse after a subsequent rotation is treated as replay and revokes the session family. Serialize refresh operations for each session.
+
+## Credential and password policy
+
+- Access credentials are EdDSA-signed JWTs valid for 15 minutes. Validation checks the signature, algorithm, `kid`, issuer, audience, required claims, and expiry; protected handlers must also check that the user/session remains active in PostgreSQL.
+- Sessions expire absolutely after 30 days. Logout revokes the session family; it does not merely discard a client-side token.
+- The initial refresh token is 32 random bytes, encoded as base64url. PostgreSQL stores its SHA-256 hash.
+- Rotated refresh tokens use a domain-separated HMAC-SHA-256 derivation over the previous token, UUID v4 idempotency key, and a dedicated derivation key. PostgreSQL stores the successor hash, idempotency-key hash, and derivation-key ID—never the raw or encrypted successor.
+- Passwords are 12–1024 bytes. Argon2id uses 64 MiB memory, 3 iterations, parallelism 1, a 16-byte random salt, and a 32-byte output. Hash encodings include version/parameters; verification rejects unsupported or excessive stored parameters. Each API process permits at most two concurrent hash/verify operations and returns service unavailable when saturated.
+- Login failure responses do not distinguish an unknown account from an incorrect password. Registration currently returns a conflict for an existing email, so it can reveal account existence; rate limiting reduces but does not eliminate that risk.
+- Email ownership is not verified. Do not treat the submitted email as verified until an email provider, abuse policy, and verification flow are designed.
+
+## Rate limiting and request validation
+
+Auth bodies must be `application/json`, contain no unknown fields, and stay at or below 8 KiB. Redis fixed-window limits fail closed if Redis is unavailable:
+
+- registration: 5 requests per source IP per hour;
+- login: 30 per source IP and 8 per normalized email per 15 minutes;
+- refresh and logout: 60 per source IP per minute.
+
+Rate-limit keys contain SHA-256 digests of the source IP or email, not raw values. The API does not trust `X-Forwarded-For`; when deployed behind a proxy, configure the network boundary so clients cannot spoof the immediate peer and plan a trusted-proxy policy before changing this behavior.
+
+## Key configuration and rotation
+
+Production requires these variables, injected from the environment's secret manager:
+
+- `CHIRYPTO_AUTH_JWT_ACTIVE_KEY_ID`: active JWT signer key ID.
+- `CHIRYPTO_AUTH_JWT_SIGNING_KEY`: standard-base64 raw 64-byte Ed25519 private key.
+- `CHIRYPTO_AUTH_JWT_PUBLIC_KEYS`: JSON object mapping key IDs to standard-base64 raw 32-byte Ed25519 public keys. Include old public keys during a staged rotation.
+- `CHIRYPTO_AUTH_REFRESH_DERIVATION_ACTIVE_KEY_ID`: active refresh-token derivation key ID.
+- `CHIRYPTO_AUTH_REFRESH_DERIVATION_KEYS`: JSON object mapping key IDs to standard-base64 32-byte HMAC keys. Retain old entries while active sessions may need idempotent retry recovery.
+
+JWT and refresh derivation keys must be generated independently and must never be reused for another purpose. A small local Go snippet for generating values is:
+
+```go
+package main
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"fmt"
+)
+
+func main() {
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	refreshKey := make([]byte, 32)
+	if _, err := rand.Read(refreshKey); err != nil {
+		panic(err)
+	}
+	publicKeys := base64.StdEncoding.EncodeToString(publicKey)
+	refreshKeys := base64.StdEncoding.EncodeToString(refreshKey)
+	fmt.Printf("CHIRYPTO_AUTH_JWT_ACTIVE_KEY_ID=jwt-2026-01\n")
+	fmt.Printf("CHIRYPTO_AUTH_JWT_SIGNING_KEY=%s\n", base64.StdEncoding.EncodeToString(privateKey))
+	fmt.Printf("CHIRYPTO_AUTH_JWT_PUBLIC_KEYS={\"jwt-2026-01\":\"%s\"}\n", publicKeys)
+	fmt.Printf("CHIRYPTO_AUTH_REFRESH_DERIVATION_ACTIVE_KEY_ID=refresh-2026-01\n")
+	fmt.Printf("CHIRYPTO_AUTH_REFRESH_DERIVATION_KEYS={\"refresh-2026-01\":\"%s\"}\n", refreshKeys)
+}
+```
+
+Run such generation only in a trusted local environment; send output directly to secret management and do not commit, paste into issue trackers, or retain it in logs. In development/test, omitting key configuration generates ephemeral process keys; a restart invalidates outstanding access JWTs and may prevent idempotent recovery for a previously rotated refresh token. An unconsumed refresh token can still be used with the new process key; the database session itself is not cleared.
+
+For JWT rotation, deploy the new public key to the verification ring before switching the active signer, then retain the old public key for at least the access-token lifetime. For refresh derivation rotation, deploy the new key alongside old keys, switch the active key ID, and retain prior keys for at least 30 days after last use. Never rotate by reusing the JWT key as the HMAC key.
+
+## Not implemented / deployment caveats
+
+Browser cookie sessions/CSRF, mobile secure-storage integration, email verification, password reset, MFA, user profile, audit events, and resource ownership authorization are not part of this slice. Registration does not establish mailbox ownership. The migration and repository logic have not yet been exercised against a live PostgreSQL server in this environment; run database migration and integration checks before relying on this implementation.

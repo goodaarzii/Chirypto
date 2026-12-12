@@ -1,0 +1,84 @@
+-- name: CreateUser :exec
+INSERT INTO users (id, email, password_hash, created_at, updated_at)
+VALUES ($1, $2, $3, $4, $4);
+
+-- name: FindUserByEmail :one
+SELECT id, email, password_hash, disabled_at
+FROM users
+WHERE lower(email) = lower($1);
+
+-- name: CreateSession :exec
+INSERT INTO sessions (id, user_id, created_at, last_used_at, expires_at)
+VALUES ($1, $2, $3, $3, $4);
+
+-- name: CreateRefreshToken :exec
+INSERT INTO refresh_tokens (id, session_id, token_hash, created_at)
+VALUES ($1, $2, $3, $4);
+
+-- name: FindRefreshToken :one
+SELECT
+    rt.id AS refresh_token_id,
+    rt.session_id,
+    rt.consumed_at,
+    rt.idempotency_key_hash,
+    rt.derivation_key_id,
+    s.user_id,
+    s.expires_at,
+    s.revoked_at,
+    u.disabled_at
+FROM refresh_tokens AS rt
+JOIN sessions AS s ON s.id = rt.session_id
+JOIN users AS u ON u.id = s.user_id
+WHERE rt.token_hash = $1;
+
+-- name: LockRefreshToken :one
+SELECT
+    rt.id AS refresh_token_id,
+    rt.session_id,
+    rt.consumed_at,
+    rt.replaced_by_token_id,
+    rt.idempotency_key_hash,
+    rt.derivation_key_id,
+    s.user_id,
+    s.expires_at,
+    s.revoked_at,
+    u.disabled_at
+FROM refresh_tokens AS rt
+JOIN sessions AS s ON s.id = rt.session_id
+JOIN users AS u ON u.id = s.user_id
+WHERE rt.token_hash = $1
+FOR UPDATE OF rt, s, u;
+
+-- name: ConsumeRefreshToken :execrows
+UPDATE refresh_tokens
+SET consumed_at = $3,
+    replaced_by_token_id = $2,
+    idempotency_key_hash = $4,
+    derivation_key_id = $5
+WHERE id = $1 AND consumed_at IS NULL;
+
+-- name: FindUnconsumedSuccessorHash :one
+SELECT token_hash FROM refresh_tokens WHERE id = $1 AND consumed_at IS NULL;
+
+-- name: UpdateSessionLastUsed :exec
+UPDATE sessions SET last_used_at = $2 WHERE id = $1;
+
+-- name: RevokeSession :execrows
+UPDATE sessions
+SET revoked_at = $3
+WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL;
+
+-- name: RevokeSessionFamily :exec
+UPDATE sessions SET revoked_at = $2 WHERE id = $1 AND revoked_at IS NULL;
+
+-- name: IsSessionActive :one
+SELECT EXISTS (
+    SELECT 1
+    FROM sessions AS s
+    JOIN users AS u ON u.id = s.user_id
+    WHERE s.id = $1
+      AND s.user_id = $2
+      AND s.revoked_at IS NULL
+      AND s.expires_at > $3
+      AND u.disabled_at IS NULL
+);

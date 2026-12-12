@@ -1,0 +1,141 @@
+package identityrepo
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"fmt"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/goodaarzii/Chirypto/internal/app/identity"
+)
+
+func TestRefreshRotationIsIdempotentAndRevokesOnReplay(t *testing.T) {
+	connectionURL := os.Getenv("CHIRYPTO_TEST_DATABASE_URL")
+	if connectionURL == "" {
+		t.Skip("set CHIRYPTO_TEST_DATABASE_URL to a disposable migrated app_db to run PostgreSQL integration tests")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, connectionURL)
+	if err != nil {
+		t.Fatalf("connect to integration database: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	if err := pool.Ping(ctx); err != nil {
+		t.Fatalf("ping integration database: %v", err)
+	}
+	var schemaReady bool
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('users') IS NOT NULL AND to_regclass('sessions') IS NOT NULL AND to_regclass('refresh_tokens') IS NOT NULL`).Scan(&schemaReady); err != nil {
+		t.Fatalf("check identity schema: %v", err)
+	}
+	if !schemaReady {
+		t.Fatal("identity schema is missing; apply app_db Goose migrations before running this test")
+	}
+	repository, err := New(pool)
+	if err != nil {
+		t.Fatalf("create repository: %v", err)
+	}
+	userID, err := uuid.NewRandom()
+	if err != nil {
+		t.Fatalf("generate user ID: %v", err)
+	}
+	sessionID, err := uuid.NewRandom()
+	if err != nil {
+		t.Fatalf("generate session ID: %v", err)
+	}
+	refreshID, err := uuid.NewRandom()
+	if err != nil {
+		t.Fatalf("generate refresh-token ID: %v", err)
+	}
+	var rawBytes [32]byte
+	if _, err := rand.Read(rawBytes[:]); err != nil {
+		t.Fatalf("generate initial refresh token: %v", err)
+	}
+	initialToken := base64.RawURLEncoding.EncodeToString(rawBytes[:])
+	initialHash := sha256.Sum256([]byte(initialToken))
+	now := time.Now().UTC()
+	user := identity.NewUser{
+		ID:           userID,
+		Email:        fmt.Sprintf("auth-test-%s@example.invalid", userID.String()),
+		PasswordHash: "integration-hash",
+		CreatedAt:    now,
+	}
+	session := identity.SessionRecord{
+		ID:               sessionID,
+		UserID:           userID,
+		CreatedAt:        now,
+		ExpiresAt:        now.Add(identity.SessionLifetime),
+		RefreshTokenID:   refreshID,
+		RefreshTokenHash: initialHash[:],
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanupCancel()
+		if _, err := pool.Exec(cleanupCtx, `DELETE FROM refresh_tokens WHERE session_id = $1`, sessionID); err != nil {
+			t.Errorf("delete integration refresh tokens: %v", err)
+		}
+		if _, err := pool.Exec(cleanupCtx, `DELETE FROM sessions WHERE id = $1`, sessionID); err != nil {
+			t.Errorf("delete integration session: %v", err)
+		}
+		if _, err := pool.Exec(cleanupCtx, `DELETE FROM users WHERE id = $1`, userID); err != nil {
+			t.Errorf("delete integration user: %v", err)
+		}
+	})
+	if err := repository.Register(ctx, user, session); err != nil {
+		t.Fatalf("register integration identity: %v", err)
+	}
+	var storedHash []byte
+	if err := pool.QueryRow(ctx, `SELECT token_hash FROM refresh_tokens WHERE id = $1`, refreshID).Scan(&storedHash); err != nil {
+		t.Fatalf("read stored refresh hash: %v", err)
+	}
+	if len(storedHash) != sha256.Size || string(storedHash) != string(initialHash[:]) {
+		t.Fatal("database did not persist the initial refresh-token hash")
+	}
+	idempotencyKey, err := uuid.NewRandom()
+	if err != nil {
+		t.Fatalf("generate idempotency key: %v", err)
+	}
+	idempotencyHash := sha256.Sum256(idempotencyKey[:])
+	successorID, err := uuid.NewRandom()
+	if err != nil {
+		t.Fatalf("generate successor ID: %v", err)
+	}
+	var successorBytes [32]byte
+	if _, err := rand.Read(successorBytes[:]); err != nil {
+		t.Fatalf("generate successor refresh token: %v", err)
+	}
+	successorToken := base64.RawURLEncoding.EncodeToString(successorBytes[:])
+	successorHash := sha256.Sum256([]byte(successorToken))
+	replacement := &identity.RefreshTokenRecord{
+		ID:                 successorID,
+		SessionID:          sessionID,
+		Hash:               successorHash[:],
+		IdempotencyKeyHash: idempotencyHash[:],
+		DerivationKeyID:    "integration-key",
+		CreatedAt:          now,
+	}
+	first, err := repository.RotateRefreshToken(ctx, initialHash[:], idempotencyHash[:], replacement, now)
+	if err != nil || first.Outcome != identity.RotationSucceeded {
+		t.Fatalf("first rotation result=%+v error=%v", first, err)
+	}
+	retry, err := repository.RotateRefreshToken(ctx, initialHash[:], idempotencyHash[:], nil, now.Add(time.Second))
+	if err != nil || retry.Outcome != identity.RotationDuplicate || retry.DerivationKeyID != replacement.DerivationKeyID || string(retry.SuccessorHash) != string(successorHash[:]) {
+		t.Fatalf("idempotent retry result=%+v error=%v", retry, err)
+	}
+	differentIdempotencyHash := sha256.Sum256([]byte("different-request-key"))
+	replay, err := repository.RotateRefreshToken(ctx, initialHash[:], differentIdempotencyHash[:], nil, now.Add(2*time.Second))
+	if err != nil || replay.Outcome != identity.RotationReused {
+		t.Fatalf("replay result=%+v error=%v", replay, err)
+	}
+	active, err := repository.SessionActive(ctx, userID, sessionID, now.Add(3*time.Second))
+	if err != nil || active {
+		t.Fatalf("session active after replay = %t, error=%v", active, err)
+	}
+}

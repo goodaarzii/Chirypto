@@ -1,0 +1,12 @@
+version: "2"
+sql:
+  - engine: "postgresql"
+    schema: "db/migrations/app"
+    queries: "db/queries/app"
+    gen:
+      go:
+        package: "dbgen"
+        out: "internal/platform/postgres/dbgen"
+        sql_package: "pgx/v5"
+        emit_json_tags: true
+        emit_interface: true

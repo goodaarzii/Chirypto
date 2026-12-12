@@ -1,6 +1,9 @@
 package config
 
 import (
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
 	"log/slog"
 	"net/url"
 	"strings"
@@ -150,18 +153,66 @@ func TestLoadForRequiresListenAddressInProduction(t *testing.T) {
 	}
 
 	want := "0.0.0.0:8080"
-	got, err := loadFor(lookup(map[string]string{
+	values := map[string]string{
 		"CHIRYPTO_ENVIRONMENT":      "production",
 		"CHIRYPTO_API_HTTP_ADDR":    want,
 		"CHIRYPTO_API_DATABASE_URL": "postgres://app:secret@postgres/app_db?sslmode=verify-full",
 		"CHIRYPTO_REDIS_URL":        "rediss://:secret@redis:6379/0",
 		"CHIRYPTO_NATS_URL":         "tls://nats:secret@nats:4222",
-	}), API)
+	}
+	for key, value := range testJWTConfiguration() {
+		values[key] = value
+	}
+	got, err := loadFor(lookup(values), API)
 	if err != nil {
 		t.Fatalf("load explicit production address: %v", err)
 	}
 	if got.HTTPAddress != want {
 		t.Errorf("HTTP address = %q, want %q", got.HTTPAddress, want)
+	}
+}
+
+func TestLoadForRequiresConfiguredJWTKeysInProduction(t *testing.T) {
+	values := map[string]string{
+		"CHIRYPTO_ENVIRONMENT":      "production",
+		"CHIRYPTO_API_HTTP_ADDR":    "0.0.0.0:8080",
+		"CHIRYPTO_API_DATABASE_URL": "postgres://app:secret@postgres/app_db?sslmode=verify-full",
+		"CHIRYPTO_REDIS_URL":        "rediss://:secret@redis:6379/0",
+		"CHIRYPTO_NATS_URL":         "tls://nats:secret@nats:4222",
+	}
+	_, err := loadFor(lookup(values), API)
+	if err == nil || err.Error() != "JWT signing key configuration must be set in production" {
+		t.Fatalf("error = %v, want required production JWT key configuration", err)
+	}
+}
+
+func TestLoadForRejectsMismatchedJWTKeyRing(t *testing.T) {
+	values := testJWTConfiguration()
+	values["CHIRYPTO_ENVIRONMENT"] = "test"
+	otherPrivate := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
+	values["CHIRYPTO_AUTH_JWT_SIGNING_KEY"] = base64.StdEncoding.EncodeToString(otherPrivate)
+	_, err := loadFor(lookup(values), API)
+	if err == nil || err.Error() != "active JWT signing key does not match the configured public key ring" {
+		t.Fatalf("error = %v, want mismatched signing key error", err)
+	}
+}
+
+func TestLoadForRequiresRefreshDerivationKeysInProduction(t *testing.T) {
+	values := map[string]string{
+		"CHIRYPTO_ENVIRONMENT":      "production",
+		"CHIRYPTO_API_HTTP_ADDR":    "0.0.0.0:8080",
+		"CHIRYPTO_API_DATABASE_URL": "postgres://app:secret@postgres/app_db?sslmode=verify-full",
+		"CHIRYPTO_REDIS_URL":        "rediss://:secret@redis:6379/0",
+		"CHIRYPTO_NATS_URL":         "tls://nats:secret@nats:4222",
+	}
+	for key, value := range testJWTConfiguration() {
+		values[key] = value
+	}
+	delete(values, "CHIRYPTO_AUTH_REFRESH_DERIVATION_ACTIVE_KEY_ID")
+	delete(values, "CHIRYPTO_AUTH_REFRESH_DERIVATION_KEYS")
+	_, err := loadFor(lookup(values), API)
+	if err == nil || err.Error() != "refresh-token derivation key configuration must be set in production" {
+		t.Fatalf("error = %v, want required production refresh derivation key configuration", err)
 	}
 }
 
@@ -261,5 +312,33 @@ func lookup(values map[string]string) func(string) (string, bool) {
 	return func(key string) (string, bool) {
 		value, ok := values[key]
 		return value, ok
+	}
+}
+
+func testJWTConfiguration() map[string]string {
+	seed := make([]byte, ed25519.SeedSize)
+	for index := range seed {
+		seed[index] = byte(index + 1)
+	}
+	privateKey := ed25519.NewKeyFromSeed(seed)
+	publicKey := privateKey.Public().(ed25519.PublicKey)
+	publicKeys, err := json.Marshal(map[string]string{"test-key": base64.StdEncoding.EncodeToString(publicKey)})
+	if err != nil {
+		panic(err)
+	}
+	refreshKey := make([]byte, 32)
+	for index := range refreshKey {
+		refreshKey[index] = byte(255 - index)
+	}
+	refreshKeys, err := json.Marshal(map[string]string{"test-refresh-key": base64.StdEncoding.EncodeToString(refreshKey)})
+	if err != nil {
+		panic(err)
+	}
+	return map[string]string{
+		"CHIRYPTO_AUTH_JWT_ACTIVE_KEY_ID":                "test-key",
+		"CHIRYPTO_AUTH_JWT_SIGNING_KEY":                  base64.StdEncoding.EncodeToString(privateKey),
+		"CHIRYPTO_AUTH_JWT_PUBLIC_KEYS":                  string(publicKeys),
+		"CHIRYPTO_AUTH_REFRESH_DERIVATION_ACTIVE_KEY_ID": "test-refresh-key",
+		"CHIRYPTO_AUTH_REFRESH_DERIVATION_KEYS":          string(refreshKeys),
 	}
 }

@@ -1,0 +1,120 @@
+package identity
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+var (
+	ErrNotFound           = errors.New("identity record not found")
+	ErrEmailTaken         = errors.New("email is already registered")
+	ErrInvalidInput       = errors.New("invalid identity input")
+	ErrInvalidCredentials = errors.New("invalid email or password")
+	ErrInvalidToken       = errors.New("invalid or expired credential")
+	ErrUnavailable        = errors.New("identity dependency is unavailable")
+)
+
+const (
+	AccessTokenLifetime = 15 * time.Minute
+	SessionLifetime     = 30 * 24 * time.Hour
+)
+
+type User struct {
+	ID           uuid.UUID
+	Email        string
+	PasswordHash string
+	Disabled     bool
+}
+
+type NewUser struct {
+	ID           uuid.UUID
+	Email        string
+	PasswordHash string
+	CreatedAt    time.Time
+}
+
+type SessionRecord struct {
+	ID               uuid.UUID
+	UserID           uuid.UUID
+	CreatedAt        time.Time
+	ExpiresAt        time.Time
+	RefreshTokenID   uuid.UUID
+	RefreshTokenHash []byte
+}
+
+type RefreshTokenState struct {
+	RefreshTokenID     uuid.UUID
+	UserID             uuid.UUID
+	SessionID          uuid.UUID
+	Consumed           bool
+	SessionRevoked     bool
+	UserDisabled       bool
+	ExpiresAt          time.Time
+	IdempotencyKeyHash []byte
+	DerivationKeyID    string
+}
+
+type RefreshTokenRecord struct {
+	ID                 uuid.UUID
+	SessionID          uuid.UUID
+	Hash               []byte
+	IdempotencyKeyHash []byte
+	DerivationKeyID    string
+	CreatedAt          time.Time
+}
+
+type RotationOutcome uint8
+
+const (
+	RotationInvalid RotationOutcome = iota
+	RotationSucceeded
+	RotationReused
+	RotationDuplicate
+)
+
+type RotationResult struct {
+	Outcome         RotationOutcome
+	SuccessorHash   []byte
+	DerivationKeyID string
+}
+
+type Repository interface {
+	Register(context.Context, NewUser, SessionRecord) error
+	UserByEmail(context.Context, string) (User, error)
+	CreateSession(context.Context, SessionRecord) error
+	RefreshTokenByHash(context.Context, []byte) (RefreshTokenState, error)
+	RotateRefreshToken(context.Context, []byte, []byte, *RefreshTokenRecord, time.Time) (RotationResult, error)
+	RevokeSession(context.Context, uuid.UUID, uuid.UUID, time.Time) error
+	SessionActive(context.Context, uuid.UUID, uuid.UUID, time.Time) (bool, error)
+}
+
+type PasswordHasher interface {
+	Hash([]byte) (string, error)
+	Verify([]byte, string) bool
+}
+
+type AccessClaims struct {
+	UserID    uuid.UUID
+	SessionID uuid.UUID
+}
+
+type AccessTokens interface {
+	Issue(uuid.UUID, uuid.UUID, time.Time) (string, time.Time, error)
+	Verify(string, time.Time) (AccessClaims, error)
+}
+
+type RefreshTokenDeriver interface {
+	ActiveKeyID() string
+	Derive(string, uuid.UUID, string) (string, error)
+}
+
+type TokenPair struct {
+	UserID       uuid.UUID
+	Email        string
+	AccessToken  string
+	RefreshToken string
+	ExpiresIn    int64
+}

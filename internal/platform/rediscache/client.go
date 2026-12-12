@@ -44,6 +44,14 @@ type Client struct {
 	client *redis.Client
 }
 
+const rateLimitScript = `
+local count = redis.call('INCR', KEYS[1])
+if redis.call('PTTL', KEYS[1]) < 0 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+end
+return count
+`
+
 func NewClient(ctx context.Context, connectionURL string, settings Settings) (*Client, error) {
 	if err := validateSettings(settings); err != nil {
 		return nil, err
@@ -82,6 +90,20 @@ func (c *Client) Check(ctx context.Context) error {
 		return errors.New("Redis dependency is unavailable")
 	}
 	return nil
+}
+
+func (c *Client) Allow(ctx context.Context, key string, limit int64, window time.Duration) (bool, error) {
+	if c == nil || c.client == nil {
+		return false, errors.New("Redis client is not initialized")
+	}
+	if len(key) == 0 || len(key) > 256 || limit < 1 || limit > 10000 || window < time.Millisecond || window > 24*time.Hour {
+		return false, errors.New("invalid rate-limit settings")
+	}
+	count, err := c.client.Eval(ctx, rateLimitScript, []string{key}, window.Milliseconds()).Int64()
+	if err != nil {
+		return false, errors.New("Redis rate-limit operation failed")
+	}
+	return count <= limit, nil
 }
 
 func (c *Client) Close() error {

@@ -1,0 +1,435 @@
+package identity
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+func TestRegisterCreatesHashedAccountAndSession(t *testing.T) {
+	service, repository, _, now := newTestService(t)
+	pair, err := service.Register(context.Background(), "  Person@Example.com ", "a sufficiently long password")
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	if pair.Email != "Person@Example.com" || pair.UserID == uuid.Nil || pair.AccessToken == "" || len(pair.RefreshToken) != 43 {
+		t.Fatalf("registration response missing expected identity/session fields: %+v", pair)
+	}
+	if repository.registeredUser.Email != pair.Email || repository.registeredUser.PasswordHash == "a sufficiently long password" {
+		t.Fatalf("registered user was not normalized/hashed: %+v", repository.registeredUser)
+	}
+	if !repository.registeredUser.CreatedAt.Equal(now) || !repository.session.ExpiresAt.Equal(now.Add(SessionLifetime)) {
+		t.Fatalf("unexpected UTC account/session times: user=%s session expiry=%s", repository.registeredUser.CreatedAt, repository.session.ExpiresAt)
+	}
+	storedHash := hashRefreshToken(pair.RefreshToken)
+	if len(repository.session.RefreshTokenHash) != sha256.Size || string(repository.session.RefreshTokenHash) != string(storedHash[:]) {
+		t.Fatal("repository did not receive only the refresh-token SHA-256 hash")
+	}
+	if _, err := service.ValidateAccess(context.Background(), pair.AccessToken); err != nil {
+		t.Fatalf("validate issued access token: %v", err)
+	}
+}
+
+func TestRegisterRejectsInvalidInputAndDuplicateEmail(t *testing.T) {
+	service, _, _, _ := newTestService(t)
+	if _, err := service.Register(context.Background(), "display name <person@example.com>", "a sufficiently long password"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("invalid email error = %v, want ErrInvalidInput", err)
+	}
+	if _, err := service.Register(context.Background(), "person@example.com", "short"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("short password error = %v, want ErrInvalidInput", err)
+	}
+	pair, err := service.Register(context.Background(), "person@example.com", "a sufficiently long password")
+	if err != nil {
+		t.Fatalf("first registration: %v", err)
+	}
+	if _, err := service.Register(context.Background(), "PERSON@example.com", "another sufficiently long password"); !errors.Is(err, ErrEmailTaken) {
+		t.Fatalf("duplicate email error = %v, want ErrEmailTaken", err)
+	}
+	if pair.UserID == uuid.Nil {
+		t.Fatal("first registration returned a nil user ID")
+	}
+}
+
+func TestPasswordHashConcurrencyIsBounded(t *testing.T) {
+	service, _, _, _ := newTestService(t)
+	blocker := &blockingHasher{started: make(chan struct{}, maximumPasswordHashConcurrency), release: make(chan struct{})}
+	t.Cleanup(func() {
+		select {
+		case <-blocker.release:
+		default:
+			close(blocker.release)
+		}
+	})
+	service.hasher = blocker
+	results := make([]chan error, maximumPasswordHashConcurrency)
+	for index := range results {
+		results[index] = make(chan error, 1)
+		go func(index int) {
+			_, err := service.Register(context.Background(), fmt.Sprintf("person-%d@example.com", index), "first password is long enough")
+			results[index] <- err
+		}(index)
+	}
+	for range results {
+		select {
+		case <-blocker.started:
+		case <-time.After(time.Second):
+			t.Fatal("password hash did not start")
+		}
+	}
+	thirdResult := make(chan error, 1)
+	go func() {
+		_, err := service.Register(context.Background(), "third@example.com", "third password is long enough")
+		thirdResult <- err
+	}()
+	select {
+	case err := <-thirdResult:
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("over-capacity registration error = %v, want ErrUnavailable", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("over-capacity password hash did not fail fast")
+	}
+	close(blocker.release)
+	for _, result := range results {
+		if err := <-result; err != nil {
+			t.Fatalf("registration failed after releasing hash slots: %v", err)
+		}
+	}
+}
+
+func TestLoginDoesNotDistinguishUnknownAndIncorrectCredentials(t *testing.T) {
+	service, repository, _, _ := newTestService(t)
+	_, unknownErr := service.Login(context.Background(), "unknown@example.com", "a sufficiently long password")
+	repository.users[strings.ToLower("known@example.com")] = User{
+		ID: uuid.New(), Email: "known@example.com", PasswordHash: "hash:the correct password",
+	}
+	_, incorrectErr := service.Login(context.Background(), "known@example.com", "a sufficiently long password")
+	if !errors.Is(unknownErr, ErrInvalidCredentials) || !errors.Is(incorrectErr, ErrInvalidCredentials) {
+		t.Fatalf("unknown account error=%v, incorrect password error=%v", unknownErr, incorrectErr)
+	}
+	if unknownErr.Error() != incorrectErr.Error() {
+		t.Fatalf("credential failures differ: unknown=%q incorrect=%q", unknownErr, incorrectErr)
+	}
+}
+
+func TestLoginRejectsDisabledUser(t *testing.T) {
+	service, repository, _, _ := newTestService(t)
+	repository.users["disabled@example.com"] = User{
+		ID: uuid.New(), Email: "disabled@example.com", PasswordHash: "hash:a sufficiently long password", Disabled: true,
+	}
+	if _, err := service.Login(context.Background(), "disabled@example.com", "a sufficiently long password"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("disabled-user login error = %v, want ErrInvalidCredentials", err)
+	}
+}
+
+func TestRefreshRetriesAreIdempotentAndDifferentKeyIsReplay(t *testing.T) {
+	service, repository, _, now := newTestService(t)
+	userID, sessionID, oldToken := seedRefreshToken(t, repository, now)
+	idempotencyKey, err := uuid.NewRandom()
+	if err != nil {
+		t.Fatalf("generate idempotency key: %v", err)
+	}
+	first, err := service.Refresh(context.Background(), oldToken, idempotencyKey)
+	if err != nil {
+		t.Fatalf("first refresh: %v", err)
+	}
+	second, err := service.Refresh(context.Background(), oldToken, idempotencyKey)
+	if err != nil {
+		t.Fatalf("idempotent refresh retry: %v", err)
+	}
+	if first.RefreshToken != second.RefreshToken || first.UserID != userID || second.UserID != userID || first.RefreshToken == oldToken {
+		t.Fatalf("refresh results do not preserve one successor: first=%+v second=%+v", first, second)
+	}
+	if first.AccessToken == second.AccessToken {
+		t.Fatal("retry unexpectedly reused the prior access token rather than issuing a fresh short-lived token")
+	}
+	differentKey, err := uuid.NewRandom()
+	if err != nil {
+		t.Fatalf("generate second idempotency key: %v", err)
+	}
+	if _, err := service.Refresh(context.Background(), oldToken, differentKey); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("different-key reuse error = %v, want ErrInvalidToken", err)
+	}
+	active, err := repository.SessionActive(context.Background(), userID, sessionID, now)
+	if err != nil {
+		t.Fatalf("check revoked session: %v", err)
+	}
+	if active {
+		t.Fatal("different-key reuse did not revoke the session family")
+	}
+}
+
+func TestRefreshRejectsExpiredAndMalformedTokens(t *testing.T) {
+	service, repository, _, now := newTestService(t)
+	_, _, oldToken := seedRefreshToken(t, repository, now)
+	oldHash := hashRefreshToken(oldToken)
+	repository.refreshByHash[hashKey(oldHash[:])].state.ExpiresAt = now.Add(-time.Second)
+	key, err := uuid.NewRandom()
+	if err != nil {
+		t.Fatalf("generate idempotency key: %v", err)
+	}
+	if _, err := service.Refresh(context.Background(), oldToken, key); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("expired token error = %v, want ErrInvalidToken", err)
+	}
+	if _, err := service.Refresh(context.Background(), "not-a-refresh-token", key); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("malformed token error = %v, want ErrInvalidToken", err)
+	}
+}
+
+func TestLogoutRevokesSessionAndAccessValidationRejectsIt(t *testing.T) {
+	service, _, _, _ := newTestService(t)
+	pair, err := service.Register(context.Background(), "person@example.com", "a sufficiently long password")
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	if err := service.Logout(context.Background(), pair.AccessToken); err != nil {
+		t.Fatalf("logout: %v", err)
+	}
+	if _, err := service.ValidateAccess(context.Background(), pair.AccessToken); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("validate after logout error = %v, want ErrInvalidToken", err)
+	}
+}
+
+func TestNormalizeEmailTrimsAndRejectsDisplayNames(t *testing.T) {
+	email, err := NormalizeEmail("  person@example.com  ")
+	if err != nil || email != "person@example.com" {
+		t.Fatalf("NormalizeEmail = %q, %v", email, err)
+	}
+	if _, err := NormalizeEmail("Person <person@example.com>"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("display-name email error = %v, want ErrInvalidInput", err)
+	}
+}
+
+type fakeRepository struct {
+	users          map[string]User
+	refreshByHash  map[string]*fakeRefreshRecord
+	sessions       map[uuid.UUID]bool
+	registeredUser NewUser
+	session        SessionRecord
+}
+
+type fakeRefreshRecord struct {
+	state         RefreshTokenState
+	successorHash []byte
+}
+
+func newFakeRepository() *fakeRepository {
+	return &fakeRepository{
+		users:         make(map[string]User),
+		refreshByHash: make(map[string]*fakeRefreshRecord),
+		sessions:      make(map[uuid.UUID]bool),
+	}
+}
+
+func (r *fakeRepository) Register(_ context.Context, user NewUser, session SessionRecord) error {
+	key := strings.ToLower(user.Email)
+	if _, exists := r.users[key]; exists {
+		return ErrEmailTaken
+	}
+	r.users[key] = User{ID: user.ID, Email: user.Email, PasswordHash: user.PasswordHash}
+	r.registeredUser = user
+	r.saveSession(session)
+	return nil
+}
+
+func (r *fakeRepository) UserByEmail(_ context.Context, email string) (User, error) {
+	user, ok := r.users[strings.ToLower(email)]
+	if !ok {
+		return User{}, ErrNotFound
+	}
+	return user, nil
+}
+
+func (r *fakeRepository) CreateSession(_ context.Context, session SessionRecord) error {
+	r.saveSession(session)
+	return nil
+}
+
+func (r *fakeRepository) RefreshTokenByHash(_ context.Context, hash []byte) (RefreshTokenState, error) {
+	record, ok := r.refreshByHash[hashKey(hash)]
+	if !ok {
+		return RefreshTokenState{}, ErrNotFound
+	}
+	return record.state, nil
+}
+
+func (r *fakeRepository) RotateRefreshToken(_ context.Context, oldHash, idempotencyKeyHash []byte, replacement *RefreshTokenRecord, now time.Time) (RotationResult, error) {
+	record, ok := r.refreshByHash[hashKey(oldHash)]
+	if !ok {
+		return RotationResult{Outcome: RotationInvalid}, nil
+	}
+	if !record.state.ExpiresAt.After(now) || record.state.SessionRevoked || record.state.UserDisabled {
+		return RotationResult{Outcome: RotationInvalid}, nil
+	}
+	if record.state.Consumed {
+		if string(record.state.IdempotencyKeyHash) == string(idempotencyKeyHash) && r.sessions[record.state.SessionID] {
+			return RotationResult{Outcome: RotationDuplicate, SuccessorHash: record.successorHash, DerivationKeyID: record.state.DerivationKeyID}, nil
+		}
+		r.sessions[record.state.SessionID] = false
+		record.state.SessionRevoked = true
+		return RotationResult{Outcome: RotationReused}, nil
+	}
+	if replacement == nil {
+		return RotationResult{Outcome: RotationInvalid}, nil
+	}
+	record.state.Consumed = true
+	record.state.IdempotencyKeyHash = append([]byte(nil), idempotencyKeyHash...)
+	record.state.DerivationKeyID = replacement.DerivationKeyID
+	record.successorHash = append([]byte(nil), replacement.Hash...)
+	return RotationResult{Outcome: RotationSucceeded}, nil
+}
+
+func (r *fakeRepository) RevokeSession(_ context.Context, userID, sessionID uuid.UUID, _ time.Time) error {
+	if _, ok := r.sessions[sessionID]; ok {
+		if user, found := r.usersByID(userID); found && user.ID == userID {
+			r.sessions[sessionID] = false
+		}
+	}
+	return nil
+}
+
+func (r *fakeRepository) SessionActive(_ context.Context, userID, sessionID uuid.UUID, _ time.Time) (bool, error) {
+	user, ok := r.usersByID(userID)
+	return ok && user.ID == userID && r.sessions[sessionID], nil
+}
+
+func (r *fakeRepository) saveSession(session SessionRecord) {
+	r.session = session
+	r.sessions[session.ID] = true
+	r.refreshByHash[hashKey(session.RefreshTokenHash)] = &fakeRefreshRecord{state: RefreshTokenState{
+		RefreshTokenID: session.RefreshTokenID,
+		UserID:         session.UserID,
+		SessionID:      session.ID,
+		ExpiresAt:      session.ExpiresAt,
+	}}
+}
+
+func (r *fakeRepository) usersByID(userID uuid.UUID) (User, bool) {
+	for _, user := range r.users {
+		if user.ID == userID {
+			return user, true
+		}
+	}
+	return User{}, false
+}
+
+type fakeHasher struct{}
+
+func (fakeHasher) Hash(value []byte) (string, error) {
+	return "hash:" + string(value), nil
+}
+
+func (fakeHasher) Verify(value []byte, encoded string) bool {
+	return encoded == "hash:"+string(value)
+}
+
+type blockingHasher struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (h *blockingHasher) Hash(value []byte) (string, error) {
+	if string(value) != "chirypto-invalid-account-password" {
+		select {
+		case h.started <- struct{}{}:
+		default:
+		}
+		<-h.release
+	}
+	return fakeHasher{}.Hash(value)
+}
+
+func (h *blockingHasher) Verify(value []byte, encoded string) bool {
+	return fakeHasher{}.Verify(value, encoded)
+}
+
+type fakeAccessTokens struct {
+	issued map[string]AccessClaims
+	next   int
+}
+
+func (f *fakeAccessTokens) Issue(userID, sessionID uuid.UUID, issuedAt time.Time) (string, time.Time, error) {
+	f.next++
+	token := fmt.Sprintf("access-token-%d", f.next)
+	f.issued[token] = AccessClaims{UserID: userID, SessionID: sessionID}
+	return token, issuedAt.Add(AccessTokenLifetime), nil
+}
+
+func (f *fakeAccessTokens) Verify(token string, _ time.Time) (AccessClaims, error) {
+	claims, ok := f.issued[token]
+	if !ok {
+		return AccessClaims{}, ErrInvalidToken
+	}
+	return claims, nil
+}
+
+type fakeRefreshDeriver struct {
+	activeKeyID string
+}
+
+func (d fakeRefreshDeriver) ActiveKeyID() string {
+	return d.activeKeyID
+}
+
+func (d fakeRefreshDeriver) Derive(previousToken string, idempotencyKey uuid.UUID, keyID string) (string, error) {
+	if keyID == "" || (keyID != d.activeKeyID && keyID != "old-key") {
+		return "", errors.New("unknown key")
+	}
+	value := sha256.Sum256([]byte(previousToken + idempotencyKey.String() + keyID))
+	return base64.RawURLEncoding.EncodeToString(value[:]), nil
+}
+
+func newTestService(t *testing.T) (*Service, *fakeRepository, *fakeAccessTokens, time.Time) {
+	t.Helper()
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.FixedZone("test", -7*60*60))
+	repository := newFakeRepository()
+	access := &fakeAccessTokens{issued: make(map[string]AccessClaims)}
+	service, err := NewService(repository, fakeHasher{}, access, fakeRefreshDeriver{activeKeyID: "current-key"}, func() time.Time { return now })
+	if err != nil {
+		t.Fatalf("create identity service: %v", err)
+	}
+	return service, repository, access, now.UTC()
+}
+
+func seedRefreshToken(t *testing.T, repository *fakeRepository, now time.Time) (uuid.UUID, uuid.UUID, string) {
+	t.Helper()
+	userID, err := uuid.NewRandom()
+	if err != nil {
+		t.Fatalf("generate user ID: %v", err)
+	}
+	sessionID, err := uuid.NewRandom()
+	if err != nil {
+		t.Fatalf("generate session ID: %v", err)
+	}
+	refreshID, err := uuid.NewRandom()
+	if err != nil {
+		t.Fatalf("generate refresh-token ID: %v", err)
+	}
+	var tokenBytes [32]byte
+	if _, err := rand.Read(tokenBytes[:]); err != nil {
+		t.Fatalf("generate refresh token: %v", err)
+	}
+	oldToken := base64.RawURLEncoding.EncodeToString(tokenBytes[:])
+	tokenHash := hashRefreshToken(oldToken)
+	repository.users["refresh@example.com"] = User{ID: userID, Email: "refresh@example.com", PasswordHash: "hash:a sufficiently long password"}
+	repository.sessions[sessionID] = true
+	repository.refreshByHash[hashKey(tokenHash[:])] = &fakeRefreshRecord{state: RefreshTokenState{
+		RefreshTokenID: refreshID,
+		UserID:         userID,
+		SessionID:      sessionID,
+		ExpiresAt:      now.Add(SessionLifetime),
+	}}
+	return userID, sessionID, oldToken
+}
+
+func hashKey(value []byte) string {
+	return fmt.Sprintf("%x", value)
+}
