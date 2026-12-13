@@ -190,6 +190,31 @@ func (q *Queries) FindUserByEmail(ctx context.Context, lower string) (FindUserBy
 	return i, err
 }
 
+const findUserProfile = `-- name: FindUserProfile :one
+SELECT id, email, created_at
+FROM users
+WHERE id = $1
+  AND id = $2
+`
+
+type FindUserProfileParams struct {
+	OwnerID  pgtype.UUID `json:"owner_id"`
+	TargetID pgtype.UUID `json:"target_id"`
+}
+
+type FindUserProfileRow struct {
+	ID        pgtype.UUID        `json:"id"`
+	Email     string             `json:"email"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) FindUserProfile(ctx context.Context, arg FindUserProfileParams) (FindUserProfileRow, error) {
+	row := q.db.QueryRow(ctx, findUserProfile, arg.OwnerID, arg.TargetID)
+	var i FindUserProfileRow
+	err := row.Scan(&i.ID, &i.Email, &i.CreatedAt)
+	return i, err
+}
+
 const isSessionActive = `-- name: IsSessionActive :one
 SELECT EXISTS (
     SELECT 1

@@ -29,6 +29,12 @@ type User struct {
 	Disabled     bool
 }
 
+type Profile struct {
+	ID        uuid.UUID
+	Email     string
+	CreatedAt time.Time
+}
+
 type NewUser struct {
 	ID           uuid.UUID
 	Email        string
@@ -84,6 +90,7 @@ type RotationResult struct {
 type Repository interface {
 	Register(context.Context, NewUser, SessionRecord) error
 	UserByEmail(context.Context, string) (User, error)
+	UserProfile(context.Context, uuid.UUID, uuid.UUID) (Profile, error)
 	CreateSession(context.Context, SessionRecord) error
 	RefreshTokenByHash(context.Context, []byte) (RefreshTokenState, error)
 	RotateRefreshToken(context.Context, []byte, []byte, *RefreshTokenRecord, time.Time) (RotationResult, error)

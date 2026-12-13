@@ -120,6 +120,20 @@ func (s *Service) Login(ctx context.Context, email, password string) (TokenPair,
 	return pair, nil
 }
 
+func (s *Service) GetProfile(ctx context.Context, ownerID, targetID uuid.UUID) (Profile, error) {
+	if ownerID == uuid.Nil || targetID == uuid.Nil {
+		return Profile{}, ErrNotFound
+	}
+	profile, err := s.repository.UserProfile(ctx, ownerID, targetID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return Profile{}, ErrNotFound
+		}
+		return Profile{}, dependencyError("load user profile", err)
+	}
+	return profile, nil
+}
+
 func (s *Service) Refresh(ctx context.Context, rawToken string, idempotencyKey uuid.UUID) (TokenPair, error) {
 	if _, err := parseRefreshToken(rawToken); err != nil || idempotencyKey.Version() != 4 || idempotencyKey.Variant() != uuid.RFC4122 {
 		return TokenPair{}, ErrInvalidToken

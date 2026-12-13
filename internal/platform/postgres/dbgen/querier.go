@@ -18,6 +18,7 @@ type Querier interface {
 	FindRefreshToken(ctx context.Context, tokenHash []byte) (FindRefreshTokenRow, error)
 	FindUnconsumedSuccessorHash(ctx context.Context, id pgtype.UUID) ([]byte, error)
 	FindUserByEmail(ctx context.Context, lower string) (FindUserByEmailRow, error)
+	FindUserProfile(ctx context.Context, arg FindUserProfileParams) (FindUserProfileRow, error)
 	IsSessionActive(ctx context.Context, arg IsSessionActiveParams) (bool, error)
 	LockRefreshToken(ctx context.Context, tokenHash []byte) (LockRefreshTokenRow, error)
 	RevokeSession(ctx context.Context, arg RevokeSessionParams) (int64, error)

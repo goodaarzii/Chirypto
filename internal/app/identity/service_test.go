@@ -208,12 +208,39 @@ func TestNormalizeEmailTrimsAndRejectsDisplayNames(t *testing.T) {
 	}
 }
 
+func TestGetProfileUsesOwnerScopedRepositoryLookup(t *testing.T) {
+	service, repository, _, _ := newTestService(t)
+	ownerID := uuid.New()
+	profile := Profile{ID: ownerID, Email: "owner@example.com", CreatedAt: time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)}
+	repository.profile = profile
+
+	got, err := service.GetProfile(context.Background(), ownerID, ownerID)
+	if err != nil || got != profile {
+		t.Fatalf("GetProfile = %+v, %v; want %+v", got, err, profile)
+	}
+	if repository.profileOwnerID != ownerID || repository.profileTargetID != ownerID {
+		t.Fatalf("repository owner/target = %s/%s, want %s/%s", repository.profileOwnerID, repository.profileTargetID, ownerID, ownerID)
+	}
+
+	otherID := uuid.New()
+	if _, err := service.GetProfile(context.Background(), ownerID, otherID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-user profile error = %v, want ErrNotFound", err)
+	}
+	if repository.profileOwnerID != ownerID || repository.profileTargetID != otherID {
+		t.Fatalf("cross-user lookup owner/target = %s/%s, want %s/%s", repository.profileOwnerID, repository.profileTargetID, ownerID, otherID)
+	}
+}
+
 type fakeRepository struct {
-	users          map[string]User
-	refreshByHash  map[string]*fakeRefreshRecord
-	sessions       map[uuid.UUID]bool
-	registeredUser NewUser
-	session        SessionRecord
+	users           map[string]User
+	refreshByHash   map[string]*fakeRefreshRecord
+	sessions        map[uuid.UUID]bool
+	registeredUser  NewUser
+	session         SessionRecord
+	profile         Profile
+	profileOwnerID  uuid.UUID
+	profileTargetID uuid.UUID
+	profileErr      error
 }
 
 type fakeRefreshRecord struct {
@@ -246,6 +273,18 @@ func (r *fakeRepository) UserByEmail(_ context.Context, email string) (User, err
 		return User{}, ErrNotFound
 	}
 	return user, nil
+}
+
+func (r *fakeRepository) UserProfile(_ context.Context, ownerID, targetID uuid.UUID) (Profile, error) {
+	r.profileOwnerID = ownerID
+	r.profileTargetID = targetID
+	if r.profileErr != nil {
+		return Profile{}, r.profileErr
+	}
+	if ownerID != targetID || r.profile.ID != targetID {
+		return Profile{}, ErrNotFound
+	}
+	return r.profile, nil
 }
 
 func (r *fakeRepository) CreateSession(_ context.Context, session SessionRecord) error {

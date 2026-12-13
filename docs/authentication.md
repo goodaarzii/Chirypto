@@ -10,8 +10,11 @@ The current backend slice provides:
 | `POST` | `/api/v1/auth/login` | Verify credentials and create a session |
 | `POST` | `/api/v1/auth/refresh` | Rotate or recover the matching idempotent refresh result |
 | `POST` | `/api/v1/auth/logout` | Revoke the session family identified by the bearer access token |
+| `GET` | `/api/v1/users/{user_id}/profile` | Read the authenticated user's account profile |
 
 Registration and login return a short-lived access JWT and an opaque refresh token in a `Cache-Control: no-store` JSON response. Logout requires `Authorization: Bearer <access-token>`. Refresh requires a JSON `refresh_token` and an `Idempotency-Key` header containing a client-generated UUID v4. A client must persist and reuse the same idempotency key when retrying that refresh attempt.
+
+Profile reads require a valid bearer access token and an active PostgreSQL session. The requested `user_id` must match the user in the token; the repository query also constrains both IDs, and missing/cross-user profiles return the same `404`. The response is `Cache-Control: no-store`. This is a read-only account profile (ID, email, creation time); email remains unverified, and profile preferences are not implemented.
 
 Refresh idempotency is deliberately bounded: the same key can recover the same successor while that successor is still unconsumed and the session remains active. A different key or reuse after a subsequent rotation is treated as replay and revokes the session family. Serialize refresh operations for each session.
 
@@ -82,4 +85,4 @@ For JWT rotation, deploy the new public key to the verification ring before swit
 
 ## Not implemented / deployment caveats
 
-Browser cookie sessions/CSRF, mobile secure-storage integration, email verification, password reset, MFA, user profile, audit events, and resource ownership authorization are not part of this slice. Registration does not establish mailbox ownership. The migration and repository logic have not yet been exercised against a live PostgreSQL server in this environment; run database migration and integration checks before relying on this implementation.
+Browser cookie sessions/CSRF, mobile secure-storage integration, email verification, password reset, MFA, profile preferences, audit events, and ownership checks for future resource types are not part of this slice. Ownership enforcement currently covers only the account-profile read. Registration does not establish mailbox ownership. The migration and repository logic have not yet been exercised against a live PostgreSQL server in this environment; run database migration and integration checks before relying on this implementation.

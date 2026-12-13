@@ -80,6 +80,27 @@ func (r *Repository) UserByEmail(ctx context.Context, email string) (identity.Us
 	}, nil
 }
 
+func (r *Repository) UserProfile(ctx context.Context, ownerID, targetID uuid.UUID) (identity.Profile, error) {
+	row, err := dbgen.New(r.pool).FindUserProfile(ctx, dbgen.FindUserProfileParams{
+		OwnerID:  uuidValue(ownerID),
+		TargetID: uuidValue(targetID),
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return identity.Profile{}, identity.ErrNotFound
+	}
+	if err != nil {
+		return identity.Profile{}, fmt.Errorf("query user profile: %w", err)
+	}
+	profileID, err := uuidValueFromDB(row.ID)
+	if err != nil {
+		return identity.Profile{}, fmt.Errorf("decode profile user ID: %w", err)
+	}
+	if !row.CreatedAt.Valid {
+		return identity.Profile{}, errors.New("database profile creation time is null")
+	}
+	return identity.Profile{ID: profileID, Email: row.Email, CreatedAt: row.CreatedAt.Time.UTC()}, nil
+}
+
 func (r *Repository) CreateSession(ctx context.Context, session identity.SessionRecord) error {
 	tx, queries, err := r.begin(ctx)
 	if err != nil {

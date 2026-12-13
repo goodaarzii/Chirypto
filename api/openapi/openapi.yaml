@@ -3,9 +3,9 @@ info:
   title: Chirypto Public API
   version: 1.0.0
   description: >-
-    Password registration and session endpoints for the Public API. Browser-cookie
-    sessions, email verification, password recovery, MFA, and profile operations are
-    not implemented.
+    Password registration, session, and current-user profile endpoints for the Public API.
+    Browser-cookie sessions, profile preferences, email verification, password recovery,
+    and MFA are not implemented.
 jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
 servers:
   - url: /api/v1
@@ -133,6 +133,37 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /users/{user_id}/profile:
+    get:
+      operationId: getUserProfile
+      summary: Read the authenticated user's profile
+      description: Returns a profile only when the path user ID belongs to the authenticated principal; a missing or other user's profile returns the same 404 response.
+      security:
+        - AccessToken: []
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Current user's account profile
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserProfile'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 components:
   securitySchemes:
     AccessToken:
@@ -237,6 +268,24 @@ components:
           type: string
           pattern: '^[A-Za-z0-9_-]{43}$'
           writeOnly: true
+    UserProfile:
+      type: object
+      additionalProperties: false
+      required:
+        - user_id
+        - email
+        - created_at
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+          description: The account email address; email ownership has not been verified.
+        created_at:
+          type: string
+          format: date-time
   responses:
     BadRequest:
       description: Invalid request
@@ -252,6 +301,12 @@ components:
             $ref: '#/components/schemas/ErrorEnvelope'
     Conflict:
       description: Registration conflicts with an existing account
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    NotFound:
+      description: The profile does not exist or is not owned by the authenticated user
       content:
         application/json:
           schema:

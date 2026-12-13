@@ -27,6 +27,7 @@ type AuthService interface {
 	Refresh(context.Context, string, uuid.UUID) (identity.TokenPair, error)
 	Logout(context.Context, string) error
 	ValidateAccess(context.Context, string) (identity.AccessClaims, error)
+	GetProfile(context.Context, uuid.UUID, uuid.UUID) (identity.Profile, error)
 }
 
 type RateLimiter interface {
@@ -56,6 +57,12 @@ type tokenResponse struct {
 	RefreshToken string `json:"refresh_token"`
 }
 
+type profileResponse struct {
+	UserID    string    `json:"user_id"`
+	Email     string    `json:"email"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
 type principalContextKey struct{}
 
 func NewAuthHandler(service AuthService, limiter RateLimiter) *AuthHandler {
@@ -67,6 +74,7 @@ func (h *AuthHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/auth/login", h.login)
 	mux.HandleFunc("/api/v1/auth/refresh", h.refresh)
 	mux.HandleFunc("/api/v1/auth/logout", h.logout)
+	mux.Handle("/api/v1/users/", h.RequireAuthentication(http.HandlerFunc(h.profile)))
 }
 
 func (h *AuthHandler) register(w http.ResponseWriter, r *http.Request) {
@@ -206,6 +214,50 @@ func (h *AuthHandler) logout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *AuthHandler) profile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeFault(w, r, apierror.MethodNotAllowed, nil)
+		return
+	}
+	resourcePath := strings.TrimPrefix(r.URL.Path, "/api/v1/users/")
+	parts := strings.Split(resourcePath, "/")
+	if len(parts) != 2 || parts[1] != "profile" {
+		writeFault(w, r, apierror.NotFound, nil)
+		return
+	}
+	targetID, err := uuid.Parse(parts[0])
+	if err != nil || targetID == uuid.Nil {
+		writeFault(w, r, apierror.NotFound, nil)
+		return
+	}
+	principal, ok := PrincipalFromContext(r.Context())
+	if !ok {
+		writeBearerFault(w, r, apierror.Unauthenticated, identity.ErrInvalidToken)
+		return
+	}
+	profile, err := h.service.GetProfile(r.Context(), principal.UserID, targetID)
+	if err != nil {
+		switch {
+		case errors.Is(err, identity.ErrNotFound):
+			writeFault(w, r, apierror.NotFound, err)
+		case errors.Is(err, identity.ErrUnavailable):
+			writeFault(w, r, apierror.ServiceUnavailable, err)
+		default:
+			writeFault(w, r, apierror.InternalError, err)
+		}
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(profileResponse{
+		UserID:    profile.ID.String(),
+		Email:     profile.Email,
+		CreatedAt: profile.CreatedAt.UTC(),
+	}); err != nil {
+		return
+	}
 }
 
 func (h *AuthHandler) RequireAuthentication(next http.Handler) http.Handler {

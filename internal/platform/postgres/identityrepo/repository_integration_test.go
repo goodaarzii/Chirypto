@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"testing"
@@ -90,6 +91,17 @@ func TestRefreshRotationIsIdempotentAndRevokesOnReplay(t *testing.T) {
 	})
 	if err := repository.Register(ctx, user, session); err != nil {
 		t.Fatalf("register integration identity: %v", err)
+	}
+	profile, err := repository.UserProfile(ctx, userID, userID)
+	if err != nil || profile.ID != userID || profile.Email != user.Email || profile.CreatedAt.IsZero() {
+		t.Fatalf("owner profile=%+v error=%v", profile, err)
+	}
+	otherUserID, err := uuid.NewRandom()
+	if err != nil {
+		t.Fatalf("generate other user ID: %v", err)
+	}
+	if _, err := repository.UserProfile(ctx, userID, otherUserID); !errors.Is(err, identity.ErrNotFound) {
+		t.Fatalf("cross-user profile error=%v, want ErrNotFound", err)
 	}
 	var storedHash []byte
 	if err := pool.QueryRow(ctx, `SELECT token_hash FROM refresh_tokens WHERE id = $1`, refreshID).Scan(&storedHash); err != nil {

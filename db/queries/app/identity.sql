@@ -7,6 +7,12 @@ SELECT id, email, password_hash, disabled_at
 FROM users
 WHERE lower(email) = lower($1);
 
+-- name: FindUserProfile :one
+SELECT id, email, created_at
+FROM users
+WHERE id = sqlc.arg(owner_id)
+  AND id = sqlc.arg(target_id);
+
 -- name: CreateSession :exec
 INSERT INTO sessions (id, user_id, created_at, last_used_at, expires_at)
 VALUES ($1, $2, $3, $3, $4);

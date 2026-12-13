@@ -157,6 +157,62 @@ func TestRequireAuthenticationAddsPrincipalToContext(t *testing.T) {
 	}
 }
 
+func TestProfileRouteRequiresAuthentication(t *testing.T) {
+	userID := uuid.New()
+	response := serveAuthRequest(t, &fakeAuthService{}, &fakeRateLimiter{allowed: true}, http.MethodGet,
+		"/api/v1/users/"+userID.String()+"/profile", "", "", nil)
+	if response.Code != http.StatusUnauthorized || response.Header().Get("WWW-Authenticate") == "" {
+		t.Fatalf("unauthenticated profile status=%d challenge=%q body=%s", response.Code, response.Header().Get("WWW-Authenticate"), response.Body.String())
+	}
+}
+
+func TestProfileRouteEnforcesOwnerAndReturnsCurrentProfile(t *testing.T) {
+	ownerID, otherID, sessionID := uuid.New(), uuid.New(), uuid.New()
+	createdAt := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	service := &fakeAuthService{
+		claims:        identity.AccessClaims{UserID: ownerID, SessionID: sessionID},
+		profileResult: identity.Profile{ID: ownerID, Email: "owner@example.com", CreatedAt: createdAt},
+	}
+	headers := http.Header{"Authorization": []string{"Bearer access-secret"}}
+	path := "/api/v1/users/" + ownerID.String() + "/profile"
+	response := serveAuthRequest(t, service, &fakeRateLimiter{allowed: true}, http.MethodGet, path, "", "", headers)
+	if response.Code != http.StatusOK || response.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("profile status=%d cache-control=%q body=%s", response.Code, response.Header().Get("Cache-Control"), response.Body.String())
+	}
+	var body profileResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode profile response: %v", err)
+	}
+	if body.UserID != ownerID.String() || body.Email != "owner@example.com" || !body.CreatedAt.Equal(createdAt) {
+		t.Fatalf("unexpected profile response: %+v", body)
+	}
+	if service.profileOwnerID != ownerID || service.profileTargetID != ownerID {
+		t.Fatalf("profile owner/target = %s/%s, want authenticated user %s", service.profileOwnerID, service.profileTargetID, ownerID)
+	}
+
+	crossUser := serveAuthRequest(t, service, &fakeRateLimiter{allowed: true}, http.MethodGet,
+		"/api/v1/users/"+otherID.String()+"/profile", "", "", headers)
+	if crossUser.Code != http.StatusNotFound || strings.Contains(crossUser.Body.String(), "owner@example.com") {
+		t.Fatalf("cross-user profile status=%d body=%s", crossUser.Code, crossUser.Body.String())
+	}
+	if service.profileOwnerID != ownerID || service.profileTargetID != otherID {
+		t.Fatalf("cross-user profile owner/target = %s/%s, want %s/%s", service.profileOwnerID, service.profileTargetID, ownerID, otherID)
+	}
+}
+
+func TestProfileRouteHidesRepositoryFailures(t *testing.T) {
+	userID := uuid.New()
+	service := &fakeAuthService{
+		claims:     identity.AccessClaims{UserID: userID, SessionID: uuid.New()},
+		profileErr: identity.ErrUnavailable,
+	}
+	response := serveAuthRequest(t, service, &fakeRateLimiter{allowed: true}, http.MethodGet,
+		"/api/v1/users/"+userID.String()+"/profile", "", "", http.Header{"Authorization": []string{"Bearer access-secret"}})
+	if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), `"code":"SERVICE_UNAVAILABLE"`) || strings.Contains(response.Body.String(), "database") {
+		t.Fatalf("profile dependency failure status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
 func TestUnsupportedMethodUsesStableError(t *testing.T) {
 	response := serveAuthRequest(t, &fakeAuthService{}, &fakeRateLimiter{allowed: true}, http.MethodGet, "/api/v1/auth/register", "", "", nil)
 	if response.Code != http.StatusMethodNotAllowed || !strings.Contains(response.Body.String(), `"code":"METHOD_NOT_ALLOWED"`) {
@@ -165,22 +221,26 @@ func TestUnsupportedMethodUsesStableError(t *testing.T) {
 }
 
 type fakeAuthService struct {
-	registerPair   identity.TokenPair
-	registerErr    error
-	registerCalls  int
-	loginPair      identity.TokenPair
-	loginErr       error
-	loginCalls     int
-	refreshPair    identity.TokenPair
-	refreshErr     error
-	refreshCalls   int
-	refreshKey     uuid.UUID
-	logoutErr      error
-	logoutCalls    int
-	logoutToken    string
-	claims         identity.AccessClaims
-	validateErr    error
-	validatedToken string
+	registerPair    identity.TokenPair
+	registerErr     error
+	registerCalls   int
+	loginPair       identity.TokenPair
+	loginErr        error
+	loginCalls      int
+	refreshPair     identity.TokenPair
+	refreshErr      error
+	refreshCalls    int
+	refreshKey      uuid.UUID
+	logoutErr       error
+	logoutCalls     int
+	logoutToken     string
+	claims          identity.AccessClaims
+	validateErr     error
+	validatedToken  string
+	profileResult   identity.Profile
+	profileErr      error
+	profileOwnerID  uuid.UUID
+	profileTargetID uuid.UUID
 }
 
 func (s *fakeAuthService) Register(_ context.Context, _, _ string) (identity.TokenPair, error) {
@@ -208,6 +268,18 @@ func (s *fakeAuthService) Logout(_ context.Context, token string) error {
 func (s *fakeAuthService) ValidateAccess(_ context.Context, token string) (identity.AccessClaims, error) {
 	s.validatedToken = token
 	return s.claims, s.validateErr
+}
+
+func (s *fakeAuthService) GetProfile(_ context.Context, ownerID, targetID uuid.UUID) (identity.Profile, error) {
+	s.profileOwnerID = ownerID
+	s.profileTargetID = targetID
+	if s.profileErr != nil {
+		return identity.Profile{}, s.profileErr
+	}
+	if ownerID != targetID || s.profileResult.ID != targetID {
+		return identity.Profile{}, identity.ErrNotFound
+	}
+	return s.profileResult, nil
 }
 
 type fakeRateLimiter struct {
