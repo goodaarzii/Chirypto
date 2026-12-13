@@ -351,6 +351,33 @@ func (q *Queries) LockRefreshToken(ctx context.Context, tokenHash []byte) (LockR
 	return i, err
 }
 
+const recordAuthAuditEvent = `-- name: RecordAuthAuditEvent :exec
+INSERT INTO auth_audit_events (event_type, user_id, session_id, occurred_at)
+VALUES (
+    $1,
+    $2::uuid,
+    $3::uuid,
+    $4
+)
+`
+
+type RecordAuthAuditEventParams struct {
+	EventType  string             `json:"event_type"`
+	UserID     pgtype.UUID        `json:"user_id"`
+	SessionID  pgtype.UUID        `json:"session_id"`
+	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
+}
+
+func (q *Queries) RecordAuthAuditEvent(ctx context.Context, arg RecordAuthAuditEventParams) error {
+	_, err := q.db.Exec(ctx, recordAuthAuditEvent,
+		arg.EventType,
+		arg.UserID,
+		arg.SessionID,
+		arg.OccurredAt,
+	)
+	return err
+}
+
 const revokeSession = `-- name: RevokeSession :execrows
 UPDATE sessions
 SET revoked_at = $3

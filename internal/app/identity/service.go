@@ -88,7 +88,7 @@ func (s *Service) Login(ctx context.Context, email, password string) (TokenPair,
 		return TokenPair{}, err
 	}
 	if err := validatePassword([]byte(password)); err != nil {
-		return TokenPair{}, ErrInvalidCredentials
+		return TokenPair{}, s.recordLoginFailure(ctx)
 	}
 
 	user, err := s.repository.UserByEmail(ctx, canonicalEmail)
@@ -97,7 +97,7 @@ func (s *Service) Login(ctx context.Context, email, password string) (TokenPair,
 			if _, verifyErr := s.verifyPassword(ctx, []byte(password), s.dummyHash); verifyErr != nil {
 				return TokenPair{}, verifyErr
 			}
-			return TokenPair{}, ErrInvalidCredentials
+			return TokenPair{}, s.recordLoginFailure(ctx)
 		}
 		return TokenPair{}, dependencyError("load identity", err)
 	}
@@ -106,7 +106,7 @@ func (s *Service) Login(ctx context.Context, email, password string) (TokenPair,
 		return TokenPair{}, err
 	}
 	if !validPassword || user.Disabled {
-		return TokenPair{}, ErrInvalidCredentials
+		return TokenPair{}, s.recordLoginFailure(ctx)
 	}
 
 	now := s.now().UTC()
@@ -118,6 +118,13 @@ func (s *Service) Login(ctx context.Context, email, password string) (TokenPair,
 		return TokenPair{}, dependencyError("create login session", err)
 	}
 	return pair, nil
+}
+
+func (s *Service) recordLoginFailure(ctx context.Context) error {
+	if err := s.repository.RecordLoginFailure(ctx, s.now().UTC()); err != nil {
+		return dependencyError("record login failure", err)
+	}
+	return ErrInvalidCredentials
 }
 
 func (s *Service) GetProfile(ctx context.Context, ownerID, targetID uuid.UUID) (Profile, error) {

@@ -33,7 +33,7 @@ func TestRefreshRotationIsIdempotentAndRevokesOnReplay(t *testing.T) {
 		t.Fatalf("ping integration database: %v", err)
 	}
 	var schemaReady bool
-	if err := pool.QueryRow(ctx, `SELECT to_regclass('users') IS NOT NULL AND to_regclass('sessions') IS NOT NULL AND to_regclass('refresh_tokens') IS NOT NULL`).Scan(&schemaReady); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('users') IS NOT NULL AND to_regclass('sessions') IS NOT NULL AND to_regclass('refresh_tokens') IS NOT NULL AND to_regclass('auth_audit_events') IS NOT NULL`).Scan(&schemaReady); err != nil {
 		t.Fatalf("check identity schema: %v", err)
 	}
 	if !schemaReady {
@@ -79,10 +79,13 @@ func TestRefreshRotationIsIdempotentAndRevokesOnReplay(t *testing.T) {
 	t.Cleanup(func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cleanupCancel()
-		if _, err := pool.Exec(cleanupCtx, `DELETE FROM refresh_tokens WHERE session_id = $1`, sessionID); err != nil {
+		if _, err := pool.Exec(cleanupCtx, `DELETE FROM auth_audit_events WHERE user_id = $1`, userID); err != nil {
+			t.Errorf("delete integration audit events: %v", err)
+		}
+		if _, err := pool.Exec(cleanupCtx, `DELETE FROM refresh_tokens WHERE session_id IN (SELECT id FROM sessions WHERE user_id = $1)`, userID); err != nil {
 			t.Errorf("delete integration refresh tokens: %v", err)
 		}
-		if _, err := pool.Exec(cleanupCtx, `DELETE FROM sessions WHERE id = $1`, sessionID); err != nil {
+		if _, err := pool.Exec(cleanupCtx, `DELETE FROM sessions WHERE user_id = $1`, userID); err != nil {
 			t.Errorf("delete integration session: %v", err)
 		}
 		if _, err := pool.Exec(cleanupCtx, `DELETE FROM users WHERE id = $1`, userID); err != nil {
@@ -164,5 +167,49 @@ func TestRefreshRotationIsIdempotentAndRevokesOnReplay(t *testing.T) {
 	active, err = repository.SessionActive(ctx, userID, sessionID, now.Add(3*time.Second))
 	if err != nil || active {
 		t.Fatalf("session active after replay = %t, error=%v", active, err)
+	}
+	for _, eventType := range []string{"registration_succeeded", "refresh_rotated", "refresh_reuse_detected"} {
+		var count int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM auth_audit_events WHERE user_id = $1 AND session_id = $2 AND event_type = $3`, userID, sessionID, eventType).Scan(&count); err != nil {
+			t.Fatalf("count %s audit events: %v", eventType, err)
+		}
+		if count != 1 {
+			t.Errorf("%s audit event count = %d, want 1", eventType, count)
+		}
+	}
+	loginSessionID, err := uuid.NewRandom()
+	if err != nil {
+		t.Fatalf("generate login session ID: %v", err)
+	}
+	loginRefreshID, err := uuid.NewRandom()
+	if err != nil {
+		t.Fatalf("generate login refresh-token ID: %v", err)
+	}
+	var loginRefreshHash [sha256.Size]byte
+	if _, err := rand.Read(loginRefreshHash[:]); err != nil {
+		t.Fatalf("generate login refresh-token hash: %v", err)
+	}
+	loginAt := now.Add(3 * time.Second)
+	if err := repository.CreateSession(ctx, identity.SessionRecord{
+		ID:               loginSessionID,
+		UserID:           userID,
+		CreatedAt:        loginAt,
+		ExpiresAt:        loginAt.Add(identity.SessionLifetime),
+		RefreshTokenID:   loginRefreshID,
+		RefreshTokenHash: loginRefreshHash[:],
+	}); err != nil {
+		t.Fatalf("create login session: %v", err)
+	}
+	if err := repository.RevokeSession(ctx, userID, loginSessionID, loginAt.Add(time.Second)); err != nil {
+		t.Fatalf("revoke login session: %v", err)
+	}
+	for _, eventType := range []string{"login_succeeded", "session_revoked"} {
+		var count int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM auth_audit_events WHERE user_id = $1 AND session_id = $2 AND event_type = $3`, userID, loginSessionID, eventType).Scan(&count); err != nil {
+			t.Fatalf("count %s audit events: %v", eventType, err)
+		}
+		if count != 1 {
+			t.Errorf("%s audit event count = %d, want 1", eventType, count)
+		}
 	}
 }

@@ -148,7 +148,7 @@ The initial product does not fetch arbitrary user-supplied URLs. Keep it that wa
 
 - Never log passwords, access tokens, refresh tokens, API keys, HMAC secrets or push tokens.
 - Use structured logs with correlation IDs and service identity.
-- Audit changes to credentials, sessions, watchlists, alert rules, administrative settings and provider configuration.
+- Audit changes to credentials, sessions, watchlists, alert rules, administrative settings and provider configuration. Authentication audit events must exclude raw credentials and unnecessary personal data; the initial auth audit records only event type, internal user/session IDs where available, and UTC time.
 - Redact or minimize personal data.
 - Avoid logging full market provider payloads by default; they may be large and may have retention restrictions.
 - Access to audit logs is limited and itself auditable.

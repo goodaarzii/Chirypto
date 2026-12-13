@@ -54,8 +54,21 @@ func (r *Repository) Register(ctx context.Context, user identity.NewUser, sessio
 		}
 		return fmt.Errorf("create registration session: %w", err)
 	}
+	if err := recordAuditEvent(ctx, queries, identity.AuditRegistrationSucceeded, user.ID, session.ID, user.CreatedAt); err != nil {
+		if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+			return fmt.Errorf("record registration audit event: %w", errors.Join(err, rollbackErr))
+		}
+		return fmt.Errorf("record registration audit event: %w", err)
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit registration transaction: %w", err)
+	}
+	return nil
+}
+
+func (r *Repository) RecordLoginFailure(ctx context.Context, occurredAt time.Time) error {
+	if err := recordAuditEvent(ctx, dbgen.New(r.pool), identity.AuditLoginFailed, uuid.Nil, uuid.Nil, occurredAt); err != nil {
+		return fmt.Errorf("insert failed-login audit event: %w", err)
 	}
 	return nil
 }
@@ -142,6 +155,12 @@ func (r *Repository) CreateSession(ctx context.Context, session identity.Session
 		}
 		return fmt.Errorf("create session: %w", err)
 	}
+	if err := recordAuditEvent(ctx, queries, identity.AuditLoginSucceeded, session.UserID, session.ID, session.CreatedAt); err != nil {
+		if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+			return fmt.Errorf("record login audit event: %w", errors.Join(err, rollbackErr))
+		}
+		return fmt.Errorf("record login audit event: %w", err)
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit session transaction: %w", err)
 	}
@@ -218,6 +237,12 @@ func (r *Repository) RotateRefreshToken(ctx context.Context, oldHash, idempotenc
 			}
 			return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("revoke replayed session family: %w", err)
 		}
+		if err := recordAuditEvent(ctx, queries, identity.AuditRefreshReuseDetected, state.UserID, state.SessionID, now); err != nil {
+			if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+				return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("record refresh-reuse audit event: %w", errors.Join(err, rollbackErr))
+			}
+			return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("record refresh-reuse audit event: %w", err)
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("commit replay revocation: %w", err)
 		}
@@ -251,6 +276,12 @@ func (r *Repository) RotateRefreshToken(ctx context.Context, oldHash, idempotenc
 			}
 			return identity.RotationResult{Outcome: identity.RotationInvalid}, err
 		}
+		if err := recordAuditEvent(ctx, queries, identity.AuditRefreshReuseDetected, state.UserID, state.SessionID, now); err != nil {
+			if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+				return identity.RotationResult{Outcome: identity.RotationInvalid}, errors.Join(err, rollbackErr)
+			}
+			return identity.RotationResult{Outcome: identity.RotationInvalid}, err
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("commit concurrent replay revocation: %w", err)
 		}
@@ -273,6 +304,12 @@ func (r *Repository) RotateRefreshToken(ctx context.Context, oldHash, idempotenc
 		}
 		return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("update session activity: %w", err)
 	}
+	if err := recordAuditEvent(ctx, queries, identity.AuditRefreshRotated, state.UserID, state.SessionID, now); err != nil {
+		if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+			return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("record refresh-rotation audit event: %w", errors.Join(err, rollbackErr))
+		}
+		return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("record refresh-rotation audit event: %w", err)
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return identity.RotationResult{Outcome: identity.RotationInvalid}, fmt.Errorf("commit refresh rotation: %w", err)
 	}
@@ -280,13 +317,31 @@ func (r *Repository) RotateRefreshToken(ctx context.Context, oldHash, idempotenc
 }
 
 func (r *Repository) RevokeSession(ctx context.Context, userID, sessionID uuid.UUID, now time.Time) error {
-	_, err := dbgen.New(r.pool).RevokeSession(ctx, dbgen.RevokeSessionParams{
+	tx, queries, err := r.begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin session revocation: %w", err)
+	}
+	rowsAffected, err := queries.RevokeSession(ctx, dbgen.RevokeSessionParams{
 		ID:        uuidValue(sessionID),
 		UserID:    uuidValue(userID),
 		RevokedAt: timestampValue(now),
 	})
 	if err != nil {
+		if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+			return fmt.Errorf("revoke user session: %w", errors.Join(err, rollbackErr))
+		}
 		return fmt.Errorf("revoke user session: %w", err)
+	}
+	if rowsAffected > 0 {
+		if err := recordAuditEvent(ctx, queries, identity.AuditSessionRevoked, userID, sessionID, now); err != nil {
+			if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+				return fmt.Errorf("record session-revocation audit event: %w", errors.Join(err, rollbackErr))
+			}
+			return fmt.Errorf("record session-revocation audit event: %w", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit session revocation: %w", err)
 	}
 	return nil
 }
@@ -331,6 +386,18 @@ func createSessionAndRefresh(ctx context.Context, queries *dbgen.Queries, sessio
 	return nil
 }
 
+func recordAuditEvent(ctx context.Context, queries *dbgen.Queries, eventType identity.AuditEventType, userID, sessionID uuid.UUID, occurredAt time.Time) error {
+	if err := queries.RecordAuthAuditEvent(ctx, dbgen.RecordAuthAuditEventParams{
+		EventType:  string(eventType),
+		UserID:     nullableUUIDValue(userID),
+		SessionID:  nullableUUIDValue(sessionID),
+		OccurredAt: timestampValue(occurredAt),
+	}); err != nil {
+		return fmt.Errorf("insert %s event: %w", eventType, err)
+	}
+	return nil
+}
+
 func refreshState(tokenID, sessionID, userID pgtype.UUID, consumedAt, expiresAt, revokedAt, disabledAt pgtype.Timestamptz, idempotencyHash []byte, derivationKeyID pgtype.Text) (identity.RefreshTokenState, error) {
 	tokenUUID, err := uuidValueFromDB(tokenID)
 	if err != nil {
@@ -362,6 +429,13 @@ func refreshState(tokenID, sessionID, userID pgtype.UUID, consumedAt, expiresAt,
 
 func uuidValue(value uuid.UUID) pgtype.UUID {
 	return pgtype.UUID{Bytes: [16]byte(value), Valid: true}
+}
+
+func nullableUUIDValue(value uuid.UUID) pgtype.UUID {
+	if value == uuid.Nil {
+		return pgtype.UUID{}
+	}
+	return uuidValue(value)
 }
 
 func uuidValueFromDB(value pgtype.UUID) (uuid.UUID, error) {

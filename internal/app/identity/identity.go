@@ -26,6 +26,17 @@ const (
 	MaximumSessionOffset   = 10000
 )
 
+type AuditEventType string
+
+const (
+	AuditRegistrationSucceeded AuditEventType = "registration_succeeded"
+	AuditLoginSucceeded        AuditEventType = "login_succeeded"
+	AuditLoginFailed           AuditEventType = "login_failed"
+	AuditRefreshRotated        AuditEventType = "refresh_rotated"
+	AuditRefreshReuseDetected  AuditEventType = "refresh_reuse_detected"
+	AuditSessionRevoked        AuditEventType = "session_revoked"
+)
+
 type User struct {
 	ID           uuid.UUID
 	Email        string
@@ -107,6 +118,7 @@ type RotationResult struct {
 
 type Repository interface {
 	Register(context.Context, NewUser, SessionRecord) error
+	RecordLoginFailure(context.Context, time.Time) error
 	UserByEmail(context.Context, string) (User, error)
 	UserProfile(context.Context, uuid.UUID, uuid.UUID) (Profile, error)
 	ListActiveSessions(context.Context, uuid.UUID, uuid.UUID, time.Time, int32, int32) ([]Session, error)

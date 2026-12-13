@@ -22,6 +22,7 @@ type Querier interface {
 	IsSessionActive(ctx context.Context, arg IsSessionActiveParams) (bool, error)
 	ListActiveSessions(ctx context.Context, arg ListActiveSessionsParams) ([]ListActiveSessionsRow, error)
 	LockRefreshToken(ctx context.Context, tokenHash []byte) (LockRefreshTokenRow, error)
+	RecordAuthAuditEvent(ctx context.Context, arg RecordAuthAuditEventParams) error
 	RevokeSession(ctx context.Context, arg RevokeSessionParams) (int64, error)
 	RevokeSessionFamily(ctx context.Context, arg RevokeSessionFamilyParams) error
 	UpdateSessionLastUsed(ctx context.Context, arg UpdateSessionLastUsedParams) error

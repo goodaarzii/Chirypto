@@ -90,6 +90,15 @@ WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL;
 -- name: RevokeSessionFamily :exec
 UPDATE sessions SET revoked_at = $2 WHERE id = $1 AND revoked_at IS NULL;
 
+-- name: RecordAuthAuditEvent :exec
+INSERT INTO auth_audit_events (event_type, user_id, session_id, occurred_at)
+VALUES (
+    sqlc.arg(event_type),
+    sqlc.narg(user_id)::uuid,
+    sqlc.narg(session_id)::uuid,
+    sqlc.arg(occurred_at)
+);
+
 -- name: IsSessionActive :one
 SELECT EXISTS (
     SELECT 1

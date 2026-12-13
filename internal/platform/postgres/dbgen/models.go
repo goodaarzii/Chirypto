@@ -8,6 +8,14 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+type AuthAuditEvent struct {
+	ID         pgtype.UUID        `json:"id"`
+	EventType  string             `json:"event_type"`
+	UserID     pgtype.UUID        `json:"user_id"`
+	SessionID  pgtype.UUID        `json:"session_id"`
+	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
+}
+
 type RefreshToken struct {
 	ID                 pgtype.UUID        `json:"id"`
 	SessionID          pgtype.UUID        `json:"session_id"`

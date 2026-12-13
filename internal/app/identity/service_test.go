@@ -118,6 +118,19 @@ func TestLoginDoesNotDistinguishUnknownAndIncorrectCredentials(t *testing.T) {
 	if unknownErr.Error() != incorrectErr.Error() {
 		t.Fatalf("credential failures differ: unknown=%q incorrect=%q", unknownErr, incorrectErr)
 	}
+	if repository.loginFailureCalls != 2 {
+		t.Fatalf("login failure audit calls = %d, want 2", repository.loginFailureCalls)
+	}
+}
+
+func TestLoginFailsClosedWhenFailureAuditCannotBeStored(t *testing.T) {
+	service, repository, _, _ := newTestService(t)
+	repository.loginFailureErr = errors.New("audit storage unavailable")
+
+	_, err := service.Login(context.Background(), "unknown@example.com", "a sufficiently long password")
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("login error = %v, want ErrUnavailable when audit write fails", err)
+	}
 }
 
 func TestLoginRejectsDisabledUser(t *testing.T) {
@@ -296,21 +309,23 @@ func TestRevokeUserSessionOnlyRevokesOwnedSession(t *testing.T) {
 }
 
 type fakeRepository struct {
-	users           map[string]User
-	refreshByHash   map[string]*fakeRefreshRecord
-	sessions        map[uuid.UUID]bool
-	registeredUser  NewUser
-	session         SessionRecord
-	profile         Profile
-	profileOwnerID  uuid.UUID
-	profileTargetID uuid.UUID
-	profileErr      error
-	activeSessions  []Session
-	listOwnerID     uuid.UUID
-	listTargetID    uuid.UUID
-	listLimit       int32
-	listOffset      int32
-	listCalls       int
+	users             map[string]User
+	refreshByHash     map[string]*fakeRefreshRecord
+	sessions          map[uuid.UUID]bool
+	registeredUser    NewUser
+	session           SessionRecord
+	profile           Profile
+	profileOwnerID    uuid.UUID
+	profileTargetID   uuid.UUID
+	profileErr        error
+	activeSessions    []Session
+	listOwnerID       uuid.UUID
+	listTargetID      uuid.UUID
+	listLimit         int32
+	listOffset        int32
+	listCalls         int
+	loginFailureCalls int
+	loginFailureErr   error
 }
 
 type fakeRefreshRecord struct {
@@ -335,6 +350,11 @@ func (r *fakeRepository) Register(_ context.Context, user NewUser, session Sessi
 	r.registeredUser = user
 	r.saveSession(session)
 	return nil
+}
+
+func (r *fakeRepository) RecordLoginFailure(_ context.Context, _ time.Time) error {
+	r.loginFailureCalls++
+	return r.loginFailureErr
 }
 
 func (r *fakeRepository) UserByEmail(_ context.Context, email string) (User, error) {
