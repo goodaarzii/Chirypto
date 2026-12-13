@@ -101,6 +101,36 @@ func (r *Repository) UserProfile(ctx context.Context, ownerID, targetID uuid.UUI
 	return identity.Profile{ID: profileID, Email: row.Email, CreatedAt: row.CreatedAt.Time.UTC()}, nil
 }
 
+func (r *Repository) ListActiveSessions(ctx context.Context, ownerID, targetID uuid.UUID, asOf time.Time, limit, offset int32) ([]identity.Session, error) {
+	rows, err := dbgen.New(r.pool).ListActiveSessions(ctx, dbgen.ListActiveSessionsParams{
+		OwnerID:    uuidValue(ownerID),
+		TargetID:   uuidValue(targetID),
+		AsOf:       timestampValue(asOf),
+		PageLimit:  limit,
+		PageOffset: offset,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("query active sessions: %w", err)
+	}
+	sessions := make([]identity.Session, 0, len(rows))
+	for _, row := range rows {
+		sessionID, err := uuidValueFromDB(row.ID)
+		if err != nil {
+			return nil, fmt.Errorf("decode session ID: %w", err)
+		}
+		if !row.CreatedAt.Valid || !row.LastUsedAt.Valid || !row.ExpiresAt.Valid {
+			return nil, errors.New("database active session has a null timestamp")
+		}
+		sessions = append(sessions, identity.Session{
+			ID:         sessionID,
+			CreatedAt:  row.CreatedAt.Time.UTC(),
+			LastUsedAt: row.LastUsedAt.Time.UTC(),
+			ExpiresAt:  row.ExpiresAt.Time.UTC(),
+		})
+	}
+	return sessions, nil
+}
+
 func (r *Repository) CreateSession(ctx context.Context, session identity.SessionRecord) error {
 	tx, queries, err := r.begin(ctx)
 	if err != nil {

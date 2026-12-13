@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,6 +29,8 @@ type AuthService interface {
 	Logout(context.Context, string) error
 	ValidateAccess(context.Context, string) (identity.AccessClaims, error)
 	GetProfile(context.Context, uuid.UUID, uuid.UUID) (identity.Profile, error)
+	ListSessions(context.Context, uuid.UUID, uuid.UUID, int, int) (identity.SessionPage, error)
+	RevokeUserSession(context.Context, uuid.UUID, uuid.UUID, uuid.UUID) error
 }
 
 type RateLimiter interface {
@@ -63,6 +66,21 @@ type profileResponse struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+type sessionResponse struct {
+	SessionID  string    `json:"session_id"`
+	CreatedAt  time.Time `json:"created_at"`
+	LastUsedAt time.Time `json:"last_used_at"`
+	ExpiresAt  time.Time `json:"expires_at"`
+	Current    bool      `json:"current"`
+}
+
+type sessionPageResponse struct {
+	Sessions []sessionResponse `json:"sessions"`
+	Limit    int               `json:"limit"`
+	Offset   int               `json:"offset"`
+	HasMore  bool              `json:"has_more"`
+}
+
 type principalContextKey struct{}
 
 func NewAuthHandler(service AuthService, limiter RateLimiter) *AuthHandler {
@@ -74,7 +92,7 @@ func (h *AuthHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/auth/login", h.login)
 	mux.HandleFunc("/api/v1/auth/refresh", h.refresh)
 	mux.HandleFunc("/api/v1/auth/logout", h.logout)
-	mux.Handle("/api/v1/users/", h.RequireAuthentication(http.HandlerFunc(h.profile)))
+	mux.Handle("/api/v1/users/", h.RequireAuthentication(http.HandlerFunc(h.userResource)))
 }
 
 func (h *AuthHandler) register(w http.ResponseWriter, r *http.Request) {
@@ -258,6 +276,137 @@ func (h *AuthHandler) profile(w http.ResponseWriter, r *http.Request) {
 	}); err != nil {
 		return
 	}
+}
+
+func (h *AuthHandler) userResource(w http.ResponseWriter, r *http.Request) {
+	resourcePath := strings.TrimPrefix(r.URL.Path, "/api/v1/users/")
+	parts := strings.Split(resourcePath, "/")
+	switch {
+	case len(parts) == 2 && parts[1] == "profile":
+		h.profile(w, r)
+	case len(parts) == 2 && parts[1] == "sessions":
+		h.listSessions(w, r, parts[0])
+	case len(parts) == 3 && parts[1] == "sessions":
+		h.revokeUserSession(w, r, parts[0], parts[2])
+	default:
+		writeFault(w, r, apierror.NotFound, nil)
+	}
+}
+
+func (h *AuthHandler) listSessions(w http.ResponseWriter, r *http.Request, rawUserID string) {
+	if r.Method != http.MethodGet {
+		writeFault(w, r, apierror.MethodNotAllowed, nil)
+		return
+	}
+	targetID, err := uuid.Parse(rawUserID)
+	if err != nil || targetID == uuid.Nil {
+		writeFault(w, r, apierror.NotFound, nil)
+		return
+	}
+	limit, offset, err := sessionPagination(r)
+	if err != nil {
+		writeFault(w, r, apierror.BadRequest, err)
+		return
+	}
+	principal, ok := PrincipalFromContext(r.Context())
+	if !ok {
+		writeBearerFault(w, r, apierror.Unauthenticated, identity.ErrInvalidToken)
+		return
+	}
+	page, err := h.service.ListSessions(r.Context(), principal.UserID, targetID, limit, offset)
+	if err != nil {
+		switch {
+		case errors.Is(err, identity.ErrNotFound):
+			writeFault(w, r, apierror.NotFound, err)
+		case errors.Is(err, identity.ErrInvalidInput):
+			writeFault(w, r, apierror.BadRequest, err)
+		case errors.Is(err, identity.ErrUnavailable):
+			writeFault(w, r, apierror.ServiceUnavailable, err)
+		default:
+			writeFault(w, r, apierror.InternalError, err)
+		}
+		return
+	}
+	response := sessionPageResponse{
+		Sessions: make([]sessionResponse, 0, len(page.Sessions)),
+		Limit:    page.Limit,
+		Offset:   page.Offset,
+		HasMore:  page.HasMore,
+	}
+	for _, session := range page.Sessions {
+		response.Sessions = append(response.Sessions, sessionResponse{
+			SessionID:  session.ID.String(),
+			CreatedAt:  session.CreatedAt.UTC(),
+			LastUsedAt: session.LastUsedAt.UTC(),
+			ExpiresAt:  session.ExpiresAt.UTC(),
+			Current:    session.ID == principal.SessionID,
+		})
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(response); err != nil {
+		return
+	}
+}
+
+func (h *AuthHandler) revokeUserSession(w http.ResponseWriter, r *http.Request, rawUserID, rawSessionID string) {
+	if r.Method != http.MethodDelete {
+		writeFault(w, r, apierror.MethodNotAllowed, nil)
+		return
+	}
+	targetID, userErr := uuid.Parse(rawUserID)
+	sessionID, sessionErr := uuid.Parse(rawSessionID)
+	if userErr != nil || sessionErr != nil || targetID == uuid.Nil || sessionID == uuid.Nil {
+		writeFault(w, r, apierror.NotFound, nil)
+		return
+	}
+	principal, ok := PrincipalFromContext(r.Context())
+	if !ok {
+		writeBearerFault(w, r, apierror.Unauthenticated, identity.ErrInvalidToken)
+		return
+	}
+	if err := h.service.RevokeUserSession(r.Context(), principal.UserID, targetID, sessionID); err != nil {
+		switch {
+		case errors.Is(err, identity.ErrNotFound):
+			writeFault(w, r, apierror.NotFound, err)
+		case errors.Is(err, identity.ErrUnavailable):
+			writeFault(w, r, apierror.ServiceUnavailable, err)
+		default:
+			writeFault(w, r, apierror.InternalError, err)
+		}
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func sessionPagination(r *http.Request) (int, int, error) {
+	limit := identity.DefaultSessionPageSize
+	offset := 0
+	query := r.URL.Query()
+	if values, ok := query["limit"]; ok {
+		if len(values) != 1 {
+			return 0, 0, identity.ErrInvalidInput
+		}
+		parsed, err := strconv.Atoi(values[0])
+		if err != nil {
+			return 0, 0, identity.ErrInvalidInput
+		}
+		limit = parsed
+	}
+	if values, ok := query["offset"]; ok {
+		if len(values) != 1 {
+			return 0, 0, identity.ErrInvalidInput
+		}
+		parsed, err := strconv.Atoi(values[0])
+		if err != nil {
+			return 0, 0, identity.ErrInvalidInput
+		}
+		offset = parsed
+	}
+	if limit < 1 || limit > identity.MaximumSessionPageSize || offset < 0 || offset > identity.MaximumSessionOffset {
+		return 0, 0, identity.ErrInvalidInput
+	}
+	return limit, offset, nil
 }
 
 func (h *AuthHandler) RequireAuthentication(next http.Handler) http.Handler {

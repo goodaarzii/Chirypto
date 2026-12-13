@@ -213,6 +213,104 @@ func TestProfileRouteHidesRepositoryFailures(t *testing.T) {
 	}
 }
 
+func TestSessionRoutesRequireAuthentication(t *testing.T) {
+	userID, sessionID := uuid.New(), uuid.New()
+	for _, test := range []struct {
+		method string
+		path   string
+	}{{method: http.MethodGet, path: "/api/v1/users/" + userID.String() + "/sessions"},
+		{method: http.MethodDelete, path: "/api/v1/users/" + userID.String() + "/sessions/" + sessionID.String()}} {
+		response := serveAuthRequest(t, &fakeAuthService{}, &fakeRateLimiter{allowed: true}, test.method, test.path, "", "", nil)
+		if response.Code != http.StatusUnauthorized || response.Header().Get("WWW-Authenticate") == "" {
+			t.Errorf("%s %s status=%d challenge=%q", test.method, test.path, response.Code, response.Header().Get("WWW-Authenticate"))
+		}
+	}
+}
+
+func TestSessionListReturnsOwnerScopedPageAndCurrentMarker(t *testing.T) {
+	ownerID, currentID, otherSessionID := uuid.New(), uuid.New(), uuid.New()
+	createdAt := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	service := &fakeAuthService{
+		claims: identity.AccessClaims{UserID: ownerID, SessionID: currentID},
+		sessionPage: identity.SessionPage{
+			Sessions: []identity.Session{
+				{ID: currentID, CreatedAt: createdAt, LastUsedAt: createdAt.Add(time.Minute), ExpiresAt: createdAt.Add(identity.SessionLifetime)},
+				{ID: otherSessionID, CreatedAt: createdAt.Add(-time.Hour), LastUsedAt: createdAt, ExpiresAt: createdAt.Add(identity.SessionLifetime)},
+			},
+			Limit:   2,
+			Offset:  3,
+			HasMore: true,
+		},
+	}
+	headers := http.Header{"Authorization": []string{"Bearer access-secret"}}
+	path := "/api/v1/users/" + ownerID.String() + "/sessions?limit=2&offset=3"
+	response := serveAuthRequest(t, service, &fakeRateLimiter{allowed: true}, http.MethodGet, path, "", "", headers)
+	if response.Code != http.StatusOK || response.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("session list status=%d cache-control=%q body=%s", response.Code, response.Header().Get("Cache-Control"), response.Body.String())
+	}
+	var body sessionPageResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode session page: %v", err)
+	}
+	if len(body.Sessions) != 2 || !body.Sessions[0].Current || body.Sessions[1].Current || body.Limit != 2 || body.Offset != 3 || !body.HasMore {
+		t.Fatalf("unexpected session page: %+v", body)
+	}
+	if service.sessionOwnerID != ownerID || service.sessionTargetID != ownerID || service.sessionLimit != 2 || service.sessionOffset != 3 {
+		t.Fatalf("list owner/target/limit/offset = %s/%s/%d/%d", service.sessionOwnerID, service.sessionTargetID, service.sessionLimit, service.sessionOffset)
+	}
+
+	otherUserID := uuid.New()
+	crossUser := serveAuthRequest(t, service, &fakeRateLimiter{allowed: true}, http.MethodGet,
+		"/api/v1/users/"+otherUserID.String()+"/sessions", "", "", headers)
+	if crossUser.Code != http.StatusNotFound || strings.Contains(crossUser.Body.String(), currentID.String()) {
+		t.Fatalf("cross-user session list status=%d body=%s", crossUser.Code, crossUser.Body.String())
+	}
+}
+
+func TestSessionListRejectsInvalidPaginationAndHidesDependencyDetails(t *testing.T) {
+	userID := uuid.New()
+	service := &fakeAuthService{claims: identity.AccessClaims{UserID: userID, SessionID: uuid.New()}}
+	headers := http.Header{"Authorization": []string{"Bearer access-secret"}}
+	for _, query := range []string{"?limit=0", "?limit=101", "?offset=-1", "?offset=10001", "?limit=1&limit=2", "?limit=invalid"} {
+		response := serveAuthRequest(t, service, &fakeRateLimiter{allowed: true}, http.MethodGet,
+			"/api/v1/users/"+userID.String()+"/sessions"+query, "", "", headers)
+		if response.Code != http.StatusBadRequest {
+			t.Errorf("query %q status=%d body=%s, want 400", query, response.Code, response.Body.String())
+		}
+	}
+	if service.listSessionCalls != 0 {
+		t.Fatalf("invalid pagination reached service %d times", service.listSessionCalls)
+	}
+
+	service.listSessionsErr = identity.ErrUnavailable
+	response := serveAuthRequest(t, service, &fakeRateLimiter{allowed: true}, http.MethodGet,
+		"/api/v1/users/"+userID.String()+"/sessions", "", "", headers)
+	if response.Code != http.StatusServiceUnavailable || strings.Contains(response.Body.String(), "database") {
+		t.Fatalf("dependency failure status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestSelectedSessionRevocationIsIdempotentAndOwnerScoped(t *testing.T) {
+	ownerID, sessionID := uuid.New(), uuid.New()
+	service := &fakeAuthService{claims: identity.AccessClaims{UserID: ownerID, SessionID: uuid.New()}}
+	headers := http.Header{"Authorization": []string{"Bearer access-secret"}}
+	path := "/api/v1/users/" + ownerID.String() + "/sessions/" + sessionID.String()
+	response := serveAuthRequest(t, service, &fakeRateLimiter{allowed: true}, http.MethodDelete, path, "", "", headers)
+	if response.Code != http.StatusNoContent || response.Body.Len() != 0 {
+		t.Fatalf("session revoke status=%d body=%q", response.Code, response.Body.String())
+	}
+	if service.revokeOwnerID != ownerID || service.revokeTargetID != ownerID || service.revokeSessionID != sessionID {
+		t.Fatalf("revoke owner/target/session = %s/%s/%s", service.revokeOwnerID, service.revokeTargetID, service.revokeSessionID)
+	}
+
+	otherUserID := uuid.New()
+	crossUser := serveAuthRequest(t, service, &fakeRateLimiter{allowed: true}, http.MethodDelete,
+		"/api/v1/users/"+otherUserID.String()+"/sessions/"+sessionID.String(), "", "", headers)
+	if crossUser.Code != http.StatusNotFound {
+		t.Fatalf("cross-user revoke status=%d body=%s", crossUser.Code, crossUser.Body.String())
+	}
+}
+
 func TestUnsupportedMethodUsesStableError(t *testing.T) {
 	response := serveAuthRequest(t, &fakeAuthService{}, &fakeRateLimiter{allowed: true}, http.MethodGet, "/api/v1/auth/register", "", "", nil)
 	if response.Code != http.StatusMethodNotAllowed || !strings.Contains(response.Body.String(), `"code":"METHOD_NOT_ALLOWED"`) {
@@ -221,26 +319,38 @@ func TestUnsupportedMethodUsesStableError(t *testing.T) {
 }
 
 type fakeAuthService struct {
-	registerPair    identity.TokenPair
-	registerErr     error
-	registerCalls   int
-	loginPair       identity.TokenPair
-	loginErr        error
-	loginCalls      int
-	refreshPair     identity.TokenPair
-	refreshErr      error
-	refreshCalls    int
-	refreshKey      uuid.UUID
-	logoutErr       error
-	logoutCalls     int
-	logoutToken     string
-	claims          identity.AccessClaims
-	validateErr     error
-	validatedToken  string
-	profileResult   identity.Profile
-	profileErr      error
-	profileOwnerID  uuid.UUID
-	profileTargetID uuid.UUID
+	registerPair       identity.TokenPair
+	registerErr        error
+	registerCalls      int
+	loginPair          identity.TokenPair
+	loginErr           error
+	loginCalls         int
+	refreshPair        identity.TokenPair
+	refreshErr         error
+	refreshCalls       int
+	refreshKey         uuid.UUID
+	logoutErr          error
+	logoutCalls        int
+	logoutToken        string
+	claims             identity.AccessClaims
+	validateErr        error
+	validatedToken     string
+	profileResult      identity.Profile
+	profileErr         error
+	profileOwnerID     uuid.UUID
+	profileTargetID    uuid.UUID
+	sessionPage        identity.SessionPage
+	listSessionsErr    error
+	listSessionCalls   int
+	sessionOwnerID     uuid.UUID
+	sessionTargetID    uuid.UUID
+	sessionLimit       int
+	sessionOffset      int
+	revokeSessionsErr  error
+	revokeSessionCalls int
+	revokeOwnerID      uuid.UUID
+	revokeTargetID     uuid.UUID
+	revokeSessionID    uuid.UUID
 }
 
 func (s *fakeAuthService) Register(_ context.Context, _, _ string) (identity.TokenPair, error) {
@@ -280,6 +390,35 @@ func (s *fakeAuthService) GetProfile(_ context.Context, ownerID, targetID uuid.U
 		return identity.Profile{}, identity.ErrNotFound
 	}
 	return s.profileResult, nil
+}
+
+func (s *fakeAuthService) ListSessions(_ context.Context, ownerID, targetID uuid.UUID, limit, offset int) (identity.SessionPage, error) {
+	s.listSessionCalls++
+	s.sessionOwnerID = ownerID
+	s.sessionTargetID = targetID
+	s.sessionLimit = limit
+	s.sessionOffset = offset
+	if s.listSessionsErr != nil {
+		return identity.SessionPage{}, s.listSessionsErr
+	}
+	if ownerID != targetID {
+		return identity.SessionPage{}, identity.ErrNotFound
+	}
+	return s.sessionPage, nil
+}
+
+func (s *fakeAuthService) RevokeUserSession(_ context.Context, ownerID, targetID, sessionID uuid.UUID) error {
+	s.revokeSessionCalls++
+	s.revokeOwnerID = ownerID
+	s.revokeTargetID = targetID
+	s.revokeSessionID = sessionID
+	if s.revokeSessionsErr != nil {
+		return s.revokeSessionsErr
+	}
+	if ownerID != targetID {
+		return identity.ErrNotFound
+	}
+	return nil
 }
 
 type fakeRateLimiter struct {

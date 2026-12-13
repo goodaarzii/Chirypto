@@ -13,6 +13,19 @@ FROM users
 WHERE id = sqlc.arg(owner_id)
   AND id = sqlc.arg(target_id);
 
+-- name: ListActiveSessions :many
+SELECT s.id, s.created_at, s.last_used_at, s.expires_at
+FROM sessions AS s
+JOIN users AS u ON u.id = s.user_id
+WHERE s.user_id = sqlc.arg(owner_id)
+  AND s.user_id = sqlc.arg(target_id)
+  AND s.revoked_at IS NULL
+  AND s.expires_at > sqlc.arg(as_of)
+  AND u.disabled_at IS NULL
+ORDER BY s.created_at DESC, s.id DESC
+LIMIT sqlc.arg(page_limit)::integer
+OFFSET sqlc.arg(page_offset)::integer;
+
 -- name: CreateSession :exec
 INSERT INTO sessions (id, user_id, created_at, last_used_at, expires_at)
 VALUES ($1, $2, $3, $3, $4);

@@ -134,6 +134,36 @@ func (s *Service) GetProfile(ctx context.Context, ownerID, targetID uuid.UUID) (
 	return profile, nil
 }
 
+func (s *Service) ListSessions(ctx context.Context, ownerID, targetID uuid.UUID, limit, offset int) (SessionPage, error) {
+	if ownerID == uuid.Nil || targetID == uuid.Nil || ownerID != targetID {
+		return SessionPage{}, ErrNotFound
+	}
+	if limit < 1 || limit > MaximumSessionPageSize || offset < 0 || offset > MaximumSessionOffset {
+		return SessionPage{}, ErrInvalidInput
+	}
+	sessions, err := s.repository.ListActiveSessions(ctx, ownerID, targetID, s.now().UTC(), int32(limit+1), int32(offset))
+	if err != nil {
+		return SessionPage{}, dependencyError("list active sessions", err)
+	}
+	hasMore := len(sessions) > limit
+	if hasMore {
+		sessions = sessions[:limit]
+	}
+	pageSessions := make([]Session, len(sessions))
+	copy(pageSessions, sessions)
+	return SessionPage{Sessions: pageSessions, Limit: limit, Offset: offset, HasMore: hasMore}, nil
+}
+
+func (s *Service) RevokeUserSession(ctx context.Context, ownerID, targetID, sessionID uuid.UUID) error {
+	if ownerID == uuid.Nil || targetID == uuid.Nil || sessionID == uuid.Nil || ownerID != targetID {
+		return ErrNotFound
+	}
+	if err := s.repository.RevokeSession(ctx, ownerID, sessionID, s.now().UTC()); err != nil {
+		return dependencyError("revoke selected session", err)
+	}
+	return nil
+}
+
 func (s *Service) Refresh(ctx context.Context, rawToken string, idempotencyKey uuid.UUID) (TokenPair, error) {
 	if _, err := parseRefreshToken(rawToken); err != nil || idempotencyKey.Version() != 4 || idempotencyKey.Variant() != uuid.RFC4122 {
 		return TokenPair{}, ErrInvalidToken

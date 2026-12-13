@@ -20,6 +20,7 @@ type Querier interface {
 	FindUserByEmail(ctx context.Context, lower string) (FindUserByEmailRow, error)
 	FindUserProfile(ctx context.Context, arg FindUserProfileParams) (FindUserProfileRow, error)
 	IsSessionActive(ctx context.Context, arg IsSessionActiveParams) (bool, error)
+	ListActiveSessions(ctx context.Context, arg ListActiveSessionsParams) ([]ListActiveSessionsRow, error)
 	LockRefreshToken(ctx context.Context, tokenHash []byte) (LockRefreshTokenRow, error)
 	RevokeSession(ctx context.Context, arg RevokeSessionParams) (int64, error)
 	RevokeSessionFamily(ctx context.Context, arg RevokeSessionFamilyParams) error

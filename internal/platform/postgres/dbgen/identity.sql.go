@@ -241,6 +241,66 @@ func (q *Queries) IsSessionActive(ctx context.Context, arg IsSessionActiveParams
 	return exists, err
 }
 
+const listActiveSessions = `-- name: ListActiveSessions :many
+SELECT s.id, s.created_at, s.last_used_at, s.expires_at
+FROM sessions AS s
+JOIN users AS u ON u.id = s.user_id
+WHERE s.user_id = $1
+  AND s.user_id = $2
+  AND s.revoked_at IS NULL
+  AND s.expires_at > $3
+  AND u.disabled_at IS NULL
+ORDER BY s.created_at DESC, s.id DESC
+LIMIT $5::integer
+OFFSET $4::integer
+`
+
+type ListActiveSessionsParams struct {
+	OwnerID    pgtype.UUID        `json:"owner_id"`
+	TargetID   pgtype.UUID        `json:"target_id"`
+	AsOf       pgtype.Timestamptz `json:"as_of"`
+	PageOffset int32              `json:"page_offset"`
+	PageLimit  int32              `json:"page_limit"`
+}
+
+type ListActiveSessionsRow struct {
+	ID         pgtype.UUID        `json:"id"`
+	CreatedAt  pgtype.Timestamptz `json:"created_at"`
+	LastUsedAt pgtype.Timestamptz `json:"last_used_at"`
+	ExpiresAt  pgtype.Timestamptz `json:"expires_at"`
+}
+
+func (q *Queries) ListActiveSessions(ctx context.Context, arg ListActiveSessionsParams) ([]ListActiveSessionsRow, error) {
+	rows, err := q.db.Query(ctx, listActiveSessions,
+		arg.OwnerID,
+		arg.TargetID,
+		arg.AsOf,
+		arg.PageOffset,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListActiveSessionsRow
+	for rows.Next() {
+		var i ListActiveSessionsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.CreatedAt,
+			&i.LastUsedAt,
+			&i.ExpiresAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockRefreshToken = `-- name: LockRefreshToken :one
 SELECT
     rt.id AS refresh_token_id,

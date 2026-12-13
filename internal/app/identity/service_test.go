@@ -231,6 +231,70 @@ func TestGetProfileUsesOwnerScopedRepositoryLookup(t *testing.T) {
 	}
 }
 
+func TestListSessionsUsesBoundedOwnerScopedPagination(t *testing.T) {
+	service, repository, _, now := newTestService(t)
+	ownerID := uuid.New()
+	repository.activeSessions = []Session{
+		{ID: uuid.New(), CreatedAt: now.Add(-time.Hour), LastUsedAt: now, ExpiresAt: now.Add(SessionLifetime)},
+		{ID: uuid.New(), CreatedAt: now.Add(-2 * time.Hour), LastUsedAt: now.Add(-time.Hour), ExpiresAt: now.Add(SessionLifetime)},
+		{ID: uuid.New(), CreatedAt: now.Add(-3 * time.Hour), LastUsedAt: now.Add(-2 * time.Hour), ExpiresAt: now.Add(SessionLifetime)},
+	}
+
+	page, err := service.ListSessions(context.Background(), ownerID, ownerID, 1, 1)
+	if err != nil {
+		t.Fatalf("ListSessions: %v", err)
+	}
+	if len(page.Sessions) != 1 || page.Sessions[0].ID != repository.activeSessions[1].ID || !page.HasMore || page.Limit != 1 || page.Offset != 1 {
+		t.Fatalf("unexpected session page: %+v", page)
+	}
+	if repository.listOwnerID != ownerID || repository.listTargetID != ownerID || repository.listLimit != 2 || repository.listOffset != 1 {
+		t.Fatalf("repository list owner/target/limit/offset = %s/%s/%d/%d", repository.listOwnerID, repository.listTargetID, repository.listLimit, repository.listOffset)
+	}
+
+	if _, err := service.ListSessions(context.Background(), ownerID, uuid.New(), 1, 0); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-user list error = %v, want ErrNotFound", err)
+	}
+	for _, test := range []struct {
+		limit  int
+		offset int
+	}{{limit: 0}, {limit: MaximumSessionPageSize + 1}, {limit: 1, offset: -1}, {limit: 1, offset: MaximumSessionOffset + 1}} {
+		if _, err := service.ListSessions(context.Background(), ownerID, ownerID, test.limit, test.offset); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("ListSessions(%d, %d) error = %v, want ErrInvalidInput", test.limit, test.offset, err)
+		}
+	}
+	if repository.listCalls != 1 {
+		t.Fatalf("repository list calls = %d, want 1 after rejecting cross-user and invalid pagination", repository.listCalls)
+	}
+}
+
+func TestRevokeUserSessionOnlyRevokesOwnedSession(t *testing.T) {
+	service, repository, _, _ := newTestService(t)
+	pair, err := service.Register(context.Background(), "session-owner@example.com", "a sufficiently long password")
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	sessionID := repository.session.ID
+
+	if err := service.RevokeUserSession(context.Background(), pair.UserID, uuid.New(), sessionID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-user revoke error = %v, want ErrNotFound", err)
+	}
+	active, err := repository.SessionActive(context.Background(), pair.UserID, sessionID, time.Now().UTC())
+	if err != nil || !active {
+		t.Fatalf("session active after rejected cross-user revoke = %t, %v; want true", active, err)
+	}
+
+	if err := service.RevokeUserSession(context.Background(), pair.UserID, pair.UserID, sessionID); err != nil {
+		t.Fatalf("revoke selected session: %v", err)
+	}
+	if err := service.RevokeUserSession(context.Background(), pair.UserID, pair.UserID, sessionID); err != nil {
+		t.Fatalf("repeat selected-session revoke: %v", err)
+	}
+	active, err = repository.SessionActive(context.Background(), pair.UserID, sessionID, time.Now().UTC())
+	if err != nil || active {
+		t.Fatalf("session active after revoke = %t, %v; want false", active, err)
+	}
+}
+
 type fakeRepository struct {
 	users           map[string]User
 	refreshByHash   map[string]*fakeRefreshRecord
@@ -241,6 +305,12 @@ type fakeRepository struct {
 	profileOwnerID  uuid.UUID
 	profileTargetID uuid.UUID
 	profileErr      error
+	activeSessions  []Session
+	listOwnerID     uuid.UUID
+	listTargetID    uuid.UUID
+	listLimit       int32
+	listOffset      int32
+	listCalls       int
 }
 
 type fakeRefreshRecord struct {
@@ -285,6 +355,22 @@ func (r *fakeRepository) UserProfile(_ context.Context, ownerID, targetID uuid.U
 		return Profile{}, ErrNotFound
 	}
 	return r.profile, nil
+}
+
+func (r *fakeRepository) ListActiveSessions(_ context.Context, ownerID, targetID uuid.UUID, _ time.Time, limit, offset int32) ([]Session, error) {
+	r.listCalls++
+	r.listOwnerID = ownerID
+	r.listTargetID = targetID
+	r.listLimit = limit
+	r.listOffset = offset
+	if ownerID != targetID || int(offset) >= len(r.activeSessions) {
+		return []Session{}, nil
+	}
+	end := int(offset + limit)
+	if end > len(r.activeSessions) {
+		end = len(r.activeSessions)
+	}
+	return append([]Session(nil), r.activeSessions[int(offset):end]...), nil
 }
 
 func (r *fakeRepository) CreateSession(_ context.Context, session SessionRecord) error {

@@ -164,6 +164,88 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /users/{user_id}/sessions:
+    get:
+      operationId: listUserSessions
+      summary: List the authenticated user's active sessions
+      description: Returns only unrevoked, unexpired sessions owned by the authenticated user. Results are ordered newest first and bounded by limit and offset.
+      security:
+        - AccessToken: []
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 10000
+            default: 0
+      responses:
+        '200':
+          description: A bounded page of active sessions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /users/{user_id}/sessions/{session_id}:
+    delete:
+      operationId: revokeUserSession
+      summary: Revoke one of the authenticated user's sessions
+      description: Revokes the selected session only if it belongs to the authenticated user. Repeating deletion is safe; unknown session IDs return the same no-content response.
+      security:
+        - AccessToken: []
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: session_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Session revoked, or the session ID was not found
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 components:
   securitySchemes:
     AccessToken:
@@ -286,6 +368,53 @@ components:
         created_at:
           type: string
           format: date-time
+    SessionPage:
+      type: object
+      additionalProperties: false
+      required:
+        - sessions
+        - limit
+        - offset
+        - has_more
+      properties:
+        sessions:
+          type: array
+          items:
+            $ref: '#/components/schemas/SessionSummary'
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+        offset:
+          type: integer
+          minimum: 0
+          maximum: 10000
+        has_more:
+          type: boolean
+    SessionSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - session_id
+        - created_at
+        - last_used_at
+        - expires_at
+        - current
+      properties:
+        session_id:
+          type: string
+          format: uuid
+        created_at:
+          type: string
+          format: date-time
+        last_used_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        current:
+          type: boolean
   responses:
     BadRequest:
       description: Invalid request

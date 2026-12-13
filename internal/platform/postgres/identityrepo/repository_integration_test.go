@@ -103,6 +103,21 @@ func TestRefreshRotationIsIdempotentAndRevokesOnReplay(t *testing.T) {
 	if _, err := repository.UserProfile(ctx, userID, otherUserID); !errors.Is(err, identity.ErrNotFound) {
 		t.Fatalf("cross-user profile error=%v, want ErrNotFound", err)
 	}
+	sessions, err := repository.ListActiveSessions(ctx, userID, userID, now, 10, 0)
+	if err != nil || len(sessions) != 1 || sessions[0].ID != sessionID || !sessions[0].CreatedAt.Equal(now) || !sessions[0].LastUsedAt.Equal(now) {
+		t.Fatalf("owner active sessions=%+v error=%v", sessions, err)
+	}
+	otherSessions, err := repository.ListActiveSessions(ctx, userID, otherUserID, now, 10, 0)
+	if err != nil || len(otherSessions) != 0 {
+		t.Fatalf("cross-user active sessions=%+v error=%v, want no rows", otherSessions, err)
+	}
+	if err := repository.RevokeSession(ctx, otherUserID, sessionID, now.Add(time.Second)); err != nil {
+		t.Fatalf("attempt cross-user session revocation: %v", err)
+	}
+	active, err := repository.SessionActive(ctx, userID, sessionID, now.Add(time.Second))
+	if err != nil || !active {
+		t.Fatalf("session active after cross-user revocation attempt = %t, %v; want true", active, err)
+	}
 	var storedHash []byte
 	if err := pool.QueryRow(ctx, `SELECT token_hash FROM refresh_tokens WHERE id = $1`, refreshID).Scan(&storedHash); err != nil {
 		t.Fatalf("read stored refresh hash: %v", err)
@@ -146,7 +161,7 @@ func TestRefreshRotationIsIdempotentAndRevokesOnReplay(t *testing.T) {
 	if err != nil || replay.Outcome != identity.RotationReused {
 		t.Fatalf("replay result=%+v error=%v", replay, err)
 	}
-	active, err := repository.SessionActive(ctx, userID, sessionID, now.Add(3*time.Second))
+	active, err = repository.SessionActive(ctx, userID, sessionID, now.Add(3*time.Second))
 	if err != nil || active {
 		t.Fatalf("session active after replay = %t, error=%v", active, err)
 	}

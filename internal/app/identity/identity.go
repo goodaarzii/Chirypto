@@ -20,6 +20,10 @@ var (
 const (
 	AccessTokenLifetime = 15 * time.Minute
 	SessionLifetime     = 30 * 24 * time.Hour
+
+	DefaultSessionPageSize = 50
+	MaximumSessionPageSize = 100
+	MaximumSessionOffset   = 10000
 )
 
 type User struct {
@@ -33,6 +37,20 @@ type Profile struct {
 	ID        uuid.UUID
 	Email     string
 	CreatedAt time.Time
+}
+
+type Session struct {
+	ID         uuid.UUID
+	CreatedAt  time.Time
+	LastUsedAt time.Time
+	ExpiresAt  time.Time
+}
+
+type SessionPage struct {
+	Sessions []Session
+	Limit    int
+	Offset   int
+	HasMore  bool
 }
 
 type NewUser struct {
@@ -91,6 +109,7 @@ type Repository interface {
 	Register(context.Context, NewUser, SessionRecord) error
 	UserByEmail(context.Context, string) (User, error)
 	UserProfile(context.Context, uuid.UUID, uuid.UUID) (Profile, error)
+	ListActiveSessions(context.Context, uuid.UUID, uuid.UUID, time.Time, int32, int32) ([]Session, error)
 	CreateSession(context.Context, SessionRecord) error
 	RefreshTokenByHash(context.Context, []byte) (RefreshTokenState, error)
 	RotateRefreshToken(context.Context, []byte, []byte, *RefreshTokenRecord, time.Time) (RotationResult, error)
