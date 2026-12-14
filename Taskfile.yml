@@ -127,27 +127,24 @@ tasks:
     dotenv: ['.env']
     env:
       GOOSE_DRIVER: postgres
-      GOOSE_DBSTRING: "postgres://chirypto_app:{{.CHIRYPTO_APP_DB_PASSWORD}}@localhost:5432/app_db?sslmode=disable"
     cmds:
-      - go run ./cmd/dbmigrate db/migrations/app
+      - GOOSE_DBSTRING="postgres://chirypto_app:$CHIRYPTO_APP_DB_PASSWORD@localhost:5432/app_db?sslmode=disable" go run ./cmd/dbmigrate db/migrations/app
 
   db:migrate:market:
     desc: Apply Market Data database migrations.
     dotenv: ['.env']
     env:
       GOOSE_DRIVER: postgres
-      GOOSE_DBSTRING: "postgres://chirypto_market:{{.CHIRYPTO_MARKET_DB_PASSWORD}}@localhost:5432/market_db?sslmode=disable"
     cmds:
-      - go run ./cmd/dbmigrate db/migrations/market
+      - GOOSE_DBSTRING="postgres://chirypto_market:$CHIRYPTO_MARKET_DB_PASSWORD@localhost:5432/market_db?sslmode=disable" go run ./cmd/dbmigrate db/migrations/market
 
   db:migrate:alert:
     desc: Apply Alert Worker database migrations.
     dotenv: ['.env']
     env:
       GOOSE_DRIVER: postgres
-      GOOSE_DBSTRING: "postgres://chirypto_alert:{{.CHIRYPTO_ALERT_DB_PASSWORD}}@localhost:5432/alert_db?sslmode=disable"
     cmds:
-      - go run ./cmd/dbmigrate db/migrations/alert
+      - GOOSE_DBSTRING="postgres://chirypto_alert:$CHIRYPTO_ALERT_DB_PASSWORD@localhost:5432/alert_db?sslmode=disable" go run ./cmd/dbmigrate db/migrations/alert
 
   run-api:
     desc: Compatibility alias for app:run.
