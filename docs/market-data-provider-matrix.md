@@ -1,11 +1,11 @@
 # Market-data provider matrix
 
-This document records the source used by the Phase 6 adapter and the review required before connecting a live provider.
+This document records the Phase 6 fixture and live-provider adapter, plus the use boundaries that must be reviewed before expanding provider use.
 
 | Source | Status | Data / identity | Authentication and network | Attribution, terms, and use |
 |---|---|---|---|---|
 | `fixture.v1` | Implemented; local development only | Fixed synthetic assets, quotes, and one-minute candles; includes duplicate `TEST` symbols with distinct provider IDs and an unresolved asset mapping. Fixture event time is fixed at `2026-01-01T00:00:00Z`, so its values are normally classified stale. | No account, API key, or network request. | Response attribution: “Synthetic sample data; not a licensed market-data source.” It is test data, not a real quote or a source cleared for redistribution. |
-| Live provider | Not selected | Coverage, stable provider asset IDs, quote/candle fields, event-time semantics, freshness, and supported intervals must be checked against its official docs. | Must use an approved server-side adapter with explicit destinations, timeouts, response-size limits, and rate/quota controls. Never put credentials in clients. | Before selection, review official API documentation and current terms/pricing for attribution, display, caching, storage/retention, historical use, and redistribution. Confirm whether the intended product is private or shown to other people. |
+| `coinlore.v2` | Implemented; selected for private/local use | `/assets/` returns numeric provider IDs, symbols, and names. `/price/` returns exact USD price strings and `meta.synced_at` (provider snapshot time, not an exchange trade time). `/coin/ohlcv/` provides UTC daily USD candles, up to 365 days. Duplicate symbols remain separate provider identities. | No account or API key. Server-side HTTPS requests go only to `api.coinlore.net`; 10-second timeout, 8 MiB response limit, redirects disabled, and one-second request pacing. Quote batches are limited to 100 IDs; candle requests handle one asset. | Official usage page recommends about one request per second and caching reused data, and requires visible “Data provided by CoinLore” attribution. Owner confirmed private/local use. This review does not approve displaying or redistributing data to other users. |
 
 ## Phase 6 decisions
 
@@ -16,9 +16,22 @@ This document records the source used by the Phase 6 adapter and the review requ
 - Invalid observations are rejected and counted in process-local quality counters. Durable quarantine, exported monitoring, and ingestion persistence belong to later ingestion/reliability work.
 - The development route is `GET /dev/marketdata/fixtures` on the Market Data HTTP listener (`127.0.0.1:8081` by default). It is registered only when `CHIRYPTO_ENVIRONMENT=development`; it is not part of the versioned public REST API.
 
-## Live-provider approval checklist
+## CoinLore contract review
 
-Before implementing a live adapter, record the provider’s official documentation and terms/pricing links and confirm:
+- Official API documentation: <https://api.coinlore.com/api/v2/docs/>
+- Official usage information: <https://coinlore.com/cryptocurrency-data-api>
+- Adapter capability is limited to provider assets, USD quote snapshots, and one-asset-at-a-time daily USD candles. Candle results are filtered to the requested half-open `[start,end)` window; the close boundary is the next UTC midnight after the provider's daily open timestamp.
+- Quote `event_time` carries CoinLore's documented `meta.synced_at` snapshot timestamp. It is not a trade/exchange timestamp; freshness therefore reflects the age of CoinLore's snapshot.
+- The adapter enforces a one-second minimum between requests, but does not schedule ingestion or persist/cache results. Phase 7 owns the shared quota manager, collection schedule, and durable ingestion behavior.
+- Provider-to-canonical mappings still require explicit review; matching ticker symbols never creates an approved mapping.
+
+## Future use review gate
+
+Before displaying CoinLore data to anyone beyond the confirmed private/local use, review the current provider terms for display, attribution, caching, storage/retention, historical use, and redistribution, and record the result. No API credentials are required or stored by this adapter.
+
+## Future provider approval checklist
+
+Before selecting another provider, record the provider’s official documentation and terms/pricing links and confirm:
 
 1. Asset coverage and stable provider identifiers; how duplicate symbols and mapping changes are represented.
 2. Quote/candle fields, decimal precision, timestamp meaning/timezone, publication delay, and supported intervals.

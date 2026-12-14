@@ -295,7 +295,7 @@ Create provider-neutral asset and quote models with one approved data source or 
 - Invalid data is rejected/quarantined with metrics.
 - No provider-specific model leaks into public API types.
 
-**Status (2026-12-14): Fixture-backed foundation implemented; live provider approval remains open.** Canonical asset/quote/candle and provider contracts, exact decimal and UTC timestamp validation, mapping review states, freshness/quality checks, the Market Data catalog migration and SQLC repository, provider matrix, fixture tests, and a development-only synthetic endpoint are implemented. The fixture is not a licensed/live source; choose a provider only after reviewing its official docs and terms for the intended private or shared use. Persistent quote/candle ingestion, durable quarantine/exported metrics, and public market APIs remain future phases.
+**Status (2026-12-14): Complete for the private/local CoinLore adapter.** Canonical asset/quote/candle and provider contracts, exact decimal and UTC timestamp validation, explicit mapping review states, freshness/quality checks, the Market Data catalog migration and SQLC repository, fixture adapter/tests, development-only synthetic endpoint, and CoinLore v2 adapter/tests are implemented. CoinLore support is limited to USD price snapshots and daily USD OHLCV (latest 365 days); its `meta.synced_at` is the snapshot time, not a trade timestamp. Private/local use was confirmed and the required attribution is recorded. Broader display/redistribution rights have not been approved; review current terms before exposing the data to other users. Persistent ingestion, shared quota management, durable caching/quarantine/exported metrics, and public market APIs remain future phases.
 
 ## Phase 7 — Ingestion pipeline
 
