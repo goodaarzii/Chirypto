@@ -11,12 +11,16 @@ The current backend slice provides:
 | `POST` | `/api/v1/auth/refresh` | Rotate or recover the matching idempotent refresh result |
 | `POST` | `/api/v1/auth/logout` | Revoke the session family identified by the bearer access token |
 | `GET` | `/api/v1/users/{user_id}/profile` | Read the authenticated user's account profile |
+| `GET` | `/api/v1/users/{user_id}/preferences` | Read the authenticated user's preferences |
+| `PUT` | `/api/v1/users/{user_id}/preferences` | Update the default quote currency preference |
 | `GET` | `/api/v1/users/{user_id}/sessions` | List a bounded page of the authenticated user's active sessions |
 | `DELETE` | `/api/v1/users/{user_id}/sessions/{session_id}` | Revoke one owned session |
 
 Registration and login return a short-lived access JWT and an opaque refresh token in a `Cache-Control: no-store` JSON response. Logout requires `Authorization: Bearer <access-token>`. Refresh requires a JSON `refresh_token` and an `Idempotency-Key` header containing a client-generated UUID v4. A client must persist and reuse the same idempotency key when retrying that refresh attempt.
 
-Profile reads require a valid bearer access token and an active PostgreSQL session. The requested `user_id` must match the user in the token; the repository query also constrains both IDs, and missing/cross-user profiles return the same `404`. The response is `Cache-Control: no-store`. This is a read-only account profile (ID, email, creation time); email remains unverified, and profile preferences are not implemented.
+Profile reads require a valid bearer access token and an active PostgreSQL session. The requested `user_id` must match the user in the token; the repository query also constrains both IDs, and missing/cross-user profiles return the same `404`. The response is `Cache-Control: no-store`. This is a read-only account profile (ID, email, creation time); email remains unverified.
+
+Preference reads and updates require the same active bearer session and owner check at both the application and repository boundaries; cross-user requests return the same `404` as a missing user. `GET` and `PUT` responses use `Cache-Control: no-store`. The initial preference slice supports only `default_quote_currency`: users without an explicit row receive `USD`, and updates accept exactly three ASCII letters and normalize them to uppercase. This is format validation only; it does not assert that a currency is supported by market data. Broader display and notification choices remain in Phase 10.
 
 Session management uses the same ownership rule: the path `user_id` must match the authenticated principal, and repository queries/revocation constrain sessions by that owner. Listing returns unrevoked, unexpired sessions ordered by creation time descending, with `limit` defaulting to 50 (maximum 100) and `offset` defaulting to 0 (maximum 10000); `has_more` indicates another page. Each item includes its ID and lifecycle timestamps, and marks the session associated with the current access token. Responses are `Cache-Control: no-store`. Deleting a session is idempotent and returns `204` even if the session ID is unknown; revocation takes effect on subsequent requests using that session. Device names/user-agent data are not stored or exposed.
 
@@ -91,4 +95,4 @@ For JWT rotation, deploy the new public key to the verification ring before swit
 
 ## Not implemented / deployment caveats
 
-Browser cookie sessions/CSRF, mobile secure-storage integration, email verification, password reset, MFA, profile preferences, audit review/export/retention controls, and ownership checks for future resource types are not part of this slice. Ownership enforcement currently covers account-profile reads and session management. Registration does not establish mailbox ownership. The migration and repository logic have not yet been exercised against a live PostgreSQL server in this environment; run database migration and integration checks before relying on this implementation.
+Browser cookie sessions/CSRF, mobile secure-storage integration, email verification, password reset, MFA, display and notification preferences, audit review/export/retention controls, and ownership checks for future resource types are not part of this slice. Ownership enforcement currently covers account-profile reads, preference access, and session management. Registration does not establish mailbox ownership. The migration and repository logic have not yet been exercised against a live PostgreSQL server in this environment; run database migration and integration checks before relying on this implementation.

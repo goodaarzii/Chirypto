@@ -44,3 +44,9 @@ type User struct {
 	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
 	DisabledAt   pgtype.Timestamptz `json:"disabled_at"`
 }
+
+type UserPreference struct {
+	UserID               pgtype.UUID        `json:"user_id"`
+	DefaultQuoteCurrency string             `json:"default_quote_currency"`
+	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+}

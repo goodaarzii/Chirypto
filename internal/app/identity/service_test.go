@@ -244,6 +244,64 @@ func TestGetProfileUsesOwnerScopedRepositoryLookup(t *testing.T) {
 	}
 }
 
+func TestGetPreferencesUsesOwnerScopedRepositoryLookup(t *testing.T) {
+	service, repository, _, _ := newTestService(t)
+	ownerID := uuid.New()
+	preferences := Preferences{
+		UserID:               ownerID,
+		DefaultQuoteCurrency: "USD",
+		UpdatedAt:            time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC),
+	}
+	repository.preferences = preferences
+
+	got, err := service.GetPreferences(context.Background(), ownerID, ownerID)
+	if err != nil || got != preferences {
+		t.Fatalf("GetPreferences = %+v, %v; want %+v", got, err, preferences)
+	}
+	if repository.preferencesOwnerID != ownerID || repository.preferencesTargetID != ownerID {
+		t.Fatalf("repository preferences owner/target = %s/%s, want %s/%s", repository.preferencesOwnerID, repository.preferencesTargetID, ownerID, ownerID)
+	}
+
+	otherID := uuid.New()
+	if _, err := service.GetPreferences(context.Background(), ownerID, otherID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-user preferences error = %v, want ErrNotFound", err)
+	}
+	if repository.preferencesOwnerID != ownerID || repository.preferencesTargetID != ownerID {
+		t.Fatalf("repository was called for cross-user preferences: %s/%s", repository.preferencesOwnerID, repository.preferencesTargetID)
+	}
+}
+
+func TestUpdatePreferencesNormalizesCurrencyAndRejectsInvalidInput(t *testing.T) {
+	service, repository, _, now := newTestService(t)
+	ownerID := uuid.New()
+
+	preferences, err := service.UpdatePreferences(context.Background(), ownerID, ownerID, "  eur ")
+	if err != nil {
+		t.Fatalf("UpdatePreferences: %v", err)
+	}
+	if preferences.UserID != ownerID || preferences.DefaultQuoteCurrency != "EUR" || !preferences.UpdatedAt.Equal(now) {
+		t.Fatalf("unexpected updated preferences: %+v", preferences)
+	}
+	if repository.updatedCurrency != "EUR" || repository.preferencesOwnerID != ownerID || repository.preferencesTargetID != ownerID {
+		t.Fatalf("repository update currency/owner/target = %q/%s/%s", repository.updatedCurrency, repository.preferencesOwnerID, repository.preferencesTargetID)
+	}
+
+	for _, value := range []string{"", "US", "USDD", "U$D", "€UR"} {
+		if _, err := service.UpdatePreferences(context.Background(), ownerID, ownerID, value); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("UpdatePreferences(%q) error = %v, want ErrInvalidInput", value, err)
+		}
+	}
+	if repository.updatePreferencesCalls != 1 {
+		t.Fatalf("repository update calls = %d, want 1 after rejecting invalid currencies", repository.updatePreferencesCalls)
+	}
+	if _, err := service.UpdatePreferences(context.Background(), ownerID, uuid.New(), "USD"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-user preference update error = %v, want ErrNotFound", err)
+	}
+	if repository.updatePreferencesCalls != 1 {
+		t.Fatalf("repository update calls after cross-user request = %d, want 1", repository.updatePreferencesCalls)
+	}
+}
+
 func TestListSessionsUsesBoundedOwnerScopedPagination(t *testing.T) {
 	service, repository, _, now := newTestService(t)
 	ownerID := uuid.New()
@@ -309,23 +367,30 @@ func TestRevokeUserSessionOnlyRevokesOwnedSession(t *testing.T) {
 }
 
 type fakeRepository struct {
-	users             map[string]User
-	refreshByHash     map[string]*fakeRefreshRecord
-	sessions          map[uuid.UUID]bool
-	registeredUser    NewUser
-	session           SessionRecord
-	profile           Profile
-	profileOwnerID    uuid.UUID
-	profileTargetID   uuid.UUID
-	profileErr        error
-	activeSessions    []Session
-	listOwnerID       uuid.UUID
-	listTargetID      uuid.UUID
-	listLimit         int32
-	listOffset        int32
-	listCalls         int
-	loginFailureCalls int
-	loginFailureErr   error
+	users                  map[string]User
+	refreshByHash          map[string]*fakeRefreshRecord
+	sessions               map[uuid.UUID]bool
+	registeredUser         NewUser
+	session                SessionRecord
+	profile                Profile
+	profileOwnerID         uuid.UUID
+	profileTargetID        uuid.UUID
+	profileErr             error
+	preferences            Preferences
+	preferencesOwnerID     uuid.UUID
+	preferencesTargetID    uuid.UUID
+	preferencesErr         error
+	updatedCurrency        string
+	updatePreferencesCalls int
+	updatePreferencesErr   error
+	activeSessions         []Session
+	listOwnerID            uuid.UUID
+	listTargetID           uuid.UUID
+	listLimit              int32
+	listOffset             int32
+	listCalls              int
+	loginFailureCalls      int
+	loginFailureErr        error
 }
 
 type fakeRefreshRecord struct {
@@ -375,6 +440,33 @@ func (r *fakeRepository) UserProfile(_ context.Context, ownerID, targetID uuid.U
 		return Profile{}, ErrNotFound
 	}
 	return r.profile, nil
+}
+
+func (r *fakeRepository) UserPreferences(_ context.Context, ownerID, targetID uuid.UUID) (Preferences, error) {
+	r.preferencesOwnerID = ownerID
+	r.preferencesTargetID = targetID
+	if r.preferencesErr != nil {
+		return Preferences{}, r.preferencesErr
+	}
+	if ownerID != targetID || r.preferences.UserID != targetID {
+		return Preferences{}, ErrNotFound
+	}
+	return r.preferences, nil
+}
+
+func (r *fakeRepository) UpdateUserPreferences(_ context.Context, ownerID, targetID uuid.UUID, currency string, updatedAt time.Time) (Preferences, error) {
+	r.updatePreferencesCalls++
+	r.preferencesOwnerID = ownerID
+	r.preferencesTargetID = targetID
+	r.updatedCurrency = currency
+	if r.updatePreferencesErr != nil {
+		return Preferences{}, r.updatePreferencesErr
+	}
+	if ownerID != targetID {
+		return Preferences{}, ErrNotFound
+	}
+	r.preferences = Preferences{UserID: targetID, DefaultQuoteCurrency: currency, UpdatedAt: updatedAt}
+	return r.preferences, nil
 }
 
 func (r *fakeRepository) ListActiveSessions(_ context.Context, ownerID, targetID uuid.UUID, _ time.Time, limit, offset int32) ([]Session, error) {

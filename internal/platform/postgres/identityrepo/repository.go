@@ -114,6 +114,58 @@ func (r *Repository) UserProfile(ctx context.Context, ownerID, targetID uuid.UUI
 	return identity.Profile{ID: profileID, Email: row.Email, CreatedAt: row.CreatedAt.Time.UTC()}, nil
 }
 
+func (r *Repository) UserPreferences(ctx context.Context, ownerID, targetID uuid.UUID) (identity.Preferences, error) {
+	row, err := dbgen.New(r.pool).FindUserPreferences(ctx, dbgen.FindUserPreferencesParams{
+		OwnerID:  uuidValue(ownerID),
+		TargetID: uuidValue(targetID),
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return identity.Preferences{}, identity.ErrNotFound
+	}
+	if err != nil {
+		return identity.Preferences{}, fmt.Errorf("query user preferences: %w", err)
+	}
+	userID, err := uuidValueFromDB(row.ID)
+	if err != nil {
+		return identity.Preferences{}, fmt.Errorf("decode preferences user ID: %w", err)
+	}
+	if !row.UpdatedAt.Valid {
+		return identity.Preferences{}, errors.New("database preferences update time is null")
+	}
+	return identity.Preferences{
+		UserID:               userID,
+		DefaultQuoteCurrency: row.DefaultQuoteCurrency,
+		UpdatedAt:            row.UpdatedAt.Time.UTC(),
+	}, nil
+}
+
+func (r *Repository) UpdateUserPreferences(ctx context.Context, ownerID, targetID uuid.UUID, currency string, updatedAt time.Time) (identity.Preferences, error) {
+	row, err := dbgen.New(r.pool).UpsertUserPreferences(ctx, dbgen.UpsertUserPreferencesParams{
+		OwnerID:              uuidValue(ownerID),
+		TargetID:             uuidValue(targetID),
+		DefaultQuoteCurrency: currency,
+		UpdatedAt:            timestampValue(updatedAt),
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return identity.Preferences{}, identity.ErrNotFound
+	}
+	if err != nil {
+		return identity.Preferences{}, fmt.Errorf("upsert user preferences: %w", err)
+	}
+	userID, err := uuidValueFromDB(row.UserID)
+	if err != nil {
+		return identity.Preferences{}, fmt.Errorf("decode preferences user ID: %w", err)
+	}
+	if !row.UpdatedAt.Valid {
+		return identity.Preferences{}, errors.New("database preferences update time is null")
+	}
+	return identity.Preferences{
+		UserID:               userID,
+		DefaultQuoteCurrency: row.DefaultQuoteCurrency,
+		UpdatedAt:            row.UpdatedAt.Time.UTC(),
+	}, nil
+}
+
 func (r *Repository) ListActiveSessions(ctx context.Context, ownerID, targetID uuid.UUID, asOf time.Time, limit, offset int32) ([]identity.Session, error) {
 	rows, err := dbgen.New(r.pool).ListActiveSessions(ctx, dbgen.ListActiveSessionsParams{
 		OwnerID:    uuidValue(ownerID),

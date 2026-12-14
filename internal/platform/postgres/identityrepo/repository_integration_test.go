@@ -33,7 +33,7 @@ func TestRefreshRotationIsIdempotentAndRevokesOnReplay(t *testing.T) {
 		t.Fatalf("ping integration database: %v", err)
 	}
 	var schemaReady bool
-	if err := pool.QueryRow(ctx, `SELECT to_regclass('users') IS NOT NULL AND to_regclass('sessions') IS NOT NULL AND to_regclass('refresh_tokens') IS NOT NULL AND to_regclass('auth_audit_events') IS NOT NULL`).Scan(&schemaReady); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('users') IS NOT NULL AND to_regclass('sessions') IS NOT NULL AND to_regclass('refresh_tokens') IS NOT NULL AND to_regclass('auth_audit_events') IS NOT NULL AND to_regclass('user_preferences') IS NOT NULL`).Scan(&schemaReady); err != nil {
 		t.Fatalf("check identity schema: %v", err)
 	}
 	if !schemaReady {
@@ -79,6 +79,9 @@ func TestRefreshRotationIsIdempotentAndRevokesOnReplay(t *testing.T) {
 	t.Cleanup(func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cleanupCancel()
+		if _, err := pool.Exec(cleanupCtx, `DELETE FROM user_preferences WHERE user_id = $1`, userID); err != nil {
+			t.Errorf("delete integration user preferences: %v", err)
+		}
 		if _, err := pool.Exec(cleanupCtx, `DELETE FROM auth_audit_events WHERE user_id = $1`, userID); err != nil {
 			t.Errorf("delete integration audit events: %v", err)
 		}
@@ -94,6 +97,25 @@ func TestRefreshRotationIsIdempotentAndRevokesOnReplay(t *testing.T) {
 	})
 	if err := repository.Register(ctx, user, session); err != nil {
 		t.Fatalf("register integration identity: %v", err)
+	}
+	preferences, err := repository.UserPreferences(ctx, userID, userID)
+	if err != nil || preferences.UserID != userID || preferences.DefaultQuoteCurrency != "USD" || preferences.UpdatedAt.IsZero() {
+		t.Fatalf("default owner preferences=%+v error=%v", preferences, err)
+	}
+	otherPreferences, err := repository.UserPreferences(ctx, userID, uuid.New())
+	if !errors.Is(err, identity.ErrNotFound) {
+		t.Fatalf("cross-user preferences=%+v error=%v, want ErrNotFound", otherPreferences, err)
+	}
+	updatedPreferences, err := repository.UpdateUserPreferences(ctx, userID, userID, "EUR", now.Add(time.Second))
+	if err != nil || updatedPreferences.DefaultQuoteCurrency != "EUR" || !updatedPreferences.UpdatedAt.Equal(now.Add(time.Second)) {
+		t.Fatalf("updated preferences=%+v error=%v", updatedPreferences, err)
+	}
+	if _, err := repository.UpdateUserPreferences(ctx, userID, uuid.New(), "CAD", now.Add(2*time.Second)); !errors.Is(err, identity.ErrNotFound) {
+		t.Fatalf("cross-user preference update error=%v, want ErrNotFound", err)
+	}
+	preferences, err = repository.UserPreferences(ctx, userID, userID)
+	if err != nil || preferences.DefaultQuoteCurrency != "EUR" {
+		t.Fatalf("persisted owner preferences=%+v error=%v", preferences, err)
 	}
 	profile, err := repository.UserProfile(ctx, userID, userID)
 	if err != nil || profile.ID != userID || profile.Email != user.Email || profile.CreatedAt.IsZero() {

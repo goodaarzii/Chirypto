@@ -18,6 +18,7 @@ type Querier interface {
 	FindRefreshToken(ctx context.Context, tokenHash []byte) (FindRefreshTokenRow, error)
 	FindUnconsumedSuccessorHash(ctx context.Context, id pgtype.UUID) ([]byte, error)
 	FindUserByEmail(ctx context.Context, lower string) (FindUserByEmailRow, error)
+	FindUserPreferences(ctx context.Context, arg FindUserPreferencesParams) (FindUserPreferencesRow, error)
 	FindUserProfile(ctx context.Context, arg FindUserProfileParams) (FindUserProfileRow, error)
 	IsSessionActive(ctx context.Context, arg IsSessionActiveParams) (bool, error)
 	ListActiveSessions(ctx context.Context, arg ListActiveSessionsParams) ([]ListActiveSessionsRow, error)
@@ -26,6 +27,7 @@ type Querier interface {
 	RevokeSession(ctx context.Context, arg RevokeSessionParams) (int64, error)
 	RevokeSessionFamily(ctx context.Context, arg RevokeSessionFamilyParams) error
 	UpdateSessionLastUsed(ctx context.Context, arg UpdateSessionLastUsedParams) error
+	UpsertUserPreferences(ctx context.Context, arg UpsertUserPreferencesParams) (UserPreference, error)
 }
 
 var _ Querier = (*Queries)(nil)

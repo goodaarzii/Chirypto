@@ -213,6 +213,84 @@ func TestProfileRouteHidesRepositoryFailures(t *testing.T) {
 	}
 }
 
+func TestPreferencesRoutesRequireAuthentication(t *testing.T) {
+	userID := uuid.New()
+	for _, method := range []string{http.MethodGet, http.MethodPut} {
+		response := serveAuthRequest(t, &fakeAuthService{}, &fakeRateLimiter{allowed: true}, method,
+			"/api/v1/users/"+userID.String()+"/preferences", `{"default_quote_currency":"EUR"}`, "application/json", nil)
+		if response.Code != http.StatusUnauthorized || response.Header().Get("WWW-Authenticate") == "" {
+			t.Errorf("unauthenticated preferences %s status=%d challenge=%q", method, response.Code, response.Header().Get("WWW-Authenticate"))
+		}
+	}
+}
+
+func TestPreferencesRoutesReadAndUpdateOnlyOwnPreferences(t *testing.T) {
+	ownerID, otherID := uuid.New(), uuid.New()
+	updatedAt := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	service := &fakeAuthService{
+		claims: identity.AccessClaims{UserID: ownerID, SessionID: uuid.New()},
+		preferencesResult: identity.Preferences{
+			UserID:               ownerID,
+			DefaultQuoteCurrency: "USD",
+			UpdatedAt:            updatedAt,
+		},
+	}
+	headers := http.Header{"Authorization": []string{"Bearer access-secret"}}
+	path := "/api/v1/users/" + ownerID.String() + "/preferences"
+	read := serveAuthRequest(t, service, &fakeRateLimiter{allowed: true}, http.MethodGet, path, "", "", headers)
+	if read.Code != http.StatusOK || read.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("preferences GET status=%d cache-control=%q body=%s", read.Code, read.Header().Get("Cache-Control"), read.Body.String())
+	}
+	var readBody preferencesResponse
+	if err := json.Unmarshal(read.Body.Bytes(), &readBody); err != nil {
+		t.Fatalf("decode preferences response: %v", err)
+	}
+	if readBody.UserID != ownerID.String() || readBody.DefaultQuoteCurrency != "USD" || !readBody.UpdatedAt.Equal(updatedAt) {
+		t.Fatalf("unexpected preferences response: %+v", readBody)
+	}
+	if service.preferencesOwnerID != ownerID || service.preferencesTargetID != ownerID {
+		t.Fatalf("preferences GET owner/target = %s/%s, want %s/%s", service.preferencesOwnerID, service.preferencesTargetID, ownerID, ownerID)
+	}
+
+	write := serveAuthRequest(t, service, &fakeRateLimiter{allowed: true}, http.MethodPut, path,
+		`{"default_quote_currency":"EUR"}`, "application/json", headers)
+	if write.Code != http.StatusOK || write.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("preferences PUT status=%d cache-control=%q body=%s", write.Code, write.Header().Get("Cache-Control"), write.Body.String())
+	}
+	var writeBody preferencesResponse
+	if err := json.Unmarshal(write.Body.Bytes(), &writeBody); err != nil {
+		t.Fatalf("decode updated preferences response: %v", err)
+	}
+	if writeBody.DefaultQuoteCurrency != "EUR" || service.updatedCurrency != "EUR" || service.updatePreferencesCalls != 1 {
+		t.Fatalf("unexpected updated preferences=%+v currency=%q calls=%d", writeBody, service.updatedCurrency, service.updatePreferencesCalls)
+	}
+
+	crossUser := serveAuthRequest(t, service, &fakeRateLimiter{allowed: true}, http.MethodPut,
+		"/api/v1/users/"+otherID.String()+"/preferences", `{"default_quote_currency":"EUR"}`, "application/json", headers)
+	if crossUser.Code != http.StatusNotFound || service.preferencesOwnerID != ownerID || service.preferencesTargetID != otherID {
+		t.Fatalf("cross-user preferences status=%d owner/target=%s/%s body=%s", crossUser.Code, service.preferencesOwnerID, service.preferencesTargetID, crossUser.Body.String())
+	}
+}
+
+func TestPreferencesUpdateRejectsInvalidAndUnknownFields(t *testing.T) {
+	userID := uuid.New()
+	service := &fakeAuthService{
+		claims:               identity.AccessClaims{UserID: userID, SessionID: uuid.New()},
+		updatePreferencesErr: identity.ErrInvalidInput,
+	}
+	headers := http.Header{"Authorization": []string{"Bearer access-secret"}}
+	path := "/api/v1/users/" + userID.String() + "/preferences"
+	for _, body := range []string{`{"default_quote_currency":"US"}`, `{"default_quote_currency":"USD","admin":true}`} {
+		response := serveAuthRequest(t, service, &fakeRateLimiter{allowed: true}, http.MethodPut, path, body, "application/json", headers)
+		if response.Code != http.StatusBadRequest {
+			t.Errorf("invalid preferences request status=%d body=%s", response.Code, response.Body.String())
+		}
+	}
+	if service.updatePreferencesCalls != 1 {
+		t.Fatalf("preference update calls = %d, want only the format-valid request to reach service", service.updatePreferencesCalls)
+	}
+}
+
 func TestSessionRoutesRequireAuthentication(t *testing.T) {
 	userID, sessionID := uuid.New(), uuid.New()
 	for _, test := range []struct {
@@ -319,38 +397,46 @@ func TestUnsupportedMethodUsesStableError(t *testing.T) {
 }
 
 type fakeAuthService struct {
-	registerPair       identity.TokenPair
-	registerErr        error
-	registerCalls      int
-	loginPair          identity.TokenPair
-	loginErr           error
-	loginCalls         int
-	refreshPair        identity.TokenPair
-	refreshErr         error
-	refreshCalls       int
-	refreshKey         uuid.UUID
-	logoutErr          error
-	logoutCalls        int
-	logoutToken        string
-	claims             identity.AccessClaims
-	validateErr        error
-	validatedToken     string
-	profileResult      identity.Profile
-	profileErr         error
-	profileOwnerID     uuid.UUID
-	profileTargetID    uuid.UUID
-	sessionPage        identity.SessionPage
-	listSessionsErr    error
-	listSessionCalls   int
-	sessionOwnerID     uuid.UUID
-	sessionTargetID    uuid.UUID
-	sessionLimit       int
-	sessionOffset      int
-	revokeSessionsErr  error
-	revokeSessionCalls int
-	revokeOwnerID      uuid.UUID
-	revokeTargetID     uuid.UUID
-	revokeSessionID    uuid.UUID
+	registerPair           identity.TokenPair
+	registerErr            error
+	registerCalls          int
+	loginPair              identity.TokenPair
+	loginErr               error
+	loginCalls             int
+	refreshPair            identity.TokenPair
+	refreshErr             error
+	refreshCalls           int
+	refreshKey             uuid.UUID
+	logoutErr              error
+	logoutCalls            int
+	logoutToken            string
+	claims                 identity.AccessClaims
+	validateErr            error
+	validatedToken         string
+	profileResult          identity.Profile
+	profileErr             error
+	profileOwnerID         uuid.UUID
+	profileTargetID        uuid.UUID
+	preferencesResult      identity.Preferences
+	preferencesErr         error
+	preferencesOwnerID     uuid.UUID
+	preferencesTargetID    uuid.UUID
+	getPreferencesCalls    int
+	updatedCurrency        string
+	updatePreferencesErr   error
+	updatePreferencesCalls int
+	sessionPage            identity.SessionPage
+	listSessionsErr        error
+	listSessionCalls       int
+	sessionOwnerID         uuid.UUID
+	sessionTargetID        uuid.UUID
+	sessionLimit           int
+	sessionOffset          int
+	revokeSessionsErr      error
+	revokeSessionCalls     int
+	revokeOwnerID          uuid.UUID
+	revokeTargetID         uuid.UUID
+	revokeSessionID        uuid.UUID
 }
 
 func (s *fakeAuthService) Register(_ context.Context, _, _ string) (identity.TokenPair, error) {
@@ -390,6 +476,35 @@ func (s *fakeAuthService) GetProfile(_ context.Context, ownerID, targetID uuid.U
 		return identity.Profile{}, identity.ErrNotFound
 	}
 	return s.profileResult, nil
+}
+
+func (s *fakeAuthService) GetPreferences(_ context.Context, ownerID, targetID uuid.UUID) (identity.Preferences, error) {
+	s.getPreferencesCalls++
+	s.preferencesOwnerID = ownerID
+	s.preferencesTargetID = targetID
+	if s.preferencesErr != nil {
+		return identity.Preferences{}, s.preferencesErr
+	}
+	if ownerID != targetID || s.preferencesResult.UserID != targetID {
+		return identity.Preferences{}, identity.ErrNotFound
+	}
+	return s.preferencesResult, nil
+}
+
+func (s *fakeAuthService) UpdatePreferences(_ context.Context, ownerID, targetID uuid.UUID, currency string) (identity.Preferences, error) {
+	s.updatePreferencesCalls++
+	s.preferencesOwnerID = ownerID
+	s.preferencesTargetID = targetID
+	s.updatedCurrency = currency
+	if s.updatePreferencesErr != nil {
+		return identity.Preferences{}, s.updatePreferencesErr
+	}
+	if ownerID != targetID {
+		return identity.Preferences{}, identity.ErrNotFound
+	}
+	s.preferencesResult.UserID = targetID
+	s.preferencesResult.DefaultQuoteCurrency = strings.ToUpper(strings.TrimSpace(currency))
+	return s.preferencesResult, nil
 }
 
 func (s *fakeAuthService) ListSessions(_ context.Context, ownerID, targetID uuid.UUID, limit, offset int) (identity.SessionPage, error) {

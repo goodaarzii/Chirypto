@@ -13,6 +13,29 @@ FROM users
 WHERE id = sqlc.arg(owner_id)
   AND id = sqlc.arg(target_id);
 
+-- name: FindUserPreferences :one
+SELECT
+    u.id,
+    COALESCE(p.default_quote_currency, 'USD') AS default_quote_currency,
+    COALESCE(p.updated_at, u.updated_at) AS updated_at
+FROM users AS u
+LEFT JOIN user_preferences AS p ON p.user_id = u.id
+WHERE u.id = sqlc.arg(owner_id)
+  AND u.id = sqlc.arg(target_id)
+  AND u.disabled_at IS NULL;
+
+-- name: UpsertUserPreferences :one
+INSERT INTO user_preferences (user_id, default_quote_currency, updated_at)
+SELECT u.id, sqlc.arg(default_quote_currency), sqlc.arg(updated_at)
+FROM users AS u
+WHERE u.id = sqlc.arg(owner_id)
+  AND u.id = sqlc.arg(target_id)
+  AND u.disabled_at IS NULL
+ON CONFLICT (user_id) DO UPDATE
+SET default_quote_currency = EXCLUDED.default_quote_currency,
+    updated_at = EXCLUDED.updated_at
+RETURNING user_id, default_quote_currency, updated_at;
+
 -- name: ListActiveSessions :many
 SELECT s.id, s.created_at, s.last_used_at, s.expires_at
 FROM sessions AS s

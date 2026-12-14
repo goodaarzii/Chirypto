@@ -50,6 +50,12 @@ type Profile struct {
 	CreatedAt time.Time
 }
 
+type Preferences struct {
+	UserID               uuid.UUID
+	DefaultQuoteCurrency string
+	UpdatedAt            time.Time
+}
+
 type Session struct {
 	ID         uuid.UUID
 	CreatedAt  time.Time
@@ -121,6 +127,8 @@ type Repository interface {
 	RecordLoginFailure(context.Context, time.Time) error
 	UserByEmail(context.Context, string) (User, error)
 	UserProfile(context.Context, uuid.UUID, uuid.UUID) (Profile, error)
+	UserPreferences(context.Context, uuid.UUID, uuid.UUID) (Preferences, error)
+	UpdateUserPreferences(context.Context, uuid.UUID, uuid.UUID, string, time.Time) (Preferences, error)
 	ListActiveSessions(context.Context, uuid.UUID, uuid.UUID, time.Time, int32, int32) ([]Session, error)
 	CreateSession(context.Context, SessionRecord) error
 	RefreshTokenByHash(context.Context, []byte) (RefreshTokenState, error)

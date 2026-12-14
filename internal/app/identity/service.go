@@ -141,6 +141,51 @@ func (s *Service) GetProfile(ctx context.Context, ownerID, targetID uuid.UUID) (
 	return profile, nil
 }
 
+func (s *Service) GetPreferences(ctx context.Context, ownerID, targetID uuid.UUID) (Preferences, error) {
+	if ownerID == uuid.Nil || targetID == uuid.Nil || ownerID != targetID {
+		return Preferences{}, ErrNotFound
+	}
+	preferences, err := s.repository.UserPreferences(ctx, ownerID, targetID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return Preferences{}, ErrNotFound
+		}
+		return Preferences{}, dependencyError("load user preferences", err)
+	}
+	return preferences, nil
+}
+
+func (s *Service) UpdatePreferences(ctx context.Context, ownerID, targetID uuid.UUID, defaultQuoteCurrency string) (Preferences, error) {
+	if ownerID == uuid.Nil || targetID == uuid.Nil || ownerID != targetID {
+		return Preferences{}, ErrNotFound
+	}
+	currency, err := normalizeQuoteCurrency(defaultQuoteCurrency)
+	if err != nil {
+		return Preferences{}, err
+	}
+	preferences, err := s.repository.UpdateUserPreferences(ctx, ownerID, targetID, currency, s.now().UTC())
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return Preferences{}, ErrNotFound
+		}
+		return Preferences{}, dependencyError("update user preferences", err)
+	}
+	return preferences, nil
+}
+
+func normalizeQuoteCurrency(value string) (string, error) {
+	currency := strings.ToUpper(strings.TrimSpace(value))
+	if len(currency) != 3 {
+		return "", ErrInvalidInput
+	}
+	for i := 0; i < len(currency); i++ {
+		if currency[i] < 'A' || currency[i] > 'Z' {
+			return "", ErrInvalidInput
+		}
+	}
+	return currency, nil
+}
+
 func (s *Service) ListSessions(ctx context.Context, ownerID, targetID uuid.UUID, limit, offset int) (SessionPage, error) {
 	if ownerID == uuid.Nil || targetID == uuid.Nil || ownerID != targetID {
 		return SessionPage{}, ErrNotFound

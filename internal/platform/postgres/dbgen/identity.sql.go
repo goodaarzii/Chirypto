@@ -190,6 +190,36 @@ func (q *Queries) FindUserByEmail(ctx context.Context, lower string) (FindUserBy
 	return i, err
 }
 
+const findUserPreferences = `-- name: FindUserPreferences :one
+SELECT
+    u.id,
+    COALESCE(p.default_quote_currency, 'USD') AS default_quote_currency,
+    COALESCE(p.updated_at, u.updated_at) AS updated_at
+FROM users AS u
+LEFT JOIN user_preferences AS p ON p.user_id = u.id
+WHERE u.id = $1
+  AND u.id = $2
+  AND u.disabled_at IS NULL
+`
+
+type FindUserPreferencesParams struct {
+	OwnerID  pgtype.UUID `json:"owner_id"`
+	TargetID pgtype.UUID `json:"target_id"`
+}
+
+type FindUserPreferencesRow struct {
+	ID                   pgtype.UUID        `json:"id"`
+	DefaultQuoteCurrency string             `json:"default_quote_currency"`
+	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) FindUserPreferences(ctx context.Context, arg FindUserPreferencesParams) (FindUserPreferencesRow, error) {
+	row := q.db.QueryRow(ctx, findUserPreferences, arg.OwnerID, arg.TargetID)
+	var i FindUserPreferencesRow
+	err := row.Scan(&i.ID, &i.DefaultQuoteCurrency, &i.UpdatedAt)
+	return i, err
+}
+
 const findUserProfile = `-- name: FindUserProfile :one
 SELECT id, email, created_at
 FROM users
@@ -424,4 +454,36 @@ type UpdateSessionLastUsedParams struct {
 func (q *Queries) UpdateSessionLastUsed(ctx context.Context, arg UpdateSessionLastUsedParams) error {
 	_, err := q.db.Exec(ctx, updateSessionLastUsed, arg.ID, arg.LastUsedAt)
 	return err
+}
+
+const upsertUserPreferences = `-- name: UpsertUserPreferences :one
+INSERT INTO user_preferences (user_id, default_quote_currency, updated_at)
+SELECT u.id, $1, $2
+FROM users AS u
+WHERE u.id = $3
+  AND u.id = $4
+  AND u.disabled_at IS NULL
+ON CONFLICT (user_id) DO UPDATE
+SET default_quote_currency = EXCLUDED.default_quote_currency,
+    updated_at = EXCLUDED.updated_at
+RETURNING user_id, default_quote_currency, updated_at
+`
+
+type UpsertUserPreferencesParams struct {
+	DefaultQuoteCurrency string             `json:"default_quote_currency"`
+	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+	OwnerID              pgtype.UUID        `json:"owner_id"`
+	TargetID             pgtype.UUID        `json:"target_id"`
+}
+
+func (q *Queries) UpsertUserPreferences(ctx context.Context, arg UpsertUserPreferencesParams) (UserPreference, error) {
+	row := q.db.QueryRow(ctx, upsertUserPreferences,
+		arg.DefaultQuoteCurrency,
+		arg.UpdatedAt,
+		arg.OwnerID,
+		arg.TargetID,
+	)
+	var i UserPreference
+	err := row.Scan(&i.UserID, &i.DefaultQuoteCurrency, &i.UpdatedAt)
+	return i, err
 }

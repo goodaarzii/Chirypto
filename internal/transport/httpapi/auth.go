@@ -29,6 +29,8 @@ type AuthService interface {
 	Logout(context.Context, string) error
 	ValidateAccess(context.Context, string) (identity.AccessClaims, error)
 	GetProfile(context.Context, uuid.UUID, uuid.UUID) (identity.Profile, error)
+	GetPreferences(context.Context, uuid.UUID, uuid.UUID) (identity.Preferences, error)
+	UpdatePreferences(context.Context, uuid.UUID, uuid.UUID, string) (identity.Preferences, error)
 	ListSessions(context.Context, uuid.UUID, uuid.UUID, int, int) (identity.SessionPage, error)
 	RevokeUserSession(context.Context, uuid.UUID, uuid.UUID, uuid.UUID) error
 }
@@ -64,6 +66,16 @@ type profileResponse struct {
 	UserID    string    `json:"user_id"`
 	Email     string    `json:"email"`
 	CreatedAt time.Time `json:"created_at"`
+}
+
+type preferencesRequest struct {
+	DefaultQuoteCurrency string `json:"default_quote_currency"`
+}
+
+type preferencesResponse struct {
+	UserID               string    `json:"user_id"`
+	DefaultQuoteCurrency string    `json:"default_quote_currency"`
+	UpdatedAt            time.Time `json:"updated_at"`
 }
 
 type sessionResponse struct {
@@ -284,12 +296,64 @@ func (h *AuthHandler) userResource(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case len(parts) == 2 && parts[1] == "profile":
 		h.profile(w, r)
+	case len(parts) == 2 && parts[1] == "preferences":
+		h.preferences(w, r, parts[0])
 	case len(parts) == 2 && parts[1] == "sessions":
 		h.listSessions(w, r, parts[0])
 	case len(parts) == 3 && parts[1] == "sessions":
 		h.revokeUserSession(w, r, parts[0], parts[2])
 	default:
 		writeFault(w, r, apierror.NotFound, nil)
+	}
+}
+
+func (h *AuthHandler) preferences(w http.ResponseWriter, r *http.Request, rawUserID string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPut {
+		writeFault(w, r, apierror.MethodNotAllowed, nil)
+		return
+	}
+	targetID, err := uuid.Parse(rawUserID)
+	if err != nil || targetID == uuid.Nil {
+		writeFault(w, r, apierror.NotFound, nil)
+		return
+	}
+	principal, ok := PrincipalFromContext(r.Context())
+	if !ok {
+		writeBearerFault(w, r, apierror.Unauthenticated, identity.ErrInvalidToken)
+		return
+	}
+	var preferences identity.Preferences
+	if r.Method == http.MethodGet {
+		preferences, err = h.service.GetPreferences(r.Context(), principal.UserID, targetID)
+	} else {
+		var request preferencesRequest
+		if err := decodeJSON(w, r, &request); err != nil {
+			writeDecodeError(w, r, err)
+			return
+		}
+		preferences, err = h.service.UpdatePreferences(r.Context(), principal.UserID, targetID, request.DefaultQuoteCurrency)
+	}
+	if err != nil {
+		switch {
+		case errors.Is(err, identity.ErrNotFound):
+			writeFault(w, r, apierror.NotFound, err)
+		case errors.Is(err, identity.ErrInvalidInput):
+			writeFault(w, r, apierror.BadRequest, err)
+		case errors.Is(err, identity.ErrUnavailable):
+			writeFault(w, r, apierror.ServiceUnavailable, err)
+		default:
+			writeFault(w, r, apierror.InternalError, err)
+		}
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(preferencesResponse{
+		UserID:               preferences.UserID.String(),
+		DefaultQuoteCurrency: preferences.DefaultQuoteCurrency,
+		UpdatedAt:            preferences.UpdatedAt.UTC(),
+	}); err != nil {
+		return
 	}
 }
 
