@@ -16,6 +16,14 @@ The current backend slice provides:
 | `GET` | `/api/v1/users/{user_id}/sessions` | List a bounded page of the authenticated user's active sessions |
 | `DELETE` | `/api/v1/users/{user_id}/sessions/{session_id}` | Revoke one owned session |
 
+## Self-service API direction (planned)
+
+The current profile, preference, and session routes include `{user_id}` in the path. The API validates the bearer token and rejects a path ID that does not match the authenticated principal; the path ID is not treated as authorization. This is the current contract, not the preferred shape for future self-service endpoints.
+
+Before a frontend builds account/profile, preference, or session flows against these APIs, settle and implement the self-service contract. The proposed direction is `/api/v1/me/profile`, `/api/v1/me/preferences`, and `/api/v1/me/sessions` (with `/api/v1/me/sessions/{session_id}` for revocation); the server derives the user ID from the validated token/session context, so the client sends no separate user ID. Keep resource identifiers such as `session_id` when they identify the object being operated on, and enforce ownership server-side. Add the new routes compatibly, update OpenAPI and tests, and make any deprecation of the existing `/users/{user_id}/...` routes a deliberate contract decision. See [ADR 0006](decisions/0006-self-service-api-identity.md).
+
+Administrative operations on other users are a separate future capability: use a clearly administrative route boundary and explicit server-side role/permission checks, with audit coverage. Do not add admin endpoints or roles without a concrete requirement, and never rely on a user ID in the request as proof of authorization.
+
 Registration and login return a short-lived access JWT and an opaque refresh token in a `Cache-Control: no-store` JSON response. Logout requires `Authorization: Bearer <access-token>`. Refresh requires a JSON `refresh_token` and an `Idempotency-Key` header containing a client-generated UUID v4. A client must persist and reuse the same idempotency key when retrying that refresh attempt.
 
 Profile reads require a valid bearer access token and an active PostgreSQL session. The requested `user_id` must match the user in the token; the application service rejects mismatched owner IDs before persistence, and the repository query also constrains both IDs. Missing and cross-user profiles return the same `404`. The response is `Cache-Control: no-store`. This is a read-only account profile (ID, email, creation time); email remains unverified.

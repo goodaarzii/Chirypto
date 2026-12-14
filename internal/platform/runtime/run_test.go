@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -112,4 +113,94 @@ func TestRunServesHealthAndStopsOnCancellation(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("runtime did not stop after context cancellation")
 	}
+}
+
+func TestMarketFixtureRouteIsDevelopmentOnly(t *testing.T) {
+	for _, test := range []struct {
+		environment string
+		wantStatus  int
+	}{
+		{environment: "development", wantStatus: http.StatusOK},
+		{environment: "test", wantStatus: http.StatusNotFound},
+	} {
+		t.Run(test.environment, func(t *testing.T) {
+			httpAddress := reserveAddress(t)
+			grpcAddress := reserveAddress(t)
+			t.Setenv("CHIRYPTO_ENVIRONMENT", test.environment)
+			t.Setenv("CHIRYPTO_MARKETDATA_HTTP_ADDR", httpAddress)
+			t.Setenv("CHIRYPTO_MARKETDATA_GRPC_ADDR", grpcAddress)
+			t.Setenv("CHIRYPTO_MARKETDATA_DATABASE_URL", "")
+			t.Setenv("CHIRYPTO_REDIS_URL", "")
+			t.Setenv("CHIRYPTO_NATS_URL", "")
+			t.Setenv("CHIRYPTO_MARKET_DB_PASSWORD", "")
+			t.Setenv("CHIRYPTO_REDIS_PASSWORD", "")
+			t.Setenv("CHIRYPTO_NATS_USER", "")
+			t.Setenv("CHIRYPTO_NATS_PASSWORD", "")
+			t.Setenv("CHIRYPTO_LOG_LEVEL", "error")
+
+			ctx, cancel := context.WithCancel(context.Background())
+			runResult := make(chan error, 1)
+			go func() {
+				runResult <- Run(ctx, config.MarketData)
+			}()
+			client := &http.Client{Timeout: 500 * time.Millisecond}
+			baseURL := "http://" + httpAddress + "/dev/marketdata/fixtures"
+			var response *http.Response
+			var requestErr error
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				response, requestErr = client.Get(baseURL)
+				if requestErr == nil {
+					break
+				}
+				select {
+				case runErr := <-runResult:
+					cancel()
+					t.Fatalf("Market Data runtime stopped before serving: %v", runErr)
+				default:
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if response == nil {
+				cancel()
+				t.Fatalf("Market Data runtime did not start listening: %v", requestErr)
+			}
+			body, readErr := io.ReadAll(response.Body)
+			if readErr != nil {
+				t.Errorf("read fixture route response: %v", readErr)
+			}
+			if err := response.Body.Close(); err != nil {
+				t.Errorf("close fixture route response: %v", err)
+			}
+			if response.StatusCode != test.wantStatus {
+				t.Errorf("fixture route status = %d, want %d", response.StatusCode, test.wantStatus)
+			}
+			if test.environment == "development" && !strings.Contains(string(body), `"synthetic":true`) {
+				t.Errorf("development fixture response does not identify synthetic data: %s", body)
+			}
+			client.CloseIdleConnections()
+			cancel()
+			select {
+			case err := <-runResult:
+				if err != nil {
+					t.Errorf("Market Data runtime shutdown: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("Market Data runtime did not stop after context cancellation")
+			}
+		})
+	}
+}
+
+func reserveAddress(t *testing.T) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve local address: %v", err)
+	}
+	address := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatalf("release local address: %v", err)
+	}
+	return address
 }

@@ -1,0 +1,90 @@
+package marketrepo
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/goodaarzii/Chirypto/internal/market"
+)
+
+func TestMarketCatalogPersistsDistinctAssetsAndMappingReview(t *testing.T) {
+	connectionURL := os.Getenv("CHIRYPTO_TEST_MARKET_DATABASE_URL")
+	if connectionURL == "" {
+		t.Skip("set CHIRYPTO_TEST_MARKET_DATABASE_URL to a disposable migrated market_db to run PostgreSQL integration tests")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, connectionURL)
+	if err != nil {
+		t.Fatalf("connect to integration database: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	if err := pool.Ping(ctx); err != nil {
+		t.Fatalf("ping integration database: %v", err)
+	}
+	var schemaReady bool
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('assets') IS NOT NULL AND to_regclass('provider_asset_mappings') IS NOT NULL`).Scan(&schemaReady); err != nil {
+		t.Fatalf("check market schema: %v", err)
+	}
+	if !schemaReady {
+		t.Fatal("market schema is missing; apply market_db Goose migrations before running this test")
+	}
+	repository, err := New(pool)
+	if err != nil {
+		t.Fatalf("create market repository: %v", err)
+	}
+	firstID := uuid.New()
+	secondID := uuid.New()
+	providerAssetID := fmt.Sprintf("market-test-%s", uuid.NewString())
+	firstSeenAt := time.Now().UTC().Truncate(time.Microsecond)
+	reviewedAt := firstSeenAt.Add(time.Second)
+	firstAsset := market.Asset{ID: firstID, Symbol: "TST", Name: "First Test Asset", AssetType: market.AssetTypeCrypto}
+	secondAsset := market.Asset{ID: secondID, Symbol: "TST", Name: "Second Test Asset", AssetType: market.AssetTypeCrypto}
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanupCancel()
+		if _, err := pool.Exec(cleanupCtx, `DELETE FROM provider_asset_mappings WHERE provider_id = 'integration.test' AND provider_asset_id = $1`, providerAssetID); err != nil {
+			t.Errorf("delete integration provider mapping: %v", err)
+		}
+		if _, err := pool.Exec(cleanupCtx, `DELETE FROM assets WHERE id = ANY($1::uuid[])`, []uuid.UUID{firstID, secondID}); err != nil {
+			t.Errorf("delete integration market assets: %v", err)
+		}
+	})
+	if err := repository.CreateAsset(ctx, firstAsset, firstSeenAt); err != nil {
+		t.Fatalf("create first canonical asset: %v", err)
+	}
+	if err := repository.CreateAsset(ctx, secondAsset, firstSeenAt); err != nil {
+		t.Fatalf("create same-symbol canonical asset: %v", err)
+	}
+	assets, err := repository.FindAssetsBySymbol(ctx, "TST")
+	if err != nil || len(assets) != 2 || assets[0].ID == assets[1].ID {
+		t.Fatalf("same-symbol canonical assets = %+v, error = %v", assets, err)
+	}
+	pending := market.ProviderAssetMapping{
+		ProviderID: "integration.test", ProviderAssetID: providerAssetID,
+		Status: market.MappingPendingReview, SourceSymbol: "tst", SourceName: "Raw Provider Test Symbol",
+	}
+	if err := repository.CreateProviderMapping(ctx, pending, firstSeenAt); err != nil {
+		t.Fatalf("create unresolved mapping: %v", err)
+	}
+	if err := repository.ReviewProviderMapping(ctx, pending.ProviderID, providerAssetID, market.MappingApproved, &firstID, reviewedAt); err != nil {
+		t.Fatalf("approve provider mapping: %v", err)
+	}
+	stored, err := repository.FindProviderMapping(ctx, pending.ProviderID, providerAssetID)
+	if err != nil || stored.Status != market.MappingApproved || stored.AssetID == nil || *stored.AssetID != firstID || stored.SourceSymbol != "tst" {
+		t.Fatalf("reviewed mapping = %+v, error = %v", stored, err)
+	}
+	if _, err := repository.FindAsset(ctx, uuid.New()); !errors.Is(err, market.ErrAssetNotFound) {
+		t.Fatalf("missing asset error = %v, want ErrAssetNotFound", err)
+	}
+	if err := repository.ReviewProviderMapping(ctx, pending.ProviderID, "missing-provider-asset", market.MappingRejected, nil, reviewedAt); !errors.Is(err, market.ErrProviderMappingNotFound) {
+		t.Fatalf("missing mapping review error = %v, want ErrProviderMappingNotFound", err)
+	}
+}

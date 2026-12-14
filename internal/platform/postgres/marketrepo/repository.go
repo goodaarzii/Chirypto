@@ -1,0 +1,200 @@
+package marketrepo
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/goodaarzii/Chirypto/internal/market"
+	"github.com/goodaarzii/Chirypto/internal/platform/postgres/marketdbgen"
+)
+
+type Repository struct {
+	queries *marketdbgen.Queries
+}
+
+func New(pool *pgxpool.Pool) (*Repository, error) {
+	if pool == nil {
+		return nil, errors.New("PostgreSQL pool is required")
+	}
+	return &Repository{queries: marketdbgen.New(pool)}, nil
+}
+
+func (r *Repository) CreateAsset(ctx context.Context, asset market.Asset, createdAt time.Time) error {
+	if err := asset.Validate(); err != nil {
+		return fmt.Errorf("validate market asset: %w", err)
+	}
+	if createdAt.IsZero() {
+		return errors.New("market asset creation time is required")
+	}
+	if err := r.queries.CreateMarketAsset(ctx, marketdbgen.CreateMarketAssetParams{
+		ID: uuidValue(asset.ID), Symbol: asset.Symbol, Name: asset.Name, AssetType: string(asset.AssetType), CreatedAt: timestampValue(createdAt),
+	}); err != nil {
+		return fmt.Errorf("create market asset: %w", err)
+	}
+	return nil
+}
+
+func (r *Repository) FindAsset(ctx context.Context, id uuid.UUID) (market.Asset, error) {
+	row, err := r.queries.FindMarketAssetByID(ctx, uuidValue(id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return market.Asset{}, market.ErrAssetNotFound
+	}
+	if err != nil {
+		return market.Asset{}, fmt.Errorf("find market asset: %w", err)
+	}
+	assetID, err := uuidFromDB(row.ID)
+	if err != nil {
+		return market.Asset{}, fmt.Errorf("decode market asset ID: %w", err)
+	}
+	asset := market.Asset{ID: assetID, Symbol: row.Symbol, Name: row.Name, AssetType: market.AssetType(row.AssetType)}
+	if err := asset.Validate(); err != nil {
+		return market.Asset{}, fmt.Errorf("validate persisted market asset: %w", err)
+	}
+	return asset, nil
+}
+
+func (r *Repository) FindAssetsBySymbol(ctx context.Context, symbol string) ([]market.Asset, error) {
+	if !market.ValidAssetSymbol(symbol) {
+		return nil, errors.New("market asset symbol is invalid")
+	}
+	rows, err := r.queries.FindMarketAssetsBySymbol(ctx, symbol)
+	if err != nil {
+		return nil, fmt.Errorf("find market assets by symbol: %w", err)
+	}
+	assets := make([]market.Asset, 0, len(rows))
+	for _, row := range rows {
+		id, err := uuidFromDB(row.ID)
+		if err != nil {
+			return nil, fmt.Errorf("decode market asset ID: %w", err)
+		}
+		asset := market.Asset{ID: id, Symbol: row.Symbol, Name: row.Name, AssetType: market.AssetType(row.AssetType)}
+		if err := asset.Validate(); err != nil {
+			return nil, fmt.Errorf("validate persisted market asset: %w", err)
+		}
+		assets = append(assets, asset)
+	}
+	return assets, nil
+}
+
+func (r *Repository) CreateProviderMapping(ctx context.Context, mapping market.ProviderAssetMapping, firstSeenAt time.Time) error {
+	if err := mapping.Validate(); err != nil {
+		return fmt.Errorf("validate provider asset mapping: %w", err)
+	}
+	if firstSeenAt.IsZero() {
+		return errors.New("provider asset first-seen time is required")
+	}
+	var canonicalAssetID pgtype.UUID
+	if mapping.AssetID != nil {
+		canonicalAssetID = uuidValue(*mapping.AssetID)
+	}
+	var reviewedAt pgtype.Timestamptz
+	if mapping.ReviewedAt != nil {
+		reviewedAt = timestampValue(*mapping.ReviewedAt)
+	}
+	if err := r.queries.CreateProviderAssetMapping(ctx, marketdbgen.CreateProviderAssetMappingParams{
+		ProviderID: string(mapping.ProviderID), ProviderAssetID: mapping.ProviderAssetID,
+		CanonicalAssetID: canonicalAssetID, ReviewStatus: string(mapping.Status),
+		SourceSymbol: mapping.SourceSymbol, SourceName: mapping.SourceName,
+		FirstSeenAt: timestampValue(firstSeenAt), ReviewedAt: reviewedAt,
+	}); err != nil {
+		return fmt.Errorf("create provider asset mapping: %w", err)
+	}
+	return nil
+}
+
+func (r *Repository) FindProviderMapping(ctx context.Context, provider market.ProviderID, providerAssetID string) (market.ProviderAssetMapping, error) {
+	row, err := r.queries.FindProviderAssetMapping(ctx, marketdbgen.FindProviderAssetMappingParams{
+		ProviderID: string(provider), ProviderAssetID: providerAssetID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return market.ProviderAssetMapping{}, market.ErrProviderMappingNotFound
+	}
+	if err != nil {
+		return market.ProviderAssetMapping{}, fmt.Errorf("find provider asset mapping: %w", err)
+	}
+	mapping, err := mappingFromDB(row)
+	if err != nil {
+		return market.ProviderAssetMapping{}, fmt.Errorf("decode provider asset mapping: %w", err)
+	}
+	return mapping, nil
+}
+
+func (r *Repository) ReviewProviderMapping(ctx context.Context, provider market.ProviderID, providerAssetID string, status market.MappingStatus, assetID *uuid.UUID, reviewedAt time.Time) error {
+	if !provider.Valid() || !market.ValidProviderAssetID(providerAssetID) || reviewedAt.IsZero() {
+		return errors.New("provider asset mapping review is invalid")
+	}
+	var canonicalAssetID pgtype.UUID
+	switch status {
+	case market.MappingApproved:
+		if assetID == nil || *assetID == uuid.Nil {
+			return errors.New("approved mapping review requires a canonical asset ID")
+		}
+		canonicalAssetID = uuidValue(*assetID)
+	case market.MappingRejected:
+		if assetID != nil {
+			return errors.New("rejected mapping review cannot have a canonical asset ID")
+		}
+	default:
+		return errors.New("mapping review must approve or reject the provider asset")
+	}
+	rowsAffected, err := r.queries.ReviewProviderAssetMapping(ctx, marketdbgen.ReviewProviderAssetMappingParams{
+		ProviderID: string(provider), ProviderAssetID: providerAssetID,
+		CanonicalAssetID: canonicalAssetID, ReviewStatus: string(status), ReviewedAt: timestampValue(reviewedAt),
+	})
+	if err != nil {
+		return fmt.Errorf("review provider asset mapping: %w", err)
+	}
+	if rowsAffected == 0 {
+		return market.ErrProviderMappingNotFound
+	}
+	return nil
+}
+
+func mappingFromDB(row marketdbgen.ProviderAssetMapping) (market.ProviderAssetMapping, error) {
+	mapping := market.ProviderAssetMapping{
+		ProviderID: market.ProviderID(row.ProviderID), ProviderAssetID: row.ProviderAssetID,
+		Status: market.MappingStatus(row.ReviewStatus), SourceSymbol: row.SourceSymbol, SourceName: row.SourceName,
+	}
+	if row.CanonicalAssetID.Valid {
+		assetID, err := uuidFromDB(row.CanonicalAssetID)
+		if err != nil {
+			return market.ProviderAssetMapping{}, err
+		}
+		mapping.AssetID = &assetID
+	}
+	if row.ReviewedAt.Valid {
+		reviewedAt := row.ReviewedAt.Time.UTC()
+		mapping.ReviewedAt = &reviewedAt
+	}
+	if err := mapping.Validate(); err != nil {
+		return market.ProviderAssetMapping{}, err
+	}
+	return mapping, nil
+}
+
+func uuidValue(value uuid.UUID) pgtype.UUID {
+	return pgtype.UUID{Bytes: value, Valid: true}
+}
+
+func uuidFromDB(value pgtype.UUID) (uuid.UUID, error) {
+	if !value.Valid {
+		return uuid.Nil, errors.New("database UUID is null")
+	}
+	return uuid.UUID(value.Bytes), nil
+}
+
+func timestampValue(value time.Time) pgtype.Timestamptz {
+	return pgtype.Timestamptz{Time: value.UTC(), Valid: true}
+}
+
+var (
+	_ market.AssetRepository           = (*Repository)(nil)
+	_ market.ProviderMappingRepository = (*Repository)(nil)
+)

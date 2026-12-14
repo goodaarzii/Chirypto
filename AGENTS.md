@@ -95,6 +95,8 @@ Do not claim tests pass unless you ran them and can report the result. Do not cl
 ## 8. API and contract rules
 
 - Public APIs are versioned under `/api/v1`.
+- For self-service endpoints, derive the caller's user ID from the validated authentication principal; prefer `/api/v1/me/...` routes rather than requiring the client to repeat its user ID in the path or body. Client-supplied resource IDs identify the requested resource, never prove permission.
+- Keep administrative operations distinct from self-service routes and require explicit server-side role/permission checks; a `{user_id}` path parameter alone does not make an endpoint administrative or authorize access to another user.
 - Update OpenAPI when REST behavior changes.
 - Update Protobuf definitions and generated clients when internal gRPC contracts change.
 - Update the WebSocket protocol document when message shape or subscription behavior changes.

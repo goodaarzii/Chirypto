@@ -295,6 +295,8 @@ Create provider-neutral asset and quote models with one approved data source or 
 - Invalid data is rejected/quarantined with metrics.
 - No provider-specific model leaks into public API types.
 
+**Status (2026-12-14): Fixture-backed foundation implemented; live provider approval remains open.** Canonical asset/quote/candle and provider contracts, exact decimal and UTC timestamp validation, mapping review states, freshness/quality checks, the Market Data catalog migration and SQLC repository, provider matrix, fixture tests, and a development-only synthetic endpoint are implemented. The fixture is not a licensed/live source; choose a provider only after reviewing its official docs and terms for the intended private or shared use. Persistent quote/candle ingestion, durable quarantine/exported metrics, and public market APIs remain future phases.
+
 ## Phase 7 — Ingestion pipeline
 
 ### Goal
@@ -426,6 +428,8 @@ Implement durable event-driven price alert evaluation.
 ### Sequencing note
 
 Begin the web client when roughly 60% of the planned API scope is implemented and the core contracts are stable enough to support real client work. This is a planning checkpoint, not a precise metric or a phase exit criterion; web and backend work can continue in parallel. Mobile remains a later phase.
+
+Before frontend account/profile, preference, or session flows consume the API, resolve the self-service identity contract described in [ADR 0006](decisions/0006-self-service-api-identity.md). The proposed contract uses `/api/v1/me/...` routes and derives the caller from the validated token; implement and document compatible routes before wiring those frontend flows. This does not block unrelated frontend setup or public market-data screens.
 
 ### Goal
 Deliver a polished responsive web market terminal.

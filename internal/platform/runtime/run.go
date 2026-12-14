@@ -147,6 +147,9 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 		}
 		httpapi.NewAuthHandler(authService, rateLimiter).RegisterRoutes(router)
 	}
+	if service == config.MarketData && cfg.Environment == config.Development {
+		httpapi.NewMarketFixturesHandler(time.Now).RegisterRoutes(router)
+	}
 	handler := otelhttp.NewHandler(httpmiddleware.Middleware(logger, router), "http.server")
 	servers := []func(context.Context) error{
 		func(serverCtx context.Context) error {

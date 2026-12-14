@@ -10,3 +10,13 @@ sql:
         sql_package: "pgx/v5"
         emit_json_tags: true
         emit_interface: true
+  - engine: "postgresql"
+    schema: "db/migrations/market"
+    queries: "db/queries/market"
+    gen:
+      go:
+        package: "marketdbgen"
+        out: "internal/platform/postgres/marketdbgen"
+        sql_package: "pgx/v5"
+        emit_json_tags: true
+        emit_interface: true
