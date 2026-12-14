@@ -59,10 +59,10 @@ Trust boundaries:
 - Never log credential values.
 
 ### Browser
-Prefer an HttpOnly, Secure, SameSite cookie-backed session or BFF approach. Avoid long-lived bearer tokens in `localStorage`. Add CSRF tokens/controls and strict Origin checking for state-changing requests.
+Use Secure, HttpOnly, SameSite cookies for browser refresh credentials; never persist long-lived bearer tokens in `localStorage`. Add CSRF controls and strict Origin checking for state-changing requests. The proposed browser contract and its current implementation boundary are documented in [ADR 0005](decisions/0005-client-credential-storage.md) and [authentication.md](authentication.md).
 
 ### Mobile
-Use Android Keystore-backed secure storage and iOS Keychain through an approved platform library. Do not place refresh tokens in ordinary preferences, logs, backups or analytics events.
+Use Android Keystore-backed secure storage and iOS Keychain through an approved platform library. Do not place refresh tokens in ordinary preferences, logs, backups or analytics events. The proposed native-client behavior is recorded in [ADR 0005](decisions/0005-client-credential-storage.md); no mobile integration exists yet.
 
 ## 5. Authorization
 

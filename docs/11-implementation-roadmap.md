@@ -268,6 +268,8 @@ Implement a secure baseline for user-owned data before watchlists and alerts.
 - Tokens are never logged or stored raw.
 - Web and mobile credential storage designs are documented.
 
+**Status (2026-12-14): Complete against these exit criteria.** Authentication lifecycle tests and PostgreSQL repository integration tests pass; cross-user profile, preference, and session access is denied at the application/repository boundaries; refresh tokens are hash-only in PostgreSQL; and client-storage designs plus recovery/verification threat models are documented. Browser/mobile integrations and recovery endpoints are deliberately deferred until their client, provider, and abuse-policy decisions are approved.
+
 ## Phase 6 — Market domain and provider adapter
 
 ### Goal

@@ -239,8 +239,8 @@ func TestGetProfileUsesOwnerScopedRepositoryLookup(t *testing.T) {
 	if _, err := service.GetProfile(context.Background(), ownerID, otherID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("cross-user profile error = %v, want ErrNotFound", err)
 	}
-	if repository.profileOwnerID != ownerID || repository.profileTargetID != otherID {
-		t.Fatalf("cross-user lookup owner/target = %s/%s, want %s/%s", repository.profileOwnerID, repository.profileTargetID, ownerID, otherID)
+	if repository.profileOwnerID != ownerID || repository.profileTargetID != ownerID {
+		t.Fatalf("repository was called for cross-user profile: %s/%s", repository.profileOwnerID, repository.profileTargetID)
 	}
 }
 

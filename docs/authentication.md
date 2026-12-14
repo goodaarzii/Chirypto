@@ -18,7 +18,7 @@ The current backend slice provides:
 
 Registration and login return a short-lived access JWT and an opaque refresh token in a `Cache-Control: no-store` JSON response. Logout requires `Authorization: Bearer <access-token>`. Refresh requires a JSON `refresh_token` and an `Idempotency-Key` header containing a client-generated UUID v4. A client must persist and reuse the same idempotency key when retrying that refresh attempt.
 
-Profile reads require a valid bearer access token and an active PostgreSQL session. The requested `user_id` must match the user in the token; the repository query also constrains both IDs, and missing/cross-user profiles return the same `404`. The response is `Cache-Control: no-store`. This is a read-only account profile (ID, email, creation time); email remains unverified.
+Profile reads require a valid bearer access token and an active PostgreSQL session. The requested `user_id` must match the user in the token; the application service rejects mismatched owner IDs before persistence, and the repository query also constrains both IDs. Missing and cross-user profiles return the same `404`. The response is `Cache-Control: no-store`. This is a read-only account profile (ID, email, creation time); email remains unverified.
 
 Preference reads and updates require the same active bearer session and owner check at both the application and repository boundaries; cross-user requests return the same `404` as a missing user. `GET` and `PUT` responses use `Cache-Control: no-store`. The initial preference slice supports only `default_quote_currency`: users without an explicit row receive `USD`, and updates accept exactly three ASCII letters and normalize them to uppercase. This is format validation only; it does not assert that a currency is supported by market data. Broader display and notification choices remain in Phase 10.
 
@@ -93,6 +93,28 @@ Run such generation only in a trusted local environment; send output directly to
 
 For JWT rotation, deploy the new public key to the verification ring before switching the active signer, then retain the old public key for at least the access-token lifetime. For refresh derivation rotation, deploy the new key alongside old keys, switch the active key ID, and retain prior keys for at least 30 days after last use. Never rotate by reusing the JWT key as the HMAC key.
 
+## Client credential-storage designs
+
+These are designs for later client work, not behavior implemented by the current bearer API. The current registration and login responses return both credentials as JSON and must not be used by a browser client that persists the response.
+
+### Browser
+
+For a browser client, add a dedicated cookie-based auth contract rather than persisting the current JSON refresh token. Keep the short-lived access JWT in memory only. Set the refresh token only as a `__Host-chirypto_refresh` cookie with `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`, and no `Domain`; do not include it in JSON. Browser login/registration must set this cookie, refresh must rotate it, and logout must revoke the family and clear it. The API continues to store only the refresh-token hash.
+
+Cookie-authenticated state-changing requests require a CSRF token and a strict `Origin` allowlist; `SameSite` is defense in depth, not the sole CSRF control. Keep `GET` requests free of state changes, use HTTPS, set `Cache-Control: no-store`, and configure credentialed CORS only for explicit trusted origins (never `*`). Before implementing this design, choose the CSRF token exchange and browser endpoint contract, then update OpenAPI and add CSRF/Origin negative tests. The current JSON bearer endpoints remain available to native clients and API tooling.
+
+### Native mobile
+
+Keep the current bearer-token contract for native clients. Hold access tokens in process memory; store refresh tokens using an approved Android Keystore-backed or iOS Keychain library, not ordinary preferences or files. Exclude credentials from backups, logs, analytics, crash reports, and screenshots. Serialize refresh per session and persist the old refresh token together with its UUID idempotency key in secure storage until the rotation response is accepted; atomically replace that pair with the successor after success so a retry can recover the same result. Never embed provider or server signing keys in an app. Select the KMP storage library and platform backup behavior when mobile implementation is planned.
+
+## Email verification and password-recovery threat model
+
+Neither flow is implemented. Email addresses are currently unverified, and a submitted address must not be treated as proof of ownership. Relevant threats are account enumeration, mailbox takeover, email flooding, token theft through logs/referrers/analytics, token guessing or replay, and races between recovery and active sessions. The existing registration response can reveal an already-registered email; that documented risk remains until a product-approved registration/verification policy changes the contract.
+
+Before enabling email verification, require a selected delivery provider and sender-domain policy, abuse controls and quotas, a resend cooldown, generic responses that do not confirm account existence, and an explicit rule for changing an address. Verification tokens should be cryptographically random, purpose-bound, single-use, short-lived, and stored only as hashes; expire replaced tokens, rate-limit issuance and attempts, and prevent token values from reaching access logs, referrers, third-party scripts, or analytics. Mark an address verified only after the token is redeemed successfully.
+
+Before enabling password recovery, send a purpose-bound single-use token only to an already verified address, store only its hash, impose a short expiry and attempt/issuance limits, and return a generic response for known and unknown accounts. Redeeming a token must atomically update the password hash, consume the token, revoke every active session/refresh-token family, and write an audit event; send a security notification after success. Recovery must not bypass any future MFA requirement. The delivery provider, abuse/retention policy, account-enumeration response, and session invalidation behavior are owner decisions required before these endpoints are designed or implemented.
+
 ## Not implemented / deployment caveats
 
-Browser cookie sessions/CSRF, mobile secure-storage integration, email verification, password reset, MFA, display and notification preferences, audit review/export/retention controls, and ownership checks for future resource types are not part of this slice. Ownership enforcement currently covers account-profile reads, preference access, and session management. Registration does not establish mailbox ownership. The migration and repository logic have not yet been exercised against a live PostgreSQL server in this environment; run database migration and integration checks before relying on this implementation.
+Browser cookie endpoints and mobile secure-storage integration remain unimplemented; their Phase 5 designs are recorded in [ADR 0005](decisions/0005-client-credential-storage.md). Email verification, password reset, MFA, display and notification preferences, audit review/export/retention controls, and ownership checks for future resource types remain outside this phase. Ownership enforcement currently covers account-profile reads, preference access, and session management. Registration does not establish mailbox ownership. PostgreSQL migrations and repository integration behavior have been exercised against a temporary local PostgreSQL database, but production security review and deployment validation remain necessary.

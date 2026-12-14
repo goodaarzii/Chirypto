@@ -127,9 +127,16 @@ func (s *Service) recordLoginFailure(ctx context.Context) error {
 	return ErrInvalidCredentials
 }
 
+func requireOwner(ownerID, targetID uuid.UUID) error {
+	if ownerID == uuid.Nil || targetID == uuid.Nil || ownerID != targetID {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *Service) GetProfile(ctx context.Context, ownerID, targetID uuid.UUID) (Profile, error) {
-	if ownerID == uuid.Nil || targetID == uuid.Nil {
-		return Profile{}, ErrNotFound
+	if err := requireOwner(ownerID, targetID); err != nil {
+		return Profile{}, err
 	}
 	profile, err := s.repository.UserProfile(ctx, ownerID, targetID)
 	if err != nil {
@@ -142,8 +149,8 @@ func (s *Service) GetProfile(ctx context.Context, ownerID, targetID uuid.UUID) (
 }
 
 func (s *Service) GetPreferences(ctx context.Context, ownerID, targetID uuid.UUID) (Preferences, error) {
-	if ownerID == uuid.Nil || targetID == uuid.Nil || ownerID != targetID {
-		return Preferences{}, ErrNotFound
+	if err := requireOwner(ownerID, targetID); err != nil {
+		return Preferences{}, err
 	}
 	preferences, err := s.repository.UserPreferences(ctx, ownerID, targetID)
 	if err != nil {
@@ -156,8 +163,8 @@ func (s *Service) GetPreferences(ctx context.Context, ownerID, targetID uuid.UUI
 }
 
 func (s *Service) UpdatePreferences(ctx context.Context, ownerID, targetID uuid.UUID, defaultQuoteCurrency string) (Preferences, error) {
-	if ownerID == uuid.Nil || targetID == uuid.Nil || ownerID != targetID {
-		return Preferences{}, ErrNotFound
+	if err := requireOwner(ownerID, targetID); err != nil {
+		return Preferences{}, err
 	}
 	currency, err := normalizeQuoteCurrency(defaultQuoteCurrency)
 	if err != nil {
@@ -187,8 +194,8 @@ func normalizeQuoteCurrency(value string) (string, error) {
 }
 
 func (s *Service) ListSessions(ctx context.Context, ownerID, targetID uuid.UUID, limit, offset int) (SessionPage, error) {
-	if ownerID == uuid.Nil || targetID == uuid.Nil || ownerID != targetID {
-		return SessionPage{}, ErrNotFound
+	if err := requireOwner(ownerID, targetID); err != nil {
+		return SessionPage{}, err
 	}
 	if limit < 1 || limit > MaximumSessionPageSize || offset < 0 || offset > MaximumSessionOffset {
 		return SessionPage{}, ErrInvalidInput
@@ -207,8 +214,11 @@ func (s *Service) ListSessions(ctx context.Context, ownerID, targetID uuid.UUID,
 }
 
 func (s *Service) RevokeUserSession(ctx context.Context, ownerID, targetID, sessionID uuid.UUID) error {
-	if ownerID == uuid.Nil || targetID == uuid.Nil || sessionID == uuid.Nil || ownerID != targetID {
+	if sessionID == uuid.Nil {
 		return ErrNotFound
+	}
+	if err := requireOwner(ownerID, targetID); err != nil {
+		return err
 	}
 	if err := s.repository.RevokeSession(ctx, ownerID, sessionID, s.now().UTC()); err != nil {
 		return dependencyError("revoke selected session", err)

@@ -61,7 +61,7 @@ func TestRefreshRotationIsIdempotentAndRevokesOnReplay(t *testing.T) {
 	}
 	initialToken := base64.RawURLEncoding.EncodeToString(rawBytes[:])
 	initialHash := sha256.Sum256([]byte(initialToken))
-	now := time.Now().UTC()
+	now := time.Now().UTC().Truncate(time.Microsecond)
 	user := identity.NewUser{
 		ID:           userID,
 		Email:        fmt.Sprintf("auth-test-%s@example.invalid", userID.String()),
