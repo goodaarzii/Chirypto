@@ -2,6 +2,7 @@ package coinlore
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -214,12 +215,170 @@ func TestRequestsUseFixedHTTPSDestinationAndBoundedHTTPBehavior(t *testing.T) {
 }
 
 func TestHTTPFailuresDoNotExposeResponsePayload(t *testing.T) {
+	var requests int
 	adapter := newTestAdapterWithTransport(t, func(*http.Request) (*http.Response, error) {
+		requests++
 		return jsonResponse(http.StatusTooManyRequests, `sensitive provider response body`), nil
 	})
+	adapter.retryWait = func(context.Context, time.Duration) error { return nil }
+	adapter.jitter = func(time.Duration) time.Duration { return 0 }
 	_, err := adapter.FetchAssets(context.Background())
 	if err == nil || strings.Contains(err.Error(), "sensitive provider response body") {
 		t.Fatalf("provider error should be safe and include failure: %v", err)
+	}
+	if requests != maxHTTPAttempts {
+		t.Fatalf("requests = %d, want the bounded maximum of %d", requests, maxHTTPAttempts)
+	}
+}
+
+func TestTransientHTTPFailuresRetryWithJitterAndQuotaAdmission(t *testing.T) {
+	var requests int
+	adapter := newTestAdapterWithTransport(t, func(*http.Request) (*http.Response, error) {
+		requests++
+		if requests < 3 {
+			return jsonResponse(http.StatusServiceUnavailable, `{}`), nil
+		}
+		return jsonResponse(http.StatusOK, `{"data":[{"id":"90","symbol":"BTC","name":"Bitcoin"}]}`), nil
+	})
+	var waits []time.Duration
+	adapter.retryWait = func(ctx context.Context, delay time.Duration) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		waits = append(waits, delay)
+		return nil
+	}
+	var jitterBounds []time.Duration
+	adapter.jitter = func(maxDelay time.Duration) time.Duration {
+		jitterBounds = append(jitterBounds, maxDelay)
+		return maxDelay / 2
+	}
+	budget := &countingBudget{}
+	adapter.budget = budget
+
+	assets, err := adapter.FetchAssets(context.Background())
+	if err != nil {
+		t.Fatalf("fetch assets after transient failures: %v", err)
+	}
+	if len(assets) != 1 || assets[0].ProviderAssetID != "90" {
+		t.Fatalf("assets = %+v, want the successful provider response", assets)
+	}
+	if requests != 3 || budget.calls != requests {
+		t.Fatalf("requests/budget admissions = %d/%d, want 3/3", requests, budget.calls)
+	}
+	if len(jitterBounds) != 2 || jitterBounds[0] != initialRetryBackoff || jitterBounds[1] != 2*initialRetryBackoff {
+		t.Fatalf("jitter bounds = %v, want exponential bounds [%s %s]", jitterBounds, initialRetryBackoff, 2*initialRetryBackoff)
+	}
+	if len(waits) != 2 || waits[0] != initialRetryBackoff/2 || waits[1] != initialRetryBackoff {
+		t.Fatalf("retry waits = %v, want full-jitter sample delays [%s %s]", waits, initialRetryBackoff/2, initialRetryBackoff)
+	}
+}
+
+func TestTransportFailureRetriesThenRecovers(t *testing.T) {
+	var requests int
+	adapter := newTestAdapterWithTransport(t, func(*http.Request) (*http.Response, error) {
+		requests++
+		if requests == 1 {
+			return nil, errors.New("temporary transport failure")
+		}
+		return jsonResponse(http.StatusOK, `{"data":[{"id":"90","symbol":"BTC","name":"Bitcoin"}]}`), nil
+	})
+	adapter.retryWait = func(context.Context, time.Duration) error { return nil }
+	adapter.jitter = func(time.Duration) time.Duration { return 0 }
+
+	assets, err := adapter.FetchAssets(context.Background())
+	if err != nil {
+		t.Fatalf("fetch assets after temporary transport failure: %v", err)
+	}
+	if requests != 2 || len(assets) != 1 || assets[0].ProviderAssetID != "90" {
+		t.Fatalf("requests/assets = %d/%+v, want two requests and recovered asset", requests, assets)
+	}
+}
+
+func TestRetryAfterHeaderOverridesJitterWithinBound(t *testing.T) {
+	now := time.Date(2026, 12, 16, 20, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name        string
+		header      string
+		wantDelay   time.Duration
+		wantRetries bool
+	}{
+		{name: "delta seconds", header: "3", wantDelay: 3 * time.Second, wantRetries: true},
+		{name: "HTTP date", header: now.Add(5 * time.Second).Format(http.TimeFormat), wantDelay: 5 * time.Second, wantRetries: true},
+		{name: "past HTTP date", header: now.Add(-time.Second).Format(http.TimeFormat), wantRetries: true},
+		{name: "delay beyond retry bound", header: "31", wantRetries: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var requests int
+			adapter := newTestAdapterWithTransport(t, func(*http.Request) (*http.Response, error) {
+				requests++
+				if requests == 1 {
+					response := jsonResponse(http.StatusTooManyRequests, `{}`)
+					response.Header.Set("Retry-After", test.header)
+					return response, nil
+				}
+				return jsonResponse(http.StatusOK, `{"data":[{"id":"90","symbol":"BTC","name":"Bitcoin"}]}`), nil
+			})
+			adapter.clock = func() time.Time { return now }
+			var waits []time.Duration
+			adapter.retryWait = func(_ context.Context, delay time.Duration) error {
+				waits = append(waits, delay)
+				return nil
+			}
+			adapter.jitter = func(time.Duration) time.Duration {
+				t.Fatal("valid Retry-After unexpectedly used jitter")
+				return 0
+			}
+
+			_, err := adapter.FetchAssets(context.Background())
+			if test.wantRetries {
+				if err != nil {
+					t.Fatalf("fetch assets after Retry-After: %v", err)
+				}
+				if requests != 2 || len(waits) != 1 || waits[0] != test.wantDelay {
+					t.Fatalf("requests/waits = %d/%v, want 2/%v", requests, waits, test.wantDelay)
+				}
+				return
+			}
+			if err == nil || requests != 1 || len(waits) != 0 {
+				t.Fatalf("over-bound Retry-After result = err %v, requests %d, waits %v", err, requests, waits)
+			}
+		})
+	}
+}
+
+func TestPermanentHTTPFailureIsNotRetried(t *testing.T) {
+	var requests int
+	adapter := newTestAdapterWithTransport(t, func(*http.Request) (*http.Response, error) {
+		requests++
+		return jsonResponse(http.StatusBadRequest, `{}`), nil
+	})
+	if _, err := adapter.FetchAssets(context.Background()); err == nil {
+		t.Fatal("expected permanent provider failure")
+	}
+	if requests != 1 {
+		t.Fatalf("requests = %d, want one attempt for a permanent HTTP error", requests)
+	}
+}
+
+func TestCanceledRetryWaitStopsFurtherRequests(t *testing.T) {
+	var requests int
+	adapter := newTestAdapterWithTransport(t, func(*http.Request) (*http.Response, error) {
+		requests++
+		return jsonResponse(http.StatusServiceUnavailable, `{}`), nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	adapter.retryWait = func(ctx context.Context, _ time.Duration) error {
+		cancel()
+		return ctx.Err()
+	}
+	if _, err := adapter.FetchAssets(ctx); err == nil {
+		t.Fatal("expected canceled retry wait to return an error")
+	}
+	if requests != 1 {
+		t.Fatalf("requests = %d, cancellation allowed another provider request", requests)
 	}
 }
 
@@ -315,6 +474,15 @@ func newTestAdapterWithTransport(t *testing.T, transport roundTripFunc) *Adapter
 	adapter.clock = func() time.Time { return time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC) }
 	adapter.budget = quota.NewIntervalBudget(0)
 	return adapter
+}
+
+type countingBudget struct {
+	calls int
+}
+
+func (b *countingBudget) Wait(ctx context.Context) error {
+	b.calls++
+	return ctx.Err()
 }
 
 func jsonResponse(status int, body string) *http.Response {

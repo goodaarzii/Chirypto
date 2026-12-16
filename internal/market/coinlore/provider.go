@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"mime"
 	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/goodaarzii/Chirypto/internal/market"
@@ -19,19 +21,25 @@ import (
 )
 
 const (
-	ProviderID         market.ProviderID = "coinlore.v2"
-	providerBaseURL                      = "https://api.coinlore.net/api/v2/"
-	requestTimeout                       = 10 * time.Second
-	minRequestInterval                   = time.Second
-	maxResponseBytes                     = 8 << 20
-	maxAssetIDs                          = 100
-	maxCandleDays                        = 365
+	ProviderID          market.ProviderID = "coinlore.v2"
+	providerBaseURL                       = "https://api.coinlore.net/api/v2/"
+	requestTimeout                        = 10 * time.Second
+	minRequestInterval                    = time.Second
+	maxResponseBytes                      = 8 << 20
+	maxAssetIDs                           = 100
+	maxCandleDays                         = 365
+	maxHTTPAttempts                       = 3
+	initialRetryBackoff                   = 250 * time.Millisecond
+	maxRetryBackoff                       = 2 * time.Second
+	maxRetryAfterDelay                    = 30 * time.Second
 )
 
 type Adapter struct {
-	client *http.Client
-	budget quota.Budget
-	clock  func() time.Time
+	client    *http.Client
+	budget    quota.Budget
+	clock     func() time.Time
+	retryWait func(context.Context, time.Duration) error
+	jitter    func(time.Duration) time.Duration
 }
 
 var _ market.Provider = (*Adapter)(nil)
@@ -50,6 +58,8 @@ func NewWithBudget(budget quota.Budget) (*Adapter, error) {
 }
 
 func newAdapter(budget quota.Budget) *Adapter {
+	random := rand.New(rand.NewSource(time.Now().UnixNano()))
+	var randomMu sync.Mutex
 	return &Adapter{
 		client: &http.Client{
 			Timeout: requestTimeout,
@@ -57,8 +67,17 @@ func newAdapter(budget quota.Budget) *Adapter {
 				return http.ErrUseLastResponse
 			},
 		},
-		budget: budget,
-		clock:  time.Now,
+		budget:    budget,
+		clock:     time.Now,
+		retryWait: waitContext,
+		jitter: func(maxDelay time.Duration) time.Duration {
+			if maxDelay <= 0 {
+				return 0
+			}
+			randomMu.Lock()
+			defer randomMu.Unlock()
+			return time.Duration(random.Int63n(int64(maxDelay) + 1))
+		},
 	}
 }
 
@@ -246,27 +265,140 @@ func (a *Adapter) FetchCandles(ctx context.Context, providerAssetIDs []string, q
 }
 
 func (a *Adapter) getJSON(ctx context.Context, path string, query url.Values, destination any) error {
-	if err := a.budget.Wait(ctx); err != nil {
-		return fmt.Errorf("wait for CoinLore request budget: %w", err)
-	}
 	requestURL, err := url.Parse(providerBaseURL + path)
 	if err != nil {
 		return errors.New("CoinLore endpoint URL is invalid")
 	}
 	requestURL.RawQuery = query.Encode()
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL.String(), nil)
-	if err != nil {
-		return fmt.Errorf("create CoinLore request: %w", err)
+	for attempt := 1; attempt <= maxHTTPAttempts; attempt++ {
+		if err := a.budget.Wait(ctx); err != nil {
+			return fmt.Errorf("wait for CoinLore request budget: %w", err)
+		}
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL.String(), nil)
+		if err != nil {
+			return fmt.Errorf("create CoinLore request: %w", err)
+		}
+		request.Header.Set("Accept", "application/json")
+		response, err := a.client.Do(request)
+		if err != nil {
+			if response != nil && response.Body != nil {
+				_ = response.Body.Close()
+			}
+			if ctx.Err() != nil || attempt == maxHTTPAttempts {
+				return fmt.Errorf("send CoinLore request: %w", err)
+			}
+			delay, _ := a.retryDelay(attempt, "")
+			if err := a.retryWait(ctx, delay); err != nil {
+				return fmt.Errorf("wait before retrying CoinLore request: %w", err)
+			}
+			continue
+		}
+		if response.StatusCode != http.StatusOK {
+			statusErr := fmt.Errorf("CoinLore request returned HTTP %d", response.StatusCode)
+			retryAfter := response.Header.Get("Retry-After")
+			if response.Body != nil {
+				_ = response.Body.Close()
+			}
+			if !retryableStatus(response.StatusCode) || attempt == maxHTTPAttempts {
+				return statusErr
+			}
+			delay, retryAllowed := a.retryDelay(attempt, retryAfter)
+			if !retryAllowed {
+				return statusErr
+			}
+			if err := a.retryWait(ctx, delay); err != nil {
+				return fmt.Errorf("wait before retrying CoinLore HTTP %d response: %w", response.StatusCode, err)
+			}
+			continue
+		}
+		if err := decodeJSONResponse(response, destination); err != nil {
+			return err
+		}
+		return nil
 	}
-	request.Header.Set("Accept", "application/json")
-	response, err := a.client.Do(request)
+	return errors.New("CoinLore request attempts exhausted")
+}
+
+func retryableStatus(status int) bool {
+	return status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= http.StatusInternalServerError && status <= 599
+}
+
+func (a *Adapter) retryDelay(attempt int, retryAfter string) (time.Duration, bool) {
+	if retryAfter != "" {
+		if delay, valid := parseRetryAfter(retryAfter, a.clock()); valid {
+			return delay, delay <= maxRetryAfterDelay
+		}
+	}
+
+	backoff := initialRetryBackoff
+	for retry := 1; retry < attempt && backoff < maxRetryBackoff; retry++ {
+		backoff *= 2
+		if backoff > maxRetryBackoff {
+			backoff = maxRetryBackoff
+		}
+	}
+	delay := a.jitter(backoff)
+	if delay < 0 {
+		delay = 0
+	}
+	if delay > backoff {
+		delay = backoff
+	}
+	return delay, true
+}
+
+func parseRetryAfter(value string, now time.Time) (time.Duration, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0, false
+	}
+	secondsOnly := true
+	for _, char := range value {
+		if char < '0' || char > '9' {
+			secondsOnly = false
+			break
+		}
+	}
+	if secondsOnly {
+		seconds, err := strconv.ParseUint(value, 10, 64)
+		if err != nil || seconds > uint64(maxRetryAfterDelay/time.Second) {
+			return maxRetryAfterDelay + time.Nanosecond, true
+		}
+		return time.Duration(seconds) * time.Second, true
+	}
+	retryAt, err := http.ParseTime(value)
 	if err != nil {
-		return fmt.Errorf("send CoinLore request: %w", err)
+		return 0, false
+	}
+	delay := retryAt.Sub(now)
+	if delay < 0 {
+		delay = 0
+	}
+	return delay, true
+}
+
+func waitContext(ctx context.Context, delay time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if delay <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func decodeJSONResponse(response *http.Response, destination any) error {
+	if response.Body == nil {
+		return errors.New("CoinLore response body is empty")
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("CoinLore request returned HTTP %d", response.StatusCode)
-	}
 	mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
 		return errors.New("CoinLore response content type is not application/json")
