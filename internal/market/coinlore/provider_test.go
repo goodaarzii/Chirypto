@@ -26,6 +26,9 @@ func TestMetadataAndCapabilities(t *testing.T) {
 	if got := adapter.Capabilities(); !got.Assets || !got.Quotes || !got.Candles {
 		t.Fatalf("capabilities = %+v", got)
 	}
+	if got := adapter.Health(); got.CircuitState != ProviderCircuitClosed || got.ConsecutiveFailures != 0 {
+		t.Fatalf("initial provider health = %+v", got)
+	}
 }
 
 func TestRequestBudgetCanBeSharedAcrossAdapters(t *testing.T) {
@@ -379,6 +382,92 @@ func TestCanceledRetryWaitStopsFurtherRequests(t *testing.T) {
 	}
 	if requests != 1 {
 		t.Fatalf("requests = %d, cancellation allowed another provider request", requests)
+	}
+	if health := adapter.Health(); health.CircuitState != ProviderCircuitClosed || health.ConsecutiveFailures != 0 {
+		t.Fatalf("canceled operation changed provider health: %+v", health)
+	}
+}
+
+func TestCircuitOpensAfterConsecutiveProviderFailuresAndRejectsRequests(t *testing.T) {
+	var requests int
+	adapter := newTestAdapterWithTransport(t, func(*http.Request) (*http.Response, error) {
+		requests++
+		return jsonResponse(http.StatusServiceUnavailable, `{}`), nil
+	})
+	adapter.retryWait = func(context.Context, time.Duration) error { return nil }
+	adapter.jitter = func(time.Duration) time.Duration { return 0 }
+	now := time.Date(2026, 12, 16, 20, 0, 0, 0, time.UTC)
+	adapter.clock = func() time.Time { return now }
+
+	for i := 0; i < circuitFailureThreshold; i++ {
+		if _, err := adapter.FetchAssets(context.Background()); err == nil {
+			t.Fatalf("failed provider operation %d unexpectedly succeeded", i+1)
+		}
+	}
+
+	health := adapter.Health()
+	if health.CircuitState != ProviderCircuitOpen || health.ConsecutiveFailures != circuitFailureThreshold || !health.RetryAt.Equal(now.Add(circuitCooldown)) {
+		t.Fatalf("provider health after failures = %+v", health)
+	}
+	if _, err := adapter.FetchAssets(context.Background()); !errors.Is(err, ErrCircuitOpen) {
+		t.Fatalf("request while circuit open returned %v, want ErrCircuitOpen", err)
+	}
+	if requests != circuitFailureThreshold*maxHTTPAttempts {
+		t.Fatalf("provider requests = %d, open circuit allowed an outbound request", requests)
+	}
+}
+
+func TestCircuitHalfOpenProbeSuccessClosesCircuit(t *testing.T) {
+	var requests int
+	adapter := newTestAdapterWithTransport(t, func(*http.Request) (*http.Response, error) {
+		requests++
+		if requests <= circuitFailureThreshold*maxHTTPAttempts {
+			return jsonResponse(http.StatusServiceUnavailable, `{}`), nil
+		}
+		return jsonResponse(http.StatusOK, `{"data":[{"id":"90","symbol":"BTC","name":"Bitcoin"}]}`), nil
+	})
+	adapter.retryWait = func(context.Context, time.Duration) error { return nil }
+	adapter.jitter = func(time.Duration) time.Duration { return 0 }
+	now := time.Date(2026, 12, 16, 20, 0, 0, 0, time.UTC)
+	adapter.clock = func() time.Time { return now }
+	for i := 0; i < circuitFailureThreshold; i++ {
+		if _, err := adapter.FetchAssets(context.Background()); err == nil {
+			t.Fatalf("failed provider operation %d unexpectedly succeeded", i+1)
+		}
+	}
+
+	now = now.Add(circuitCooldown)
+	if health := adapter.Health(); health.CircuitState != ProviderCircuitHalfOpen {
+		t.Fatalf("provider health after cooldown = %+v, want half-open", health)
+	}
+	if _, err := adapter.FetchAssets(context.Background()); err != nil {
+		t.Fatalf("half-open probe: %v", err)
+	}
+	if health := adapter.Health(); health.CircuitState != ProviderCircuitClosed || health.ConsecutiveFailures != 0 {
+		t.Fatalf("provider health after successful probe = %+v", health)
+	}
+	if requests != circuitFailureThreshold*maxHTTPAttempts+1 {
+		t.Fatalf("provider requests after probe = %d", requests)
+	}
+}
+
+func TestCircuitAllowsOnlyOneHalfOpenProbe(t *testing.T) {
+	breaker := &circuitBreaker{}
+	now := time.Date(2026, 12, 16, 20, 0, 0, 0, time.UTC)
+	for i := 0; i < circuitFailureThreshold; i++ {
+		breaker.complete(false, false, now)
+	}
+
+	probe, err := breaker.allow(now.Add(circuitCooldown))
+	if err != nil || !probe {
+		t.Fatalf("first half-open admission = probe %t, error %v", probe, err)
+	}
+	if anotherProbe, err := breaker.allow(now.Add(circuitCooldown)); anotherProbe || !errors.Is(err, ErrCircuitOpen) {
+		t.Fatalf("concurrent half-open admission = probe %t, error %v", anotherProbe, err)
+	}
+	breaker.abandon(probe)
+	if health := breaker.health(now.Add(circuitCooldown)); health.CircuitState != ProviderCircuitHalfOpen {
+		t.Fatalf("provider health after abandoned probe = %+v, want half-open", health)
 	}
 }
 

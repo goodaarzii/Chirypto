@@ -40,6 +40,7 @@ type Adapter struct {
 	clock     func() time.Time
 	retryWait func(context.Context, time.Duration) error
 	jitter    func(time.Duration) time.Duration
+	breaker   circuitBreaker
 }
 
 var _ market.Provider = (*Adapter)(nil)
@@ -91,6 +92,12 @@ func (a *Adapter) Metadata() market.ProviderMetadata {
 
 func (a *Adapter) Capabilities() market.ProviderCapabilities {
 	return market.ProviderCapabilities{Assets: true, Quotes: true, Candles: true}
+}
+
+// Health returns this adapter's process-local circuit state. It is not durable
+// and is not shared with other adapter instances or service replicas.
+func (a *Adapter) Health() ProviderHealth {
+	return a.breaker.health(a.clock().UTC())
 }
 
 func (a *Adapter) FetchAssets(ctx context.Context) ([]market.ProviderAsset, error) {
@@ -264,12 +271,35 @@ func (a *Adapter) FetchCandles(ctx context.Context, providerAssetIDs []string, q
 	return candles, nil
 }
 
-func (a *Adapter) getJSON(ctx context.Context, path string, query url.Values, destination any) error {
+func (a *Adapter) getJSON(ctx context.Context, path string, query url.Values, destination any) (resultErr error) {
+	if ctx == nil {
+		return errors.New("CoinLore request context is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	requestURL, err := url.Parse(providerBaseURL + path)
 	if err != nil {
 		return errors.New("CoinLore endpoint URL is invalid")
 	}
 	requestURL.RawQuery = query.Encode()
+	probe, err := a.breaker.allow(a.clock().UTC())
+	if err != nil {
+		return err
+	}
+	requestStarted := false
+	defer func() {
+		if resultErr == nil {
+			a.breaker.complete(probe, true, a.clock().UTC())
+			return
+		}
+		if ctx.Err() != nil || !requestStarted {
+			a.breaker.abandon(probe)
+			return
+		}
+		a.breaker.complete(probe, false, a.clock().UTC())
+	}()
+
 	for attempt := 1; attempt <= maxHTTPAttempts; attempt++ {
 		if err := a.budget.Wait(ctx); err != nil {
 			return fmt.Errorf("wait for CoinLore request budget: %w", err)
@@ -279,6 +309,7 @@ func (a *Adapter) getJSON(ctx context.Context, path string, query url.Values, de
 			return fmt.Errorf("create CoinLore request: %w", err)
 		}
 		request.Header.Set("Accept", "application/json")
+		requestStarted = true
 		response, err := a.client.Do(request)
 		if err != nil {
 			if response != nil && response.Body != nil {

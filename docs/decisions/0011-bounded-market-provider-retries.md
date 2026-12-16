@@ -20,6 +20,6 @@ The Phase 7 collector schedules repeated, idempotent provider reads. A transient
 ## Consequences
 
 - A transient poll can make up to two extra outbound requests; each remains subject to one-second process-local pacing and the provider's supplied retry delay.
-- The retry policy is per request and process-local. It does not provide a circuit breaker, cross-replica quota coordination, or durable provider health state; those remain separate Phase 7 work.
+- The retry policy is per request and process-local. It does not provide cross-replica quota coordination or durable provider health state; the adapter-local circuit breaker is described separately in proposed ADR 0012.
 - The 30-second retry window and delay bounds are provisional and require owner review alongside the multi-instance polling decision in ADR 0010.
 - CoinLore remains approved for private/local use only; retries do not expand data-display or redistribution rights.
