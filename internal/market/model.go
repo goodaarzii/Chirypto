@@ -138,20 +138,25 @@ func (q Quote) Validate() error {
 }
 
 type Candle struct {
-	AssetID       uuid.UUID  `json:"asset_id"`
-	QuoteCurrency string     `json:"quote_currency"`
-	Interval      string     `json:"interval"`
-	Open          Decimal    `json:"open"`
-	High          Decimal    `json:"high"`
-	Low           Decimal    `json:"low"`
-	Close         Decimal    `json:"close"`
-	Volume        Decimal    `json:"volume"`
-	OpenTime      time.Time  `json:"open_time"`
-	CloseTime     time.Time  `json:"close_time"`
-	ProviderID    ProviderID `json:"provider_id"`
-	ReceivedAt    time.Time  `json:"received_at"`
-	ProcessedAt   time.Time  `json:"processed_at"`
-	Freshness     Freshness  `json:"freshness"`
+	AssetID         uuid.UUID  `json:"asset_id"`
+	QuoteCurrency   string     `json:"quote_currency"`
+	Interval        string     `json:"interval"`
+	Open            Decimal    `json:"open"`
+	High            Decimal    `json:"high"`
+	Low             Decimal    `json:"low"`
+	Close           Decimal    `json:"close"`
+	Volume          Decimal    `json:"volume"`
+	OpenTime        time.Time  `json:"open_time"`
+	CloseTime       time.Time  `json:"close_time"`
+	ProviderID      ProviderID `json:"provider_id"`
+	ProviderAssetID string     `json:"provider_asset_id"`
+	ReceivedAt      time.Time  `json:"received_at"`
+	ProcessedAt     time.Time  `json:"processed_at"`
+	Freshness       Freshness  `json:"freshness"`
+}
+
+func (c Candle) Validate() error {
+	return validateCandle(c)
 }
 
 func validSymbol(value string) bool {

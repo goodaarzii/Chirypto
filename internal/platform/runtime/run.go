@@ -197,14 +197,21 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 				return fmt.Errorf("initialize market quote ingestor: %w", err)
 			}
 			qualityCounters := market.NewQualityCounters()
-			collector, err := ingest.NewCollector(coinlore.New(), marketOutboxRepository, quoteIngestor, qualityCounters, time.Now)
+			provider := coinlore.New()
+			collector, err := ingest.NewCollector(provider, marketOutboxRepository, quoteIngestor, qualityCounters, time.Now)
 			if err != nil {
 				return fmt.Errorf("initialize market quote collector: %w", err)
+			}
+			candleCollector, err := ingest.NewCandleCollector(provider, marketOutboxRepository, qualityCounters, time.Now)
+			if err != nil {
+				return fmt.Errorf("initialize market candle collector: %w", err)
 			}
 			poll := func(pollCtx context.Context) error {
 				scheduler, err := ingest.NewScheduler(ingest.SchedulerConfig{
 					Interval: cfg.MarketDataPollInterval, Workers: 1, QueueCapacity: 1,
-				}, collector.Poll, func(err error) {
+				}, func(ctx context.Context) error {
+					return errors.Join(collector.Poll(ctx), candleCollector.Poll(ctx))
+				}, func(err error) {
 					logger.ErrorContext(pollCtx, "market data collection poll failed", "error", err)
 				})
 				if err != nil {

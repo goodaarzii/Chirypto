@@ -28,6 +28,34 @@ type LatestQuote struct {
 	Freshness     string             `json:"freshness"`
 }
 
+type MarketCandle struct {
+	AssetID         pgtype.UUID        `json:"asset_id"`
+	ProviderID      string             `json:"provider_id"`
+	ProviderAssetID string             `json:"provider_asset_id"`
+	QuoteCurrency   string             `json:"quote_currency"`
+	Interval        string             `json:"interval"`
+	OpenTime        pgtype.Timestamptz `json:"open_time"`
+	CloseTime       pgtype.Timestamptz `json:"close_time"`
+	Open            pgtype.Numeric     `json:"open"`
+	High            pgtype.Numeric     `json:"high"`
+	Low             pgtype.Numeric     `json:"low"`
+	Close           pgtype.Numeric     `json:"close"`
+	Volume          pgtype.Numeric     `json:"volume"`
+	ReceivedAt      pgtype.Timestamptz `json:"received_at"`
+	ProcessedAt     pgtype.Timestamptz `json:"processed_at"`
+	Freshness       string             `json:"freshness"`
+}
+
+type MarketCandleBackfillState struct {
+	ProviderID      string             `json:"provider_id"`
+	ProviderAssetID string             `json:"provider_asset_id"`
+	QuoteCurrency   string             `json:"quote_currency"`
+	Interval        string             `json:"interval"`
+	CoveredThrough  pgtype.Timestamptz `json:"covered_through"`
+	LastAttemptAt   pgtype.Timestamptz `json:"last_attempt_at"`
+	NextAttemptAt   pgtype.Timestamptz `json:"next_attempt_at"`
+}
+
 type MarketOutboxEvent struct {
 	ID             pgtype.UUID        `json:"id"`
 	EventType      string             `json:"event_type"`

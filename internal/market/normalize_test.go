@@ -75,7 +75,7 @@ func TestNormalizeCandleValidatesOHLCVAndTimeBounds(t *testing.T) {
 		Open: "10", High: "12", Low: "9", Close: "11", Volume: "0",
 		OpenTime: "2026-01-01T00:00:00Z", CloseTime: "2026-01-01T00:01:00Z",
 	}
-	if candle, err := NormalizeCandle("fixture.v1", mapping, raw, now, DefaultFreshnessPolicy(), nil); err != nil || candle.Close != "11" || candle.Freshness != FreshnessFresh {
+	if candle, err := NormalizeCandle("fixture.v1", mapping, raw, now, DefaultFreshnessPolicy(), nil); err != nil || candle.Close != "11" || candle.Freshness != FreshnessFresh || candle.ProviderAssetID != raw.ProviderAssetID {
 		t.Fatalf("normalize valid candle = %+v, %v", candle, err)
 	}
 	raw.High = "8"

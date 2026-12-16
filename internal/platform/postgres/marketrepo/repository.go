@@ -77,6 +77,167 @@ func (r *Repository) PersistLatestQuote(ctx context.Context, quote market.Quote,
 	return true, nil
 }
 
+func (r *Repository) ListDueCandleBackfills(ctx context.Context, provider market.ProviderID, currency, interval string, now time.Time, limit int) ([]ingest.CandleBackfillCandidate, error) {
+	if r == nil || r.queries == nil {
+		return nil, errors.New("market repository is not initialized")
+	}
+	if ctx == nil || !provider.Valid() || currency != "USD" || interval != "1d" || now.IsZero() || limit <= 0 || limit > 100 {
+		return nil, errors.New("market candle backfill query is invalid")
+	}
+	rows, err := r.queries.ListDueMarketCandleBackfills(ctx, marketdbgen.ListDueMarketCandleBackfillsParams{
+		ProviderID: string(provider), QuoteCurrency: currency, Interval: interval,
+		Now: timestampValue(now), BatchSize: int32(limit),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list due market candle backfills: %w", err)
+	}
+	candidates := make([]ingest.CandleBackfillCandidate, 0, len(rows))
+	for _, row := range rows {
+		assetID, err := uuidFromDB(row.CanonicalAssetID)
+		if err != nil {
+			return nil, fmt.Errorf("decode candle backfill canonical asset ID: %w", err)
+		}
+		if !row.ReviewedAt.Valid {
+			return nil, errors.New("approved candle backfill mapping has no review timestamp")
+		}
+		reviewedAt := row.ReviewedAt.Time.UTC()
+		mapping := market.ProviderAssetMapping{
+			ProviderID: market.ProviderID(row.ProviderID), ProviderAssetID: row.ProviderAssetID,
+			AssetID: &assetID, Status: market.MappingStatus(row.ReviewStatus),
+			SourceSymbol: row.SourceSymbol, SourceName: row.SourceName, ReviewedAt: &reviewedAt,
+		}
+		if err := mapping.Validate(); err != nil {
+			return nil, fmt.Errorf("validate candle backfill mapping: %w", err)
+		}
+		candidate := ingest.CandleBackfillCandidate{Mapping: mapping}
+		if row.CoveredThrough.Valid {
+			coveredThrough := row.CoveredThrough.Time.UTC()
+			candidate.CoveredThrough = &coveredThrough
+		}
+		if row.EarliestGap.Valid {
+			earliestGap := row.EarliestGap.Time.UTC()
+			candidate.EarliestGap = &earliestGap
+		}
+		candidates = append(candidates, candidate)
+	}
+	return candidates, nil
+}
+
+func (r *Repository) PersistCandlesAndAdvanceBackfill(ctx context.Context, mapping market.ProviderAssetMapping, currency, interval string, candles []market.Candle, coveredThrough, attemptedAt, nextAttemptAt time.Time) (resultErr error) {
+	if r == nil || r.queries == nil {
+		return errors.New("market repository is not initialized")
+	}
+	if ctx == nil || mapping.Validate() != nil || mapping.Status != market.MappingApproved || mapping.AssetID == nil ||
+		currency != "USD" || interval != "1d" || !validBackfillTimes(coveredThrough, attemptedAt, nextAttemptAt) {
+		return errors.New("market candle persistence request is invalid")
+	}
+	seen := make(map[time.Time]struct{}, len(candles))
+	for _, candle := range candles {
+		if err := candle.Validate(); err != nil {
+			return fmt.Errorf("validate market candle before persistence: %w", err)
+		}
+		if candle.AssetID != *mapping.AssetID || candle.ProviderID != mapping.ProviderID || candle.ProviderAssetID != mapping.ProviderAssetID ||
+			candle.QuoteCurrency != currency || candle.Interval != interval || !candle.OpenTime.Before(coveredThrough) {
+			return errors.New("market candle does not match the persistence mapping or coverage cursor")
+		}
+		if _, duplicate := seen[candle.OpenTime]; duplicate {
+			return errors.New("market candle persistence batch contains a duplicate open time")
+		}
+		seen[candle.OpenTime] = struct{}{}
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin market candle persistence transaction: %w", err)
+	}
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		rollbackCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := tx.Rollback(rollbackCtx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+			resultErr = errors.Join(resultErr, fmt.Errorf("rollback market candle persistence transaction: %w", err))
+		}
+	}()
+
+	queries := r.queries.WithTx(tx)
+	canonicalAssetID, err := queries.VerifyApprovedMarketCandleMapping(ctx, marketdbgen.VerifyApprovedMarketCandleMappingParams{
+		ProviderID: string(mapping.ProviderID), ProviderAssetID: mapping.ProviderAssetID,
+	})
+	if err != nil {
+		return fmt.Errorf("verify approved market candle mapping: %w", err)
+	}
+	verifiedAssetID, err := uuidFromDB(canonicalAssetID)
+	if err != nil {
+		return fmt.Errorf("decode approved market candle asset ID: %w", err)
+	}
+	if verifiedAssetID != *mapping.AssetID {
+		return errors.New("market candle mapping changed before persistence")
+	}
+	for _, candle := range candles {
+		candle = normalizePersistedCandle(candle)
+		if err := queries.UpsertMarketCandle(ctx, marketdbgen.UpsertMarketCandleParams{
+			AssetID: uuidValue(candle.AssetID), ProviderID: string(candle.ProviderID), ProviderAssetID: candle.ProviderAssetID,
+			QuoteCurrency: candle.QuoteCurrency, Interval: candle.Interval,
+			OpenTime: timestampValue(candle.OpenTime), CloseTime: timestampValue(candle.CloseTime),
+			Open: string(candle.Open), High: string(candle.High), Low: string(candle.Low), Close: string(candle.Close), Volume: string(candle.Volume),
+			ReceivedAt: timestampValue(candle.ReceivedAt), ProcessedAt: timestampValue(candle.ProcessedAt), Freshness: string(candle.Freshness),
+		}); err != nil {
+			return fmt.Errorf("upsert market candle: %w", err)
+		}
+	}
+	if err := queries.RecordMarketCandleBackfillAttempt(ctx, marketdbgen.RecordMarketCandleBackfillAttemptParams{
+		ProviderID: string(mapping.ProviderID), ProviderAssetID: mapping.ProviderAssetID,
+		QuoteCurrency: currency, Interval: interval, CoveredThrough: timestampValue(coveredThrough),
+		LastAttemptAt: timestampValue(attemptedAt), NextAttemptAt: timestampValue(nextAttemptAt),
+	}); err != nil {
+		return fmt.Errorf("advance market candle backfill cursor: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit market candle persistence transaction: %w", err)
+	}
+	committed = true
+	return nil
+}
+
+func (r *Repository) RecordCandleBackfillAttempt(ctx context.Context, provider market.ProviderID, providerAssetID, currency, interval string, coveredThrough *time.Time, attemptedAt, nextAttemptAt time.Time) error {
+	if r == nil || r.queries == nil {
+		return errors.New("market repository is not initialized")
+	}
+	if ctx == nil || !provider.Valid() || !market.ValidProviderAssetID(providerAssetID) || currency != "USD" || interval != "1d" ||
+		attemptedAt.IsZero() || nextAttemptAt.IsZero() || nextAttemptAt.Before(attemptedAt) {
+		return errors.New("market candle backfill retry is invalid")
+	}
+	var cursor pgtype.Timestamptz
+	if coveredThrough != nil {
+		if coveredThrough.IsZero() || !coveredThrough.Equal(coveredThrough.UTC().Truncate(24*time.Hour)) {
+			return errors.New("market candle backfill coverage cursor is invalid")
+		}
+		cursor = timestampValue(*coveredThrough)
+	}
+	if err := r.queries.RecordMarketCandleBackfillAttempt(ctx, marketdbgen.RecordMarketCandleBackfillAttemptParams{
+		ProviderID: string(provider), ProviderAssetID: providerAssetID, QuoteCurrency: currency,
+		Interval: interval, CoveredThrough: cursor, LastAttemptAt: timestampValue(attemptedAt), NextAttemptAt: timestampValue(nextAttemptAt),
+	}); err != nil {
+		return fmt.Errorf("record market candle backfill attempt: %w", err)
+	}
+	return nil
+}
+
+func validBackfillTimes(coveredThrough, attemptedAt, nextAttemptAt time.Time) bool {
+	return !coveredThrough.IsZero() && coveredThrough.Equal(coveredThrough.UTC().Truncate(24*time.Hour)) &&
+		!attemptedAt.IsZero() && !nextAttemptAt.IsZero() && !nextAttemptAt.Before(attemptedAt)
+}
+
+func normalizePersistedCandle(candle market.Candle) market.Candle {
+	candle.OpenTime = candle.OpenTime.UTC().Truncate(time.Microsecond)
+	candle.CloseTime = candle.CloseTime.UTC().Truncate(time.Microsecond)
+	candle.ReceivedAt = candle.ReceivedAt.UTC().Truncate(time.Microsecond)
+	candle.ProcessedAt = candle.ProcessedAt.UTC().Truncate(time.Microsecond)
+	return candle
+}
+
 func (r *Repository) ClaimPendingQuoteEvents(ctx context.Context, claimID uuid.UUID, now, leaseUntil time.Time, limit int) ([]ingest.ClaimedQuoteEvent, error) {
 	if r == nil || r.queries == nil {
 		return nil, errors.New("market repository is not initialized")

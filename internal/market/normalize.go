@@ -121,22 +121,27 @@ func NormalizeCandle(provider ProviderID, mapping ProviderAssetMapping, raw Prov
 	if closeHigh, _ := close.compare(high); closeHigh > 0 {
 		return Candle{}, reject(observer, provider, RejectionInvalidCandle)
 	}
-	return Candle{
-		AssetID:       *mapping.AssetID,
-		QuoteCurrency: raw.QuoteCurrency,
-		Interval:      raw.Interval,
-		Open:          open,
-		High:          high,
-		Low:           low,
-		Close:         close,
-		Volume:        volume,
-		OpenTime:      openTime,
-		CloseTime:     closeTime,
-		ProviderID:    provider,
-		ReceivedAt:    now.UTC(),
-		ProcessedAt:   now.UTC(),
-		Freshness:     freshness,
-	}, nil
+	candle := Candle{
+		AssetID:         *mapping.AssetID,
+		QuoteCurrency:   raw.QuoteCurrency,
+		Interval:        raw.Interval,
+		Open:            open,
+		High:            high,
+		Low:             low,
+		Close:           close,
+		Volume:          volume,
+		OpenTime:        openTime,
+		CloseTime:       closeTime,
+		ProviderID:      provider,
+		ProviderAssetID: raw.ProviderAssetID,
+		ReceivedAt:      now.UTC(),
+		ProcessedAt:     now.UTC(),
+		Freshness:       freshness,
+	}
+	if err := candle.Validate(); err != nil {
+		return Candle{}, reject(observer, provider, RejectionInvalidCandle)
+	}
+	return candle, nil
 }
 
 func ClassifyFreshness(eventTime, now time.Time, policy FreshnessPolicy) (Freshness, error) {
@@ -212,6 +217,35 @@ func validateQuote(quote Quote) error {
 		!quote.ProviderID.Valid() || quote.EventTime.IsZero() || quote.ReceivedAt.IsZero() || quote.ProcessedAt.IsZero() ||
 		!validFreshness || quote.ProcessedAt.Before(quote.ReceivedAt) {
 		return errors.New("canonical quote is invalid")
+	}
+	return nil
+}
+
+func validateCandle(candle Candle) error {
+	validFreshness := candle.Freshness == FreshnessFresh || candle.Freshness == FreshnessDelayed || candle.Freshness == FreshnessStale
+	if candle.AssetID == uuid.Nil || !validCurrency(candle.QuoteCurrency) || !validInterval(candle.Interval) ||
+		!candle.ProviderID.Valid() || !validProviderAssetID(candle.ProviderAssetID) ||
+		candle.OpenTime.IsZero() || candle.CloseTime.IsZero() || !candle.CloseTime.After(candle.OpenTime) ||
+		candle.ReceivedAt.IsZero() || candle.ProcessedAt.IsZero() || candle.ProcessedAt.Before(candle.ReceivedAt) || !validFreshness {
+		return errors.New("canonical candle is invalid")
+	}
+	if !candle.Open.positive() || !candle.High.positive() || !candle.Low.positive() || !candle.Close.positive() || !candle.Volume.nonNegative() {
+		return errors.New("canonical candle decimal values are invalid")
+	}
+	if highLow, _ := candle.High.compare(candle.Low); highLow < 0 {
+		return errors.New("canonical candle high is below low")
+	}
+	if openLow, _ := candle.Open.compare(candle.Low); openLow < 0 {
+		return errors.New("canonical candle open is below low")
+	}
+	if closeLow, _ := candle.Close.compare(candle.Low); closeLow < 0 {
+		return errors.New("canonical candle close is below low")
+	}
+	if openHigh, _ := candle.Open.compare(candle.High); openHigh > 0 {
+		return errors.New("canonical candle open is above high")
+	}
+	if closeHigh, _ := candle.Close.compare(candle.High); closeHigh > 0 {
+		return errors.New("canonical candle close is above high")
 	}
 	return nil
 }

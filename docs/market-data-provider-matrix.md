@@ -13,7 +13,7 @@ This document records the Phase 6 fixture and live-provider adapter, plus the us
 - Provider IDs and provider asset IDs are retained as source identity. A mapping stays `pending_review` until an explicit review associates it with a canonical asset; an unresolved or rejected mapping cannot normalize into a quote or candle.
 - Prices and quantities use decimal strings and exact comparison; provider timestamps must include an RFC3339 timezone and normalize to UTC.
 - Quote freshness defaults to fresh through 2 minutes, delayed through 10 minutes, then stale. Events more than 30 seconds in the future are rejected. These are fixture/default policy values, not an approved live provider SLA.
-- Invalid observations are rejected and counted in process-local quality counters. Durable quarantine, exported monitoring, and ingestion persistence belong to later ingestion/reliability work.
+- Invalid observations are rejected and counted in process-local quality counters. Quote and daily candle persistence are implemented in Phase 7; durable quarantine and exported monitoring remain later ingestion/reliability work.
 - The development route is `GET /dev/marketdata/fixtures` on the Market Data HTTP listener (`127.0.0.1:8081` by default). It is registered only when `CHIRYPTO_ENVIRONMENT=development`; it is not part of the versioned public REST API.
 
 ## CoinLore contract review
@@ -23,6 +23,7 @@ This document records the Phase 6 fixture and live-provider adapter, plus the us
 - Adapter capability is limited to provider assets, USD quote snapshots, and one-asset-at-a-time daily USD candles. Candle results are filtered to the requested half-open `[start,end)` window; the close boundary is the next UTC midnight after the provider's daily open timestamp.
 - Quote `event_time` carries CoinLore's documented `meta.synced_at` snapshot timestamp. It is not a trade/exchange timestamp; freshness therefore reflects the age of CoinLore's snapshot.
 - The adapter enforces a one-second minimum between requests. The opt-in Phase 7 runtime now schedules the collector under a PostgreSQL leadership lock and persists approved quote mappings with the outbox; shared process-local request pacing remains in place.
+- The opt-in poll also persists USD `1d` candles only for approved provider mappings. It requests the most recent 364 complete UTC days initially, advances an end-exclusive UTC coverage cursor atomically with candle upserts, and re-requests detected missing opens from the provider's supported recent window. It processes at most ten mappings per poll, retries failed requests after five minutes, and schedules successful mappings for the next UTC day; absent provider bars are not synthesized. Candle rows do not yet emit `market.candle.closed.v1` events; review proposed ADR 0013 for the backfill policy.
 - For persisted latest quotes, an observation replaces the current quote for the same canonical asset, currency, and provider only when its `event_time` is strictly newer. Equal-time and older observations are treated as duplicates/out-of-order and do not emit another update event; confirm this source policy before enabling broader use.
 - Provider-to-canonical mappings still require explicit review; matching ticker symbols never creates an approved mapping.
 
