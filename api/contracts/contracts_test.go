@@ -12,6 +12,7 @@ func TestJSONSchemaDocumentsAreValid(t *testing.T) {
 
 	paths := []string{
 		filepath.Join("..", "events", "v1", "envelope.schema.json"),
+		filepath.Join("..", "events", "v1", "market.quote.updated.v1.schema.json"),
 		filepath.Join("..", "websocket", "v1", "messages.schema.json"),
 	}
 

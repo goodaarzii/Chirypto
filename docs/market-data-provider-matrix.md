@@ -23,6 +23,7 @@ This document records the Phase 6 fixture and live-provider adapter, plus the us
 - Adapter capability is limited to provider assets, USD quote snapshots, and one-asset-at-a-time daily USD candles. Candle results are filtered to the requested half-open `[start,end)` window; the close boundary is the next UTC midnight after the provider's daily open timestamp.
 - Quote `event_time` carries CoinLore's documented `meta.synced_at` snapshot timestamp. It is not a trade/exchange timestamp; freshness therefore reflects the age of CoinLore's snapshot.
 - The adapter enforces a one-second minimum between requests, but does not schedule ingestion or persist/cache results. Phase 7 owns the shared quota manager, collection schedule, and durable ingestion behavior.
+- For persisted latest quotes, an observation replaces the current quote for the same canonical asset, currency, and provider only when its `event_time` is strictly newer. Equal-time and older observations are treated as duplicates/out-of-order and do not emit another update event; confirm this source policy before enabling broader use.
 - Provider-to-canonical mappings still require explicit review; matching ticker symbols never creates an approved mapping.
 
 ## Future use review gate

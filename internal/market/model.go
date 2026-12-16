@@ -133,6 +133,10 @@ type Quote struct {
 	Freshness     Freshness  `json:"freshness"`
 }
 
+func (q Quote) Validate() error {
+	return validateQuote(q)
+}
+
 type Candle struct {
 	AssetID       uuid.UUID  `json:"asset_id"`
 	QuoteCurrency string     `json:"quote_currency"`

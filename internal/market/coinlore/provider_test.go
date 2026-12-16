@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/goodaarzii/Chirypto/internal/market/quota"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -23,8 +25,42 @@ func TestMetadataAndCapabilities(t *testing.T) {
 	if got := adapter.Capabilities(); !got.Assets || !got.Quotes || !got.Candles {
 		t.Fatalf("capabilities = %+v", got)
 	}
-	if adapter.minRequestInterval != time.Second {
-		t.Fatalf("minimum request interval = %s, want 1s fair-use pacing", adapter.minRequestInterval)
+}
+
+func TestRequestBudgetCanBeSharedAcrossAdapters(t *testing.T) {
+	budget := quota.NewIntervalBudget(time.Hour)
+	var requests int
+	transport := func(*http.Request) (*http.Response, error) {
+		requests++
+		return jsonResponse(http.StatusOK, `{"data":[{"id":"90","symbol":"BTC","name":"Bitcoin"}]}`), nil
+	}
+	firstAdapter, err := NewWithBudget(budget)
+	if err != nil {
+		t.Fatalf("create first adapter: %v", err)
+	}
+	secondAdapter, err := NewWithBudget(budget)
+	if err != nil {
+		t.Fatalf("create second adapter: %v", err)
+	}
+	firstAdapter.client.Transport = roundTripFunc(transport)
+	secondAdapter.client.Transport = roundTripFunc(transport)
+
+	if _, err := firstAdapter.FetchAssets(context.Background()); err != nil {
+		t.Fatalf("first adapter fetch: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	if _, err := secondAdapter.FetchAssets(ctx); err == nil {
+		t.Fatal("second adapter bypassed the shared provider request budget")
+	}
+	if requests != 1 {
+		t.Fatalf("provider requests = %d, want only the first adapter request", requests)
+	}
+}
+
+func TestNewWithBudgetRequiresBudget(t *testing.T) {
+	if _, err := NewWithBudget(nil); err == nil {
+		t.Fatal("expected nil request budget to be rejected")
 	}
 }
 
@@ -204,7 +240,7 @@ func TestRedirectIsNotFollowed(t *testing.T) {
 			}, nil
 		}),
 	}
-	adapter.minRequestInterval = 0
+	adapter.budget = quota.NewIntervalBudget(0)
 	if _, err := adapter.FetchAssets(context.Background()); err == nil {
 		t.Fatal("expected redirect response to fail")
 	}
@@ -235,7 +271,7 @@ func TestRequestPacingIsCancelable(t *testing.T) {
 		requests++
 		return jsonResponse(http.StatusOK, `{"data":[{"id":"90","symbol":"BTC","name":"Bitcoin"}]}`), nil
 	})
-	adapter.minRequestInterval = time.Hour
+	adapter.budget = quota.NewIntervalBudget(time.Hour)
 	if _, err := adapter.FetchAssets(context.Background()); err != nil {
 		t.Fatalf("first asset request: %v", err)
 	}
@@ -277,7 +313,7 @@ func newTestAdapterWithTransport(t *testing.T, transport roundTripFunc) *Adapter
 		Transport:     transport,
 	}
 	adapter.clock = func() time.Time { return time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC) }
-	adapter.minRequestInterval = 0
+	adapter.budget = quota.NewIntervalBudget(0)
 	return adapter
 }
 

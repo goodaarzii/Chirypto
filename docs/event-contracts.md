@@ -12,4 +12,4 @@ Initial NATS subjects follow the architecture document:
 - `alert.triggered.v1`
 - `notification.delivery.updated.v1`
 
-These names and the shared envelope are contract scaffolding; event-specific payload schemas and producers/consumers are not implemented. JetStream delivery is at least once, not exactly once. Consumers must deduplicate by event identity and commit their side effect before acknowledging a durable message.
+`market.quote.updated.v1` uses the payload schema in `api/events/v1/market.quote.updated.v1.schema.json`. Its price is an exact decimal string, and its payload preserves provider identity, provider event time, receive/process times, and freshness. Other event-specific payload schemas and producers/consumers are not implemented yet. JetStream delivery is at least once, not exactly once. Consumers must deduplicate by event identity and commit their side effect before acknowledging a durable message.

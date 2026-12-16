@@ -12,10 +12,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/goodaarzii/Chirypto/internal/market"
+	"github.com/goodaarzii/Chirypto/internal/market/ingest"
 	"github.com/goodaarzii/Chirypto/internal/platform/postgres/marketdbgen"
 )
 
 type Repository struct {
+	pool    *pgxpool.Pool
 	queries *marketdbgen.Queries
 }
 
@@ -23,7 +25,56 @@ func New(pool *pgxpool.Pool) (*Repository, error) {
 	if pool == nil {
 		return nil, errors.New("PostgreSQL pool is required")
 	}
-	return &Repository{queries: marketdbgen.New(pool)}, nil
+	return &Repository{pool: pool, queries: marketdbgen.New(pool)}, nil
+}
+
+func (r *Repository) PersistLatestQuote(ctx context.Context, quote market.Quote, event ingest.QuoteEvent) (accepted bool, resultErr error) {
+	if ctx == nil {
+		return false, errors.New("market quote persistence context is required")
+	}
+	if err := event.ValidateForQuote(quote); err != nil {
+		return false, fmt.Errorf("validate market quote outbox event: %w", err)
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return false, fmt.Errorf("begin market quote persistence transaction: %w", err)
+	}
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		rollbackCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := tx.Rollback(rollbackCtx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+			resultErr = errors.Join(resultErr, fmt.Errorf("rollback market quote persistence transaction: %w", err))
+		}
+	}()
+
+	queries := r.queries.WithTx(tx)
+	rowsAffected, err := queries.UpsertLatestMarketQuote(ctx, marketdbgen.UpsertLatestMarketQuoteParams{
+		AssetID: uuidValue(quote.AssetID), QuoteCurrency: quote.QuoteCurrency,
+		ProviderID: string(quote.ProviderID), Price: string(quote.Price),
+		EventTime: timestampValue(quote.EventTime), ReceivedAt: timestampValue(quote.ReceivedAt),
+		ProcessedAt: timestampValue(quote.ProcessedAt), Freshness: string(quote.Freshness),
+	})
+	if err != nil {
+		return false, fmt.Errorf("upsert latest market quote: %w", err)
+	}
+	if rowsAffected == 0 {
+		return false, nil
+	}
+	if err := queries.CreateMarketOutboxEvent(ctx, marketdbgen.CreateMarketOutboxEventParams{
+		ID: uuidValue(event.ID), EventType: event.EventType,
+		OccurredAt: timestampValue(event.OccurredAt), EventBody: event.Body,
+	}); err != nil {
+		return false, fmt.Errorf("insert market quote outbox event: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("commit market quote persistence transaction: %w", err)
+	}
+	committed = true
+	return true, nil
 }
 
 func (r *Repository) CreateAsset(ctx context.Context, asset market.Asset, createdAt time.Time) error {
@@ -197,4 +248,5 @@ func timestampValue(value time.Time) pgtype.Timestamptz {
 var (
 	_ market.AssetRepository           = (*Repository)(nil)
 	_ market.ProviderMappingRepository = (*Repository)(nil)
+	_ ingest.QuoteStore                = (*Repository)(nil)
 )

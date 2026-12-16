@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:chirypto:event:market.quote.updated.v1",
+  "title": "Market quote updated v1 payload",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "asset_id",
+    "quote_currency",
+    "price",
+    "provider_id",
+    "event_time",
+    "received_at",
+    "processed_at",
+    "freshness"
+  ],
+  "properties": {
+    "asset_id": { "type": "string", "format": "uuid" },
+    "quote_currency": { "type": "string", "pattern": "^[A-Z]{3,8}$" },
+    "price": { "type": "string", "pattern": "^[0-9]+(?:\\.[0-9]+)?$" },
+    "provider_id": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$" },
+    "event_time": { "type": "string", "format": "date-time" },
+    "received_at": { "type": "string", "format": "date-time" },
+    "processed_at": { "type": "string", "format": "date-time" },
+    "freshness": { "enum": ["fresh", "delayed", "stale"] }
+  }
+}

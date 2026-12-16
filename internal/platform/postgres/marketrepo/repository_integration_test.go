@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/goodaarzii/Chirypto/internal/market"
+	"github.com/goodaarzii/Chirypto/internal/market/ingest"
 )
 
 func TestMarketCatalogPersistsDistinctAssetsAndMappingReview(t *testing.T) {
@@ -86,5 +87,130 @@ func TestMarketCatalogPersistsDistinctAssetsAndMappingReview(t *testing.T) {
 	}
 	if err := repository.ReviewProviderMapping(ctx, pending.ProviderID, "missing-provider-asset", market.MappingRejected, nil, reviewedAt); !errors.Is(err, market.ErrProviderMappingNotFound) {
 		t.Fatalf("missing mapping review error = %v, want ErrProviderMappingNotFound", err)
+	}
+}
+
+func TestMarketQuotePersistenceOrdersSnapshotsAndWritesOutboxAtomically(t *testing.T) {
+	connectionURL := os.Getenv("CHIRYPTO_TEST_MARKET_DATABASE_URL")
+	if connectionURL == "" {
+		t.Skip("set CHIRYPTO_TEST_MARKET_DATABASE_URL to a disposable migrated market_db to run PostgreSQL integration tests")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, connectionURL)
+	if err != nil {
+		t.Fatalf("connect to integration database: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	if err := pool.Ping(ctx); err != nil {
+		t.Fatalf("ping integration database: %v", err)
+	}
+	var schemaReady bool
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('assets') IS NOT NULL AND to_regclass('latest_quotes') IS NOT NULL AND to_regclass('market_outbox_events') IS NOT NULL`).Scan(&schemaReady); err != nil {
+		t.Fatalf("check market quote schema: %v", err)
+	}
+	if !schemaReady {
+		t.Fatal("market quote schema is missing; apply market_db Goose migrations before running this test")
+	}
+	repository, err := New(pool)
+	if err != nil {
+		t.Fatalf("create market repository: %v", err)
+	}
+	ingestor, err := ingest.NewQuoteIngestor(repository)
+	if err != nil {
+		t.Fatalf("create quote ingestor: %v", err)
+	}
+	assetID := uuid.New()
+	baseTime := time.Now().UTC().Truncate(time.Microsecond)
+	asset := market.Asset{ID: assetID, Symbol: "TST", Name: "Quote Persistence Test", AssetType: market.AssetTypeCrypto}
+	if err := repository.CreateAsset(ctx, asset, baseTime); err != nil {
+		t.Fatalf("create market asset: %v", err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanupCancel()
+		if _, err := pool.Exec(cleanupCtx, `DELETE FROM market_outbox_events WHERE event_body -> 'payload' ->> 'asset_id' = $1`, assetID.String()); err != nil {
+			t.Errorf("delete market quote outbox events: %v", err)
+		}
+		if _, err := pool.Exec(cleanupCtx, `DELETE FROM latest_quotes WHERE asset_id = $1`, assetID); err != nil {
+			t.Errorf("delete latest market quote: %v", err)
+		}
+		if _, err := pool.Exec(cleanupCtx, `DELETE FROM assets WHERE id = $1`, assetID); err != nil {
+			t.Errorf("delete market test asset: %v", err)
+		}
+	})
+
+	quote := market.Quote{
+		AssetID: assetID, QuoteCurrency: "USD", Price: "12.3400", ProviderID: "integration.test",
+		EventTime: baseTime, ReceivedAt: baseTime.Add(time.Second), ProcessedAt: baseTime.Add(2 * time.Second), Freshness: market.FreshnessFresh,
+	}
+	accepted, err := ingestor.PersistNormalizedQuote(ctx, quote, "integration-poll")
+	if err != nil || !accepted {
+		t.Fatalf("persist first quote: accepted = %v, error = %v", accepted, err)
+	}
+	var firstEventID uuid.UUID
+	if err := pool.QueryRow(ctx, `SELECT id FROM market_outbox_events WHERE event_body -> 'payload' ->> 'asset_id' = $1`, assetID.String()).Scan(&firstEventID); err != nil {
+		t.Fatalf("find first outbox event: %v", err)
+	}
+	readLatest := func() (string, time.Time) {
+		t.Helper()
+		var price string
+		var eventTime time.Time
+		if err := pool.QueryRow(ctx, `SELECT price::text, event_time FROM latest_quotes WHERE asset_id = $1 AND quote_currency = 'USD' AND provider_id = 'integration.test'`, assetID).Scan(&price, &eventTime); err != nil {
+			t.Fatalf("read latest quote: %v", err)
+		}
+		return price, eventTime.UTC()
+	}
+	countEvents := func() int {
+		t.Helper()
+		var count int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM market_outbox_events WHERE event_body -> 'payload' ->> 'asset_id' = $1`, assetID.String()).Scan(&count); err != nil {
+			t.Fatalf("count quote outbox events: %v", err)
+		}
+		return count
+	}
+
+	equalTime := quote
+	equalTime.Price = "99.00"
+	equalTime.ProcessedAt = baseTime.Add(3 * time.Second)
+	if accepted, err := ingestor.PersistNormalizedQuote(ctx, equalTime, "integration-poll"); err != nil || accepted {
+		t.Fatalf("persist equal-time duplicate: accepted = %v, error = %v", accepted, err)
+	}
+	older := quote
+	older.EventTime = baseTime.Add(-time.Second)
+	older.Price = "88.00"
+	if accepted, err := ingestor.PersistNormalizedQuote(ctx, older, "integration-poll"); err != nil || accepted {
+		t.Fatalf("persist older quote: accepted = %v, error = %v", accepted, err)
+	}
+	if price, eventTime := readLatest(); price != "12.3400" || !eventTime.Equal(baseTime) || countEvents() != 1 {
+		t.Fatalf("equal/older quote changed latest snapshot: price = %s, event time = %s, events = %d", price, eventTime, countEvents())
+	}
+
+	newer := quote
+	newer.EventTime = baseTime.Add(3 * time.Second)
+	newer.ReceivedAt = baseTime.Add(4 * time.Second)
+	newer.ProcessedAt = baseTime.Add(5 * time.Second)
+	newer.Price = "13.0001"
+	if accepted, err := ingestor.PersistNormalizedQuote(ctx, newer, "integration-poll"); err != nil || !accepted {
+		t.Fatalf("persist newer quote: accepted = %v, error = %v", accepted, err)
+	}
+	if price, eventTime := readLatest(); price != "13.0001" || !eventTime.Equal(newer.EventTime) || countEvents() != 2 {
+		t.Fatalf("newer quote not persisted with outbox event: price = %s, event time = %s, events = %d", price, eventTime, countEvents())
+	}
+
+	failedNewer := newer
+	failedNewer.EventTime = baseTime.Add(6 * time.Second)
+	failedNewer.ReceivedAt = baseTime.Add(7 * time.Second)
+	failedNewer.ProcessedAt = baseTime.Add(8 * time.Second)
+	failedNewer.Price = "14.00"
+	duplicateEvent, err := ingest.NewQuoteUpdatedEvent(firstEventID, failedNewer, "integration-poll")
+	if err != nil {
+		t.Fatalf("build duplicate outbox event: %v", err)
+	}
+	if accepted, err := repository.PersistLatestQuote(ctx, failedNewer, duplicateEvent); err == nil || accepted {
+		t.Fatalf("persist with duplicate outbox identity: accepted = %v, error = %v", accepted, err)
+	}
+	if price, eventTime := readLatest(); price != string(newer.Price) || !eventTime.Equal(newer.EventTime) || countEvents() != 2 {
+		t.Fatalf("failed outbox insert was not rolled back: price = %s, event time = %s, events = %d", price, eventTime, countEvents())
 	}
 }

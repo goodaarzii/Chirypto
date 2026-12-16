@@ -17,6 +17,26 @@ type Asset struct {
 	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
 }
 
+type LatestQuote struct {
+	AssetID       pgtype.UUID        `json:"asset_id"`
+	QuoteCurrency string             `json:"quote_currency"`
+	ProviderID    string             `json:"provider_id"`
+	Price         pgtype.Numeric     `json:"price"`
+	EventTime     pgtype.Timestamptz `json:"event_time"`
+	ReceivedAt    pgtype.Timestamptz `json:"received_at"`
+	ProcessedAt   pgtype.Timestamptz `json:"processed_at"`
+	Freshness     string             `json:"freshness"`
+}
+
+type MarketOutboxEvent struct {
+	ID          pgtype.UUID        `json:"id"`
+	EventType   string             `json:"event_type"`
+	OccurredAt  pgtype.Timestamptz `json:"occurred_at"`
+	EventBody   []byte             `json:"event_body"`
+	CreatedAt   pgtype.Timestamptz `json:"created_at"`
+	PublishedAt pgtype.Timestamptz `json:"published_at"`
+}
+
 type ProviderAssetMapping struct {
 	ProviderID       string             `json:"provider_id"`
 	ProviderAssetID  string             `json:"provider_asset_id"`

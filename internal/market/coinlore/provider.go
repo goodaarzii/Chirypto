@@ -12,10 +12,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/goodaarzii/Chirypto/internal/market"
+	"github.com/goodaarzii/Chirypto/internal/market/quota"
 )
 
 const (
@@ -29,16 +29,27 @@ const (
 )
 
 type Adapter struct {
-	client             *http.Client
-	clock              func() time.Time
-	minRequestInterval time.Duration
-	rateMu             sync.Mutex
-	nextRequest        time.Time
+	client *http.Client
+	budget quota.Budget
+	clock  func() time.Time
 }
 
 var _ market.Provider = (*Adapter)(nil)
 
 func New() *Adapter {
+	return newAdapter(quota.NewIntervalBudget(minRequestInterval))
+}
+
+// NewWithBudget creates an adapter using a caller-owned request budget. Adapters
+// share quota only when they receive the same budget instance in this process.
+func NewWithBudget(budget quota.Budget) (*Adapter, error) {
+	if budget == nil {
+		return nil, errors.New("CoinLore request budget is required")
+	}
+	return newAdapter(budget), nil
+}
+
+func newAdapter(budget quota.Budget) *Adapter {
 	return &Adapter{
 		client: &http.Client{
 			Timeout: requestTimeout,
@@ -46,8 +57,8 @@ func New() *Adapter {
 				return http.ErrUseLastResponse
 			},
 		},
-		clock:              time.Now,
-		minRequestInterval: minRequestInterval,
+		budget: budget,
+		clock:  time.Now,
 	}
 }
 
@@ -235,8 +246,8 @@ func (a *Adapter) FetchCandles(ctx context.Context, providerAssetIDs []string, q
 }
 
 func (a *Adapter) getJSON(ctx context.Context, path string, query url.Values, destination any) error {
-	if err := a.waitForRequest(ctx); err != nil {
-		return err
+	if err := a.budget.Wait(ctx); err != nil {
+		return fmt.Errorf("wait for CoinLore request budget: %w", err)
 	}
 	requestURL, err := url.Parse(providerBaseURL + path)
 	if err != nil {
@@ -269,30 +280,6 @@ func (a *Adapter) getJSON(ctx context.Context, path string, query url.Values, de
 	}
 	if err := json.Unmarshal(body, destination); err != nil {
 		return fmt.Errorf("decode CoinLore response: %w", err)
-	}
-	return nil
-}
-
-func (a *Adapter) waitForRequest(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	a.rateMu.Lock()
-	defer a.rateMu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if delay := time.Until(a.nextRequest); delay > 0 && a.minRequestInterval > 0 {
-		timer := time.NewTimer(delay)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timer.C:
-		}
-	}
-	if a.minRequestInterval > 0 {
-		a.nextRequest = time.Now().Add(a.minRequestInterval)
 	}
 	return nil
 }
