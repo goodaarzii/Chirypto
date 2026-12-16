@@ -2,6 +2,7 @@ package marketrepo
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -20,6 +21,8 @@ type Repository struct {
 	pool    *pgxpool.Pool
 	queries *marketdbgen.Queries
 }
+
+const providerMappingDiscoveryBatchSize = 1000
 
 func New(pool *pgxpool.Pool) (*Repository, error) {
 	if pool == nil {
@@ -364,6 +367,94 @@ func (r *Repository) FindAssetsBySymbol(ctx context.Context, symbol string) ([]m
 		assets = append(assets, asset)
 	}
 	return assets, nil
+}
+
+func (r *Repository) DiscoverProviderAssets(ctx context.Context, provider market.ProviderID, assets []market.ProviderAsset, seenAt time.Time) (discovered []market.ProviderAssetMapping, resultErr error) {
+	if r == nil || r.pool == nil || r.queries == nil {
+		return nil, errors.New("market repository is not initialized")
+	}
+	if ctx == nil || !provider.Valid() || len(assets) == 0 || len(assets) > market.MaxProviderAssetsPerPoll || seenAt.IsZero() {
+		return nil, errors.New("provider asset discovery request is invalid")
+	}
+	type providerMappingInput struct {
+		ProviderAssetID string `json:"provider_asset_id"`
+		SourceSymbol    string `json:"source_symbol"`
+		SourceName      string `json:"source_name"`
+	}
+	inputs := make([]providerMappingInput, len(assets))
+	seen := make(map[string]struct{}, len(assets))
+	for index, asset := range assets {
+		if err := asset.Validate(); err != nil {
+			return nil, fmt.Errorf("validate provider asset discovery item: %w", err)
+		}
+		if _, ok := seen[asset.ProviderAssetID]; ok {
+			return nil, errors.New("provider asset discovery contains a duplicate provider ID")
+		}
+		seen[asset.ProviderAssetID] = struct{}{}
+		inputs[index] = providerMappingInput{
+			ProviderAssetID: asset.ProviderAssetID, SourceSymbol: asset.Symbol, SourceName: asset.Name,
+		}
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin provider asset discovery transaction: %w", err)
+	}
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		rollbackCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := tx.Rollback(rollbackCtx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+			resultErr = errors.Join(resultErr, fmt.Errorf("rollback provider asset discovery transaction: %w", err))
+		}
+	}()
+
+	queries := r.queries.WithTx(tx)
+	discovered = make([]market.ProviderAssetMapping, 0, len(assets))
+	for start := 0; start < len(inputs); start += providerMappingDiscoveryBatchSize {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		end := min(start+providerMappingDiscoveryBatchSize, len(inputs))
+		batch := inputs[start:end]
+		payload, err := json.Marshal(batch)
+		if err != nil {
+			return nil, fmt.Errorf("encode provider asset discovery batch: %w", err)
+		}
+		if err := queries.CreatePendingMarketProviderMappings(ctx, marketdbgen.CreatePendingMarketProviderMappingsParams{
+			ProviderID: string(provider), FirstSeenAt: timestampValue(seenAt), MappingJson: payload,
+		}); err != nil {
+			return nil, fmt.Errorf("create pending provider mapping batch: %w", err)
+		}
+		providerAssetIDs := make([]string, len(batch))
+		for index, asset := range batch {
+			providerAssetIDs[index] = asset.ProviderAssetID
+		}
+		rows, err := queries.ListMarketProviderMappings(ctx, marketdbgen.ListMarketProviderMappingsParams{
+			ProviderID: string(provider), Column2: providerAssetIDs,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("list discovered provider mappings: %w", err)
+		}
+		if len(rows) != len(batch) {
+			return nil, errors.New("provider mapping discovery returned an incomplete batch")
+		}
+		for _, row := range rows {
+			mapping, err := mappingFromDB(row)
+			if err != nil {
+				return nil, fmt.Errorf("decode discovered provider mapping: %w", err)
+			}
+			discovered = append(discovered, mapping)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit provider asset discovery transaction: %w", err)
+	}
+	committed = true
+	return discovered, nil
 }
 
 func (r *Repository) CreateProviderMapping(ctx context.Context, mapping market.ProviderAssetMapping, firstSeenAt time.Time) error {

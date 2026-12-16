@@ -35,6 +35,29 @@ func (q *Queries) CreateMarketAsset(ctx context.Context, arg CreateMarketAssetPa
 	return err
 }
 
+const createPendingMarketProviderMappings = `-- name: CreatePendingMarketProviderMappings :exec
+INSERT INTO provider_asset_mappings (
+    provider_id, provider_asset_id, canonical_asset_id, review_status,
+    source_symbol, source_name, first_seen_at, last_seen_at, reviewed_at
+)
+SELECT $1::text, discovered.provider_asset_id, NULL::uuid, 'pending_review'::text,
+       discovered.source_symbol, discovered.source_name, $2::timestamptz,
+       $2::timestamptz, NULL::timestamptz
+FROM jsonb_to_recordset($3::jsonb) AS discovered(provider_asset_id text, source_symbol text, source_name text)
+ON CONFLICT (provider_id, provider_asset_id) DO NOTHING
+`
+
+type CreatePendingMarketProviderMappingsParams struct {
+	ProviderID  string             `json:"provider_id"`
+	FirstSeenAt pgtype.Timestamptz `json:"first_seen_at"`
+	MappingJson []byte             `json:"mapping_json"`
+}
+
+func (q *Queries) CreatePendingMarketProviderMappings(ctx context.Context, arg CreatePendingMarketProviderMappingsParams) error {
+	_, err := q.db.Exec(ctx, createPendingMarketProviderMappings, arg.ProviderID, arg.FirstSeenAt, arg.MappingJson)
+	return err
+}
+
 const createProviderAssetMapping = `-- name: CreateProviderAssetMapping :exec
 INSERT INTO provider_asset_mappings (
     provider_id, provider_asset_id, canonical_asset_id, review_status,
@@ -149,6 +172,49 @@ func (q *Queries) FindProviderAssetMapping(ctx context.Context, arg FindProvider
 		&i.ReviewedAt,
 	)
 	return i, err
+}
+
+const listMarketProviderMappings = `-- name: ListMarketProviderMappings :many
+SELECT provider_id, provider_asset_id, canonical_asset_id, review_status,
+       source_symbol, source_name, first_seen_at, last_seen_at, reviewed_at
+FROM provider_asset_mappings
+WHERE provider_id = $1 AND provider_asset_id = ANY($2::text[])
+ORDER BY provider_asset_id
+`
+
+type ListMarketProviderMappingsParams struct {
+	ProviderID string   `json:"provider_id"`
+	Column2    []string `json:"column_2"`
+}
+
+func (q *Queries) ListMarketProviderMappings(ctx context.Context, arg ListMarketProviderMappingsParams) ([]ProviderAssetMapping, error) {
+	rows, err := q.db.Query(ctx, listMarketProviderMappings, arg.ProviderID, arg.Column2)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ProviderAssetMapping
+	for rows.Next() {
+		var i ProviderAssetMapping
+		if err := rows.Scan(
+			&i.ProviderID,
+			&i.ProviderAssetID,
+			&i.CanonicalAssetID,
+			&i.ReviewStatus,
+			&i.SourceSymbol,
+			&i.SourceName,
+			&i.FirstSeenAt,
+			&i.LastSeenAt,
+			&i.ReviewedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const reviewProviderAssetMapping = `-- name: ReviewProviderAssetMapping :execrows

@@ -109,6 +109,68 @@ func TestCollectorBatchesApprovedQuotesAtProviderLimit(t *testing.T) {
 	}
 }
 
+func TestCollectorDiscoversLargeProviderCatalogWithinBound(t *testing.T) {
+	const catalogSize = 15_045
+	now := time.Date(2026, 12, 16, 18, 0, 0, 0, time.UTC)
+	provider := &collectorProviderStub{}
+	provider.assets = make([]market.ProviderAsset, catalogSize)
+	for index := range provider.assets {
+		provider.assets[index] = market.ProviderAsset{
+			ProviderAssetID: fmt.Sprintf("%d", index+1),
+			Symbol:          fmt.Sprintf("A%05d", index),
+			Name:            fmt.Sprintf("Asset %05d", index),
+		}
+	}
+	repository := &collectorMappingRepository{mappings: make(map[string]market.ProviderAssetMapping)}
+	store := &collectorQuoteStore{}
+	ingestor, err := NewQuoteIngestor(store)
+	if err != nil {
+		t.Fatalf("create quote ingestor: %v", err)
+	}
+	collector, err := NewCollector(provider, repository, ingestor, nil, func() time.Time { return now })
+	if err != nil {
+		t.Fatalf("create market collector: %v", err)
+	}
+
+	if err := collector.Poll(context.Background()); err != nil {
+		t.Fatalf("poll large provider catalog: %v", err)
+	}
+	if repository.discoveryCalls != 1 || len(repository.created) != catalogSize {
+		t.Fatalf("mapping discovery calls/created = %d/%d, want 1/%d", repository.discoveryCalls, len(repository.created), catalogSize)
+	}
+	if len(provider.quoteRequests) != 0 || len(store.quotes) != 0 {
+		t.Fatalf("unapproved catalog produced quote requests or writes: requests=%d quotes=%d", len(provider.quoteRequests), len(store.quotes))
+	}
+}
+
+func TestCollectorRejectsProviderCatalogAboveHardBound(t *testing.T) {
+	now := time.Date(2026, 12, 16, 18, 0, 0, 0, time.UTC)
+	provider := &collectorProviderStub{assets: make([]market.ProviderAsset, market.MaxProviderAssetsPerPoll+1)}
+	for index := range provider.assets {
+		provider.assets[index] = market.ProviderAsset{
+			ProviderAssetID: fmt.Sprintf("%d", index+1),
+			Symbol:          fmt.Sprintf("A%05d", index),
+			Name:            fmt.Sprintf("Asset %05d", index),
+		}
+	}
+	repository := &collectorMappingRepository{mappings: make(map[string]market.ProviderAssetMapping)}
+	ingestor, err := NewQuoteIngestor(&collectorQuoteStore{})
+	if err != nil {
+		t.Fatalf("create quote ingestor: %v", err)
+	}
+	collector, err := NewCollector(provider, repository, ingestor, nil, func() time.Time { return now })
+	if err != nil {
+		t.Fatalf("create market collector: %v", err)
+	}
+
+	if err := collector.Poll(context.Background()); err == nil {
+		t.Fatal("expected oversized provider catalog to be rejected")
+	}
+	if repository.discoveryCalls != 0 {
+		t.Fatalf("mapping discovery calls = %d, want 0 for oversized catalog", repository.discoveryCalls)
+	}
+}
+
 func TestCollectorRejectsInvalidDiscoveryBeforeWritingMappings(t *testing.T) {
 	now := time.Date(2026, 12, 16, 18, 0, 0, 0, time.UTC)
 	provider := &collectorProviderStub{assets: []market.ProviderAsset{
@@ -274,10 +336,34 @@ func (p *collectorProviderStub) FetchCandles(context.Context, []string, string, 
 }
 
 type collectorMappingRepository struct {
-	mappings  map[string]market.ProviderAssetMapping
-	created   []market.ProviderAssetMapping
-	findErr   error
-	createErr error
+	mappings       map[string]market.ProviderAssetMapping
+	created        []market.ProviderAssetMapping
+	findErr        error
+	createErr      error
+	discoveryErr   error
+	discoveryCalls int
+}
+
+func (r *collectorMappingRepository) DiscoverProviderAssets(_ context.Context, provider market.ProviderID, assets []market.ProviderAsset, seenAt time.Time) ([]market.ProviderAssetMapping, error) {
+	r.discoveryCalls++
+	if r.discoveryErr != nil {
+		return nil, r.discoveryErr
+	}
+	mappings := make([]market.ProviderAssetMapping, 0, len(assets))
+	for _, asset := range assets {
+		key := mappingKey(provider, asset.ProviderAssetID)
+		mapping, ok := r.mappings[key]
+		if !ok {
+			mapping = market.ProviderAssetMapping{
+				ProviderID: provider, ProviderAssetID: asset.ProviderAssetID,
+				Status: market.MappingPendingReview, SourceSymbol: asset.Symbol, SourceName: asset.Name,
+			}
+			r.created = append(r.created, mapping)
+			r.mappings[key] = mapping
+		}
+		mappings = append(mappings, mapping)
+	}
+	return mappings, nil
 }
 
 func (r *collectorMappingRepository) CreateProviderMapping(_ context.Context, mapping market.ProviderAssetMapping, _ time.Time) error {

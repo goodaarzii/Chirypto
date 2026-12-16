@@ -26,6 +26,24 @@ SELECT provider_id, provider_asset_id, canonical_asset_id, review_status,
 FROM provider_asset_mappings
 WHERE provider_id = $1 AND provider_asset_id = $2;
 
+-- name: CreatePendingMarketProviderMappings :exec
+INSERT INTO provider_asset_mappings (
+    provider_id, provider_asset_id, canonical_asset_id, review_status,
+    source_symbol, source_name, first_seen_at, last_seen_at, reviewed_at
+)
+SELECT sqlc.arg(provider_id)::text, discovered.provider_asset_id, NULL::uuid, 'pending_review'::text,
+       discovered.source_symbol, discovered.source_name, sqlc.arg(first_seen_at)::timestamptz,
+       sqlc.arg(first_seen_at)::timestamptz, NULL::timestamptz
+FROM jsonb_to_recordset(sqlc.arg(mapping_json)::jsonb) AS discovered(provider_asset_id text, source_symbol text, source_name text)
+ON CONFLICT (provider_id, provider_asset_id) DO NOTHING;
+
+-- name: ListMarketProviderMappings :many
+SELECT provider_id, provider_asset_id, canonical_asset_id, review_status,
+       source_symbol, source_name, first_seen_at, last_seen_at, reviewed_at
+FROM provider_asset_mappings
+WHERE provider_id = $1 AND provider_asset_id = ANY($2::text[])
+ORDER BY provider_asset_id;
+
 -- name: ReviewProviderAssetMapping :execrows
 UPDATE provider_asset_mappings
 SET canonical_asset_id = $3,

@@ -5,17 +5,40 @@ import "sync"
 type RejectionReason string
 
 const (
-	RejectionInvalidMapping  RejectionReason = "invalid_mapping"
-	RejectionInvalidDecimal  RejectionReason = "invalid_decimal"
-	RejectionInvalidCurrency RejectionReason = "invalid_currency"
-	RejectionInvalidTime     RejectionReason = "invalid_time"
-	RejectionFutureTime      RejectionReason = "future_time"
-	RejectionInvalidQuote    RejectionReason = "invalid_quote"
-	RejectionInvalidCandle   RejectionReason = "invalid_candle"
+	RejectionInvalidMapping       RejectionReason = "invalid_mapping"
+	RejectionInvalidDecimal       RejectionReason = "invalid_decimal"
+	RejectionInvalidCurrency      RejectionReason = "invalid_currency"
+	RejectionInvalidTime          RejectionReason = "invalid_time"
+	RejectionFutureTime           RejectionReason = "future_time"
+	RejectionInvalidQuote         RejectionReason = "invalid_quote"
+	RejectionInvalidCandle        RejectionReason = "invalid_candle"
+	RejectionInvalidProviderAsset RejectionReason = "invalid_provider_asset"
 )
 
 type QualityObserver interface {
 	RecordMarketDataRejected(ProviderID, RejectionReason)
+}
+
+type qualityObserverGroup []QualityObserver
+
+// CombineQualityObservers forwards each rejection to all configured observers.
+func CombineQualityObservers(observers ...QualityObserver) QualityObserver {
+	group := make(qualityObserverGroup, 0, len(observers))
+	for _, observer := range observers {
+		if observer != nil {
+			group = append(group, observer)
+		}
+	}
+	if len(group) == 0 {
+		return nil
+	}
+	return group
+}
+
+func (g qualityObserverGroup) RecordMarketDataRejected(provider ProviderID, reason RejectionReason) {
+	for _, observer := range g {
+		observer.RecordMarketDataRejected(provider, reason)
+	}
 }
 
 type QualityCounters struct {

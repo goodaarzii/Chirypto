@@ -14,6 +14,7 @@ type Querier interface {
 	ClaimMarketOutboxEvents(ctx context.Context, arg ClaimMarketOutboxEventsParams) ([]ClaimMarketOutboxEventsRow, error)
 	CreateMarketAsset(ctx context.Context, arg CreateMarketAssetParams) error
 	CreateMarketOutboxEvent(ctx context.Context, arg CreateMarketOutboxEventParams) error
+	CreatePendingMarketProviderMappings(ctx context.Context, arg CreatePendingMarketProviderMappingsParams) error
 	CreateProviderAssetMapping(ctx context.Context, arg CreateProviderAssetMappingParams) error
 	DeleteExpiredMarketCandles(ctx context.Context, arg DeleteExpiredMarketCandlesParams) (int64, error)
 	DeletePublishedMarketOutboxEvents(ctx context.Context, arg DeletePublishedMarketOutboxEventsParams) (int64, error)
@@ -21,6 +22,7 @@ type Querier interface {
 	FindMarketAssetsBySymbol(ctx context.Context, symbol string) ([]Asset, error)
 	FindProviderAssetMapping(ctx context.Context, arg FindProviderAssetMappingParams) (ProviderAssetMapping, error)
 	ListDueMarketCandleBackfills(ctx context.Context, arg ListDueMarketCandleBackfillsParams) ([]ListDueMarketCandleBackfillsRow, error)
+	ListMarketProviderMappings(ctx context.Context, arg ListMarketProviderMappingsParams) ([]ProviderAssetMapping, error)
 	MarkMarketOutboxEventPublished(ctx context.Context, arg MarkMarketOutboxEventPublishedParams) (int64, error)
 	RecordMarketCandleBackfillAttempt(ctx context.Context, arg RecordMarketCandleBackfillAttemptParams) error
 	ReviewProviderAssetMapping(ctx context.Context, arg ReviewProviderAssetMappingParams) (int64, error)

@@ -236,15 +236,16 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 			if err != nil {
 				return fmt.Errorf("initialize market quote ingestor: %w", err)
 			}
-			provider := coinlore.New()
+			qualityCounters := market.NewQualityCounters()
+			qualityObserver := market.CombineQualityObservers(qualityCounters, marketMetrics)
+			provider := coinlore.NewWithQualityObserver(qualityObserver)
 			providerHealth := provider.Health()
 			marketMetrics.RecordProviderHealth(provider.Metadata().ID, string(providerHealth.CircuitState), providerHealth.ConsecutiveFailures)
-			qualityCounters := market.NewQualityCounters()
-			collector, err := ingest.NewCollector(provider, marketOutboxRepository, quoteIngestor, qualityCounters, time.Now, marketMetrics)
+			collector, err := ingest.NewCollector(provider, marketOutboxRepository, quoteIngestor, qualityObserver, time.Now, marketMetrics)
 			if err != nil {
 				return fmt.Errorf("initialize market quote collector: %w", err)
 			}
-			candleCollector, err := ingest.NewCandleCollector(provider, marketOutboxRepository, qualityCounters, time.Now, marketMetrics)
+			candleCollector, err := ingest.NewCandleCollector(provider, marketOutboxRepository, qualityObserver, time.Now, marketMetrics)
 			if err != nil {
 				return fmt.Errorf("initialize market candle collector: %w", err)
 			}

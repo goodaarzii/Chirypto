@@ -5,6 +5,9 @@ import (
 	"time"
 )
 
+// MaxProviderAssetsPerPoll bounds provider catalog work in a single collection.
+const MaxProviderAssetsPerPoll = 20_000
+
 type ProviderMetadata struct {
 	ID          ProviderID `json:"id"`
 	Name        string     `json:"name"`

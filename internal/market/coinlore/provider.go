@@ -35,30 +35,43 @@ const (
 )
 
 type Adapter struct {
-	client    *http.Client
-	budget    quota.Budget
-	clock     func() time.Time
-	retryWait func(context.Context, time.Duration) error
-	jitter    func(time.Duration) time.Duration
-	breaker   circuitBreaker
+	client          *http.Client
+	budget          quota.Budget
+	clock           func() time.Time
+	retryWait       func(context.Context, time.Duration) error
+	jitter          func(time.Duration) time.Duration
+	breaker         circuitBreaker
+	qualityObserver market.QualityObserver
 }
 
 var _ market.Provider = (*Adapter)(nil)
 
 func New() *Adapter {
-	return newAdapter(quota.NewIntervalBudget(minRequestInterval))
+	return NewWithQualityObserver(nil)
+}
+
+// NewWithQualityObserver creates an adapter that reports invalid asset records
+// to the supplied observer.
+func NewWithQualityObserver(observer market.QualityObserver) *Adapter {
+	return newAdapter(quota.NewIntervalBudget(minRequestInterval), observer)
 }
 
 // NewWithBudget creates an adapter using a caller-owned request budget. Adapters
 // share quota only when they receive the same budget instance in this process.
 func NewWithBudget(budget quota.Budget) (*Adapter, error) {
+	return NewWithBudgetAndQualityObserver(budget, nil)
+}
+
+// NewWithBudgetAndQualityObserver creates an adapter with a caller-owned request
+// budget and an optional observer for invalid asset records.
+func NewWithBudgetAndQualityObserver(budget quota.Budget, observer market.QualityObserver) (*Adapter, error) {
 	if budget == nil {
 		return nil, errors.New("CoinLore request budget is required")
 	}
-	return newAdapter(budget), nil
+	return newAdapter(budget, observer), nil
 }
 
-func newAdapter(budget quota.Budget) *Adapter {
+func newAdapter(budget quota.Budget, observer market.QualityObserver) *Adapter {
 	random := rand.New(rand.NewSource(time.Now().UnixNano()))
 	var randomMu sync.Mutex
 	return &Adapter{
@@ -68,9 +81,10 @@ func newAdapter(budget quota.Budget) *Adapter {
 				return http.ErrUseLastResponse
 			},
 		},
-		budget:    budget,
-		clock:     time.Now,
-		retryWait: waitContext,
+		budget:          budget,
+		clock:           time.Now,
+		qualityObserver: observer,
+		retryWait:       waitContext,
 		jitter: func(maxDelay time.Duration) time.Duration {
 			if maxDelay <= 0 {
 				return 0
@@ -118,19 +132,30 @@ func (a *Adapter) FetchAssets(ctx context.Context) ([]market.ProviderAsset, erro
 	seen := make(map[string]struct{}, len(response.Data))
 	for _, item := range response.Data {
 		if !numericID(item.ID) {
-			return nil, errors.New("CoinLore assets response contains an invalid provider ID")
-		}
-		asset := market.ProviderAsset{ProviderAssetID: item.ID, Symbol: item.Symbol, Name: item.Name}
-		if err := asset.Validate(); err != nil {
-			return nil, fmt.Errorf("CoinLore assets response contains an invalid asset: %w", err)
+			a.recordInvalidProviderAsset()
+			continue
 		}
 		if _, exists := seen[item.ID]; exists {
 			return nil, errors.New("CoinLore assets response contains a duplicate provider ID")
 		}
 		seen[item.ID] = struct{}{}
+		asset := market.ProviderAsset{ProviderAssetID: item.ID, Symbol: item.Symbol, Name: item.Name}
+		if err := asset.Validate(); err != nil {
+			a.recordInvalidProviderAsset()
+			continue
+		}
 		assets = append(assets, asset)
 	}
+	if len(assets) == 0 {
+		return nil, errors.New("CoinLore assets response contains no valid provider assets")
+	}
 	return assets, nil
+}
+
+func (a *Adapter) recordInvalidProviderAsset() {
+	if a.qualityObserver != nil {
+		a.qualityObserver.RecordMarketDataRejected(ProviderID, market.RejectionInvalidProviderAsset)
+	}
 }
 
 func (a *Adapter) FetchQuotes(ctx context.Context, providerAssetIDs []string, quoteCurrency string) ([]market.ProviderQuote, error) {

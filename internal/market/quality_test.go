@@ -32,3 +32,16 @@ func TestQualityCountersAreConcurrentAndSnapshotIsIndependent(t *testing.T) {
 		t.Fatalf("mutating snapshot changed counter to %d, want %d", got, want)
 	}
 }
+
+func TestCombineQualityObserversForwardsRejections(t *testing.T) {
+	first := NewQualityCounters()
+	second := NewQualityCounters()
+	observer := CombineQualityObservers(first, nil, second)
+	observer.RecordMarketDataRejected("fixture.v1", RejectionInvalidDecimal)
+
+	for index, counters := range []*QualityCounters{first, second} {
+		if got := counters.Snapshot()[ProviderID("fixture.v1")][RejectionInvalidDecimal]; got != 1 {
+			t.Errorf("observer %d rejection count = %d, want 1", index, got)
+		}
+	}
+}

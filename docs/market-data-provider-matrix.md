@@ -27,6 +27,10 @@ This document records the Phase 6 fixture and live-provider adapter, plus the us
 - For persisted latest quotes, an observation replaces the current quote for the same canonical asset, currency, and provider only when its `event_time` is strictly newer. Equal-time and older observations are treated as duplicates/out-of-order and do not emit another update event; confirm this source policy before enabling broader use.
 - Provider-to-canonical mappings still require explicit review; matching ticker symbols never creates an approved mapping.
 
+## Phase 7 catalog polling
+
+- The CoinLore adapter skips individually invalid asset records and counts them as `invalid_provider_asset`; duplicate valid provider IDs still reject the catalog. Polling is capped at `market.MaxProviderAssetsPerPoll` (20,000 accepted records), and mapping discovery uses transactional batches of 1,000 while preserving existing review decisions.
+
 ## Future use review gate
 
 Before displaying CoinLore data to anyone beyond the confirmed private/local use, review the current provider terms for display, attribution, caching, storage/retention, historical use, and redistribution, and record the result. No API credentials are required or stored by this adapter.

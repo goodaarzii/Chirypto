@@ -25,11 +25,21 @@ func TestMarketDataPrometheusExporterExposesOperationalMetrics(t *testing.T) {
 
 	metrics.ObserveCollection("coinlore.v2", ingest.CollectionQuotes, 1500*time.Millisecond, nil)
 	metrics.RecordPersisted("coinlore.v2", ingest.CollectionQuotes, 2)
-	metrics.RecordMarketDataRejected("coinlore.v2", market.RejectionInvalidDecimal)
+	qualityCounters := market.NewQualityCounters()
+	qualityObserver := market.CombineQualityObservers(qualityCounters, metrics)
+	qualityObserver.RecordMarketDataRejected("coinlore.v2", market.RejectionInvalidDecimal)
+	qualityObserver.RecordMarketDataRejected("coinlore.v2", market.RejectionInvalidProviderAsset)
+	if got := qualityCounters.Snapshot()[market.ProviderID("coinlore.v2")][market.RejectionInvalidDecimal]; got != 1 {
+		t.Fatalf("quality rejection counter = %d, want 1", got)
+	}
+	if got := qualityCounters.Snapshot()[market.ProviderID("coinlore.v2")][market.RejectionInvalidProviderAsset]; got != 1 {
+		t.Fatalf("invalid provider asset counter = %d, want 1", got)
+	}
 	metrics.ObserveOutboxRelay(10*time.Millisecond, 1, nil)
 	metrics.RecordOutboxRetry()
 	metrics.ObserveRetention(ingest.RetentionResult{CandlesDeleted: 3, PublishedOutboxEventsDeleted: 1}, nil)
 	metrics.RecordProviderHealth("coinlore.v2", "open", 3)
+	metrics.RecordProviderHealth("coinlore.v2", "closed", 0)
 
 	request := httptest.NewRequest(http.MethodGet, "/metrics", nil)
 	response := httptest.NewRecorder()
@@ -54,13 +64,47 @@ func TestMarketDataPrometheusExporterExposesOperationalMetrics(t *testing.T) {
 		"market_provider_circuit_state",
 		"outcome=\"success\"",
 		"reason=\"invalid_decimal\"",
+		"reason=\"invalid_provider_asset\"",
 		"provider=\"coinlore.v2\"",
 	} {
 		if !strings.Contains(text, expected) {
 			t.Errorf("metrics output missing %q:\n%s", expected, text)
 		}
 	}
+	for _, sample := range []struct {
+		name   string
+		value  string
+		labels []string
+	}{
+		{name: "market_ingest_quality_rejections_total", value: "1", labels: []string{`provider="coinlore.v2"`, `reason="invalid_decimal"`}},
+		{name: "market_ingest_quality_rejections_total", value: "1", labels: []string{`provider="coinlore.v2"`, `reason="invalid_provider_asset"`}},
+		{name: "market_provider_circuit_state", value: "0", labels: []string{`provider="coinlore.v2"`}},
+		{name: "market_provider_circuit_consecutive_failures", value: "0", labels: []string{`provider="coinlore.v2"`}},
+	} {
+		if !hasMetricSample(text, sample.name, sample.value, sample.labels...) {
+			t.Errorf("metrics output missing %s sample with value %s and labels %v:\n%s", sample.name, sample.value, sample.labels, text)
+		}
+	}
 	if strings.Contains(text, "provider_asset_id") || strings.Contains(text, "event_body") {
 		t.Fatalf("metrics output exposed provider identity or event payload details:\n%s", text)
 	}
+}
+
+func hasMetricSample(metricsText, name, value string, labels ...string) bool {
+	for _, line := range strings.Split(metricsText, "\n") {
+		if !strings.HasPrefix(line, name+"{") || !strings.HasSuffix(line, " "+value) {
+			continue
+		}
+		matchesLabels := true
+		for _, label := range labels {
+			if !strings.Contains(line, label) {
+				matchesLabels = false
+				break
+			}
+		}
+		if matchesLabels {
+			return true
+		}
+	}
+	return false
 }

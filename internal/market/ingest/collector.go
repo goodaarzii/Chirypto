@@ -13,9 +13,8 @@ import (
 )
 
 const (
-	quoteCollectionCurrency  = "USD"
-	quoteCollectionBatch     = 100
-	maxProviderAssetsPerPoll = 10_000
+	quoteCollectionCurrency = "USD"
+	quoteCollectionBatch    = 100
 )
 
 type Collector struct {
@@ -83,11 +82,14 @@ func (c *Collector) Poll(ctx context.Context) (pollErr error) {
 	if err != nil {
 		return fmt.Errorf("fetch market provider assets: %w", err)
 	}
-	if len(assets) == 0 || len(assets) > maxProviderAssetsPerPoll {
+	if len(assets) == 0 || len(assets) > market.MaxProviderAssetsPerPoll {
 		return errors.New("market provider asset count is outside the supported bound")
 	}
 	seen := make(map[string]struct{}, len(assets))
 	for _, asset := range assets {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := asset.Validate(); err != nil {
 			return fmt.Errorf("validate discovered market provider asset: %w", err)
 		}
@@ -97,31 +99,32 @@ func (c *Collector) Poll(ctx context.Context) (pollErr error) {
 		seen[asset.ProviderAssetID] = struct{}{}
 	}
 
+	mappings, err := c.mappings.DiscoverProviderAssets(ctx, c.providerID, assets, c.clock().UTC())
+	if err != nil {
+		return fmt.Errorf("discover market provider mappings: %w", err)
+	}
+	if len(mappings) != len(assets) {
+		return errors.New("market provider mapping discovery returned an incomplete result")
+	}
+	remaining := make(map[string]struct{}, len(seen))
+	for providerAssetID := range seen {
+		remaining[providerAssetID] = struct{}{}
+	}
 	approved := make(map[string]market.ProviderAssetMapping)
-	for _, asset := range assets {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		mapping, err := c.mappings.FindProviderMapping(ctx, c.providerID, asset.ProviderAssetID)
-		if errors.Is(err, market.ErrProviderMappingNotFound) {
-			pending := market.ProviderAssetMapping{
-				ProviderID: c.providerID, ProviderAssetID: asset.ProviderAssetID,
-				Status: market.MappingPendingReview, SourceSymbol: asset.Symbol, SourceName: asset.Name,
-			}
-			if err := c.mappings.CreateProviderMapping(ctx, pending, c.clock().UTC()); err != nil {
-				return fmt.Errorf("record pending market provider mapping: %w", err)
-			}
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("find market provider mapping: %w", err)
-		}
-		if err := mapping.Validate(); err != nil || mapping.ProviderID != c.providerID || mapping.ProviderAssetID != asset.ProviderAssetID {
+	for _, mapping := range mappings {
+		if err := mapping.Validate(); err != nil || mapping.ProviderID != c.providerID {
 			return errors.New("market provider mapping does not match the discovered provider identity")
 		}
-		if mapping.Status == market.MappingApproved {
-			approved[asset.ProviderAssetID] = mapping
+		if _, ok := remaining[mapping.ProviderAssetID]; !ok {
+			return errors.New("market provider mapping discovery returned an unexpected or duplicate identity")
 		}
+		delete(remaining, mapping.ProviderAssetID)
+		if mapping.Status == market.MappingApproved {
+			approved[mapping.ProviderAssetID] = mapping
+		}
+	}
+	if len(remaining) != 0 {
+		return errors.New("market provider mapping discovery omitted an identity")
 	}
 	if len(approved) == 0 {
 		return nil

@@ -44,6 +44,12 @@ func TestMarketCatalogPersistsDistinctAssetsAndMappingReview(t *testing.T) {
 	firstID := uuid.New()
 	secondID := uuid.New()
 	providerAssetID := fmt.Sprintf("market-test-%s", uuid.NewString())
+	discoveryPrefix := fmt.Sprintf("market-discovery-%s-", uuid.NewString())
+	discoveryProviderAssetIDs := make([]string, 1001)
+	for index := range discoveryProviderAssetIDs {
+		discoveryProviderAssetIDs[index] = fmt.Sprintf("%s%04d", discoveryPrefix, index)
+	}
+	cleanupProviderAssetIDs := append([]string{providerAssetID}, discoveryProviderAssetIDs...)
 	firstSeenAt := time.Now().UTC().Truncate(time.Microsecond)
 	reviewedAt := firstSeenAt.Add(time.Second)
 	firstAsset := market.Asset{ID: firstID, Symbol: "TST", Name: "First Test Asset", AssetType: market.AssetTypeCrypto}
@@ -51,7 +57,7 @@ func TestMarketCatalogPersistsDistinctAssetsAndMappingReview(t *testing.T) {
 	t.Cleanup(func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cleanupCancel()
-		if _, err := pool.Exec(cleanupCtx, `DELETE FROM provider_asset_mappings WHERE provider_id = 'integration.test' AND provider_asset_id = $1`, providerAssetID); err != nil {
+		if _, err := pool.Exec(cleanupCtx, `DELETE FROM provider_asset_mappings WHERE provider_id = 'integration.test' AND provider_asset_id = ANY($1::text[])`, cleanupProviderAssetIDs); err != nil {
 			t.Errorf("delete integration provider mapping: %v", err)
 		}
 		if _, err := pool.Exec(cleanupCtx, `DELETE FROM assets WHERE id = ANY($1::uuid[])`, []uuid.UUID{firstID, secondID}); err != nil {
@@ -81,6 +87,38 @@ func TestMarketCatalogPersistsDistinctAssetsAndMappingReview(t *testing.T) {
 	stored, err := repository.FindProviderMapping(ctx, pending.ProviderID, providerAssetID)
 	if err != nil || stored.Status != market.MappingApproved || stored.AssetID == nil || *stored.AssetID != firstID || stored.SourceSymbol != "tst" {
 		t.Fatalf("reviewed mapping = %+v, error = %v", stored, err)
+	}
+
+	discoveredAssets := make([]market.ProviderAsset, 0, len(discoveryProviderAssetIDs)+1)
+	discoveredAssets = append(discoveredAssets, market.ProviderAsset{
+		ProviderAssetID: providerAssetID, Symbol: "UPDATED", Name: "Changed Source Label",
+	})
+	for index, discoveredProviderAssetID := range discoveryProviderAssetIDs {
+		discoveredAssets = append(discoveredAssets, market.ProviderAsset{
+			ProviderAssetID: discoveredProviderAssetID,
+			Symbol:          "DSC",
+			Name:            fmt.Sprintf("Discovered Asset %04d", index),
+		})
+	}
+	discoveredMappings, err := repository.DiscoverProviderAssets(ctx, pending.ProviderID, discoveredAssets, reviewedAt.Add(time.Second))
+	if err != nil || len(discoveredMappings) != len(discoveredAssets) {
+		t.Fatalf("bulk provider mapping discovery returned %d mappings, error %v; want %d", len(discoveredMappings), err, len(discoveredAssets))
+	}
+	byProviderAssetID := make(map[string]market.ProviderAssetMapping, len(discoveredMappings))
+	for _, mapping := range discoveredMappings {
+		byProviderAssetID[mapping.ProviderAssetID] = mapping
+	}
+	approvedAfterDiscovery := byProviderAssetID[providerAssetID]
+	if approvedAfterDiscovery.Status != market.MappingApproved || approvedAfterDiscovery.AssetID == nil || *approvedAfterDiscovery.AssetID != firstID || approvedAfterDiscovery.SourceSymbol != "tst" {
+		t.Fatalf("bulk discovery changed reviewed mapping: %+v", approvedAfterDiscovery)
+	}
+	newlyDiscovered := byProviderAssetID[discoveryProviderAssetIDs[0]]
+	if newlyDiscovered.Status != market.MappingPendingReview || newlyDiscovered.AssetID != nil || newlyDiscovered.ReviewedAt != nil {
+		t.Fatalf("newly discovered provider mapping was not pending review: %+v", newlyDiscovered)
+	}
+	repeatedMappings, err := repository.DiscoverProviderAssets(ctx, pending.ProviderID, discoveredAssets, reviewedAt.Add(2*time.Second))
+	if err != nil || len(repeatedMappings) != len(discoveredAssets) {
+		t.Fatalf("repeated bulk discovery returned %d mappings, error %v; want %d", len(repeatedMappings), err, len(discoveredAssets))
 	}
 	if _, err := repository.FindAsset(ctx, uuid.New()); !errors.Is(err, market.ErrAssetNotFound) {
 		t.Fatalf("missing asset error = %v, want ErrAssetNotFound", err)

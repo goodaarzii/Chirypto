@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/goodaarzii/Chirypto/internal/market"
 	"github.com/goodaarzii/Chirypto/internal/market/quota"
 )
 
@@ -79,6 +80,25 @@ func TestFetchAssetsPreservesProviderIDsAndDuplicateSymbols(t *testing.T) {
 	}
 	if assets[0].Symbol != assets[1].Symbol {
 		t.Fatalf("duplicate provider symbols were unexpectedly changed: %+v", assets)
+	}
+}
+
+func TestFetchAssetsSkipsIndividuallyInvalidProviderAssets(t *testing.T) {
+	qualityCounters := market.NewQualityCounters()
+	adapter := NewWithQualityObserver(qualityCounters)
+	adapter.client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return jsonResponse(http.StatusOK, `{"data":[{"id":"90","symbol":"BTC","name":"Bitcoin"},{"id":"91","symbol":"BAD/SYMBOL","name":"Invalid Symbol"},{"id":"not-numeric","symbol":"BADID","name":"Invalid ID"},{"id":"92","symbol":"NONAME","name":""}]}`), nil
+	})
+
+	assets, err := adapter.FetchAssets(context.Background())
+	if err != nil {
+		t.Fatalf("fetch assets with invalid individual records: %v", err)
+	}
+	if len(assets) != 1 || assets[0].ProviderAssetID != "90" {
+		t.Fatalf("assets = %+v, want only valid provider asset 90", assets)
+	}
+	if got := qualityCounters.Snapshot()[ProviderID][market.RejectionInvalidProviderAsset]; got != 3 {
+		t.Fatalf("invalid provider asset rejections = %d, want 3", got)
 	}
 }
 
