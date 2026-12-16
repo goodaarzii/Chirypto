@@ -11,6 +11,37 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const deleteExpiredMarketCandles = `-- name: DeleteExpiredMarketCandles :execrows
+WITH expired AS MATERIALIZED (
+    SELECT candle.provider_id, candle.provider_asset_id, candle.quote_currency, candle.interval, candle.open_time
+    FROM market_candles AS candle
+    WHERE candle.open_time < $1
+    ORDER BY candle.open_time
+    LIMIT $2
+    FOR UPDATE SKIP LOCKED
+)
+DELETE FROM market_candles AS candle
+USING expired
+WHERE candle.provider_id = expired.provider_id
+  AND candle.provider_asset_id = expired.provider_asset_id
+  AND candle.quote_currency = expired.quote_currency
+  AND candle.interval = expired.interval
+  AND candle.open_time = expired.open_time
+`
+
+type DeleteExpiredMarketCandlesParams struct {
+	Cutoff    pgtype.Timestamptz `json:"cutoff"`
+	BatchSize int32              `json:"batch_size"`
+}
+
+func (q *Queries) DeleteExpiredMarketCandles(ctx context.Context, arg DeleteExpiredMarketCandlesParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteExpiredMarketCandles, arg.Cutoff, arg.BatchSize)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const listDueMarketCandleBackfills = `-- name: ListDueMarketCandleBackfills :many
 WITH candidates AS MATERIALIZED (
     SELECT m.provider_id, m.provider_asset_id, m.canonical_asset_id,

@@ -102,3 +102,20 @@ SET covered_through = COALESCE(
     ),
     last_attempt_at = EXCLUDED.last_attempt_at,
     next_attempt_at = EXCLUDED.next_attempt_at;
+
+-- name: DeleteExpiredMarketCandles :execrows
+WITH expired AS MATERIALIZED (
+    SELECT candle.provider_id, candle.provider_asset_id, candle.quote_currency, candle.interval, candle.open_time
+    FROM market_candles AS candle
+    WHERE candle.open_time < sqlc.arg(cutoff)
+    ORDER BY candle.open_time
+    LIMIT sqlc.arg(batch_size)
+    FOR UPDATE SKIP LOCKED
+)
+DELETE FROM market_candles AS candle
+USING expired
+WHERE candle.provider_id = expired.provider_id
+  AND candle.provider_asset_id = expired.provider_asset_id
+  AND candle.quote_currency = expired.quote_currency
+  AND candle.interval = expired.interval
+  AND candle.open_time = expired.open_time;

@@ -58,3 +58,17 @@ SET next_attempt_at = sqlc.arg(next_attempt_at),
 WHERE id = sqlc.arg(id)
   AND lease_token = sqlc.arg(lease_token)
   AND published_at IS NULL;
+
+-- name: DeletePublishedMarketOutboxEvents :execrows
+WITH expired AS MATERIALIZED (
+    SELECT event.id
+    FROM market_outbox_events AS event
+    WHERE event.published_at IS NOT NULL
+      AND event.published_at < sqlc.arg(cutoff)
+    ORDER BY event.published_at
+    LIMIT sqlc.arg(batch_size)
+    FOR UPDATE SKIP LOCKED
+)
+DELETE FROM market_outbox_events AS event
+USING expired
+WHERE event.id = expired.id;

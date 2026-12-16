@@ -182,6 +182,22 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 		servers = append(servers, func(serverCtx context.Context) error {
 			return grpcserver.Run(serverCtx, cfg.GRPCAddress, grpc, logger)
 		})
+		if marketOutboxRepository != nil {
+			retentionJob, err := ingest.NewRetentionJob(marketOutboxRepository, ingest.DefaultRetentionPolicy(), time.Now)
+			if err != nil {
+				return fmt.Errorf("initialize market data retention job: %w", err)
+			}
+			servers = append(servers, func(retentionCtx context.Context) error {
+				return retentionJob.Run(retentionCtx, func(result ingest.RetentionResult) {
+					logger.InfoContext(retentionCtx, "market data retention pass completed",
+						"candles_deleted", result.CandlesDeleted,
+						"published_outbox_events_deleted", result.PublishedOutboxEventsDeleted,
+					)
+				}, func(err error) {
+					logger.ErrorContext(retentionCtx, "market data retention pass failed", "error", err)
+				})
+			})
+		}
 		if marketOutboxRepository != nil && natsClient != nil {
 			relay, err := ingest.NewOutboxRelay(marketOutboxRepository, natsClient, ingest.DefaultOutboxRelayConfig(), func(err error) {
 				logger.ErrorContext(ctx, "market quote outbox relay iteration failed", "error", err)

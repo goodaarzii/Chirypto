@@ -101,6 +101,34 @@ func (q *Queries) CreateMarketOutboxEvent(ctx context.Context, arg CreateMarketO
 	return err
 }
 
+const deletePublishedMarketOutboxEvents = `-- name: DeletePublishedMarketOutboxEvents :execrows
+WITH expired AS MATERIALIZED (
+    SELECT event.id
+    FROM market_outbox_events AS event
+    WHERE event.published_at IS NOT NULL
+      AND event.published_at < $1
+    ORDER BY event.published_at
+    LIMIT $2
+    FOR UPDATE SKIP LOCKED
+)
+DELETE FROM market_outbox_events AS event
+USING expired
+WHERE event.id = expired.id
+`
+
+type DeletePublishedMarketOutboxEventsParams struct {
+	Cutoff    pgtype.Timestamptz `json:"cutoff"`
+	BatchSize int32              `json:"batch_size"`
+}
+
+func (q *Queries) DeletePublishedMarketOutboxEvents(ctx context.Context, arg DeletePublishedMarketOutboxEventsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deletePublishedMarketOutboxEvents, arg.Cutoff, arg.BatchSize)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const markMarketOutboxEventPublished = `-- name: MarkMarketOutboxEventPublished :execrows
 UPDATE market_outbox_events
 SET published_at = $1,

@@ -15,6 +15,8 @@ type Querier interface {
 	CreateMarketAsset(ctx context.Context, arg CreateMarketAssetParams) error
 	CreateMarketOutboxEvent(ctx context.Context, arg CreateMarketOutboxEventParams) error
 	CreateProviderAssetMapping(ctx context.Context, arg CreateProviderAssetMappingParams) error
+	DeleteExpiredMarketCandles(ctx context.Context, arg DeleteExpiredMarketCandlesParams) (int64, error)
+	DeletePublishedMarketOutboxEvents(ctx context.Context, arg DeletePublishedMarketOutboxEventsParams) (int64, error)
 	FindMarketAssetByID(ctx context.Context, id pgtype.UUID) (Asset, error)
 	FindMarketAssetsBySymbol(ctx context.Context, symbol string) ([]Asset, error)
 	FindProviderAssetMapping(ctx context.Context, arg FindProviderAssetMappingParams) (ProviderAssetMapping, error)

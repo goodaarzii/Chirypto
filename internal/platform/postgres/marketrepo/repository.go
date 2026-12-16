@@ -440,6 +440,38 @@ func (r *Repository) ReviewProviderMapping(ctx context.Context, provider market.
 	return nil
 }
 
+func (r *Repository) DeleteExpiredMarketCandles(ctx context.Context, cutoff time.Time, limit int) (int64, error) {
+	if r == nil || r.queries == nil {
+		return 0, errors.New("market repository is not initialized")
+	}
+	if ctx == nil || cutoff.IsZero() || limit <= 0 || limit > 1000 {
+		return 0, errors.New("market candle retention request is invalid")
+	}
+	deleted, err := r.queries.DeleteExpiredMarketCandles(ctx, marketdbgen.DeleteExpiredMarketCandlesParams{
+		Cutoff: timestampValue(cutoff), BatchSize: int32(limit),
+	})
+	if err != nil {
+		return 0, fmt.Errorf("delete expired market candles: %w", err)
+	}
+	return deleted, nil
+}
+
+func (r *Repository) DeletePublishedMarketOutboxEvents(ctx context.Context, cutoff time.Time, limit int) (int64, error) {
+	if r == nil || r.queries == nil {
+		return 0, errors.New("market repository is not initialized")
+	}
+	if ctx == nil || cutoff.IsZero() || limit <= 0 || limit > 1000 {
+		return 0, errors.New("market outbox retention request is invalid")
+	}
+	deleted, err := r.queries.DeletePublishedMarketOutboxEvents(ctx, marketdbgen.DeletePublishedMarketOutboxEventsParams{
+		Cutoff: timestampValue(cutoff), BatchSize: int32(limit),
+	})
+	if err != nil {
+		return 0, fmt.Errorf("delete published market outbox events: %w", err)
+	}
+	return deleted, nil
+}
+
 func mappingFromDB(row marketdbgen.ProviderAssetMapping) (market.ProviderAssetMapping, error) {
 	mapping := market.ProviderAssetMapping{
 		ProviderID: market.ProviderID(row.ProviderID), ProviderAssetID: row.ProviderAssetID,
@@ -482,4 +514,5 @@ var (
 	_ market.ProviderMappingRepository = (*Repository)(nil)
 	_ ingest.QuoteStore                = (*Repository)(nil)
 	_ ingest.QuoteOutboxStore          = (*Repository)(nil)
+	_ ingest.RetentionStore            = (*Repository)(nil)
 )
