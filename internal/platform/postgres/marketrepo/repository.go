@@ -77,6 +77,77 @@ func (r *Repository) PersistLatestQuote(ctx context.Context, quote market.Quote,
 	return true, nil
 }
 
+func (r *Repository) ClaimPendingQuoteEvents(ctx context.Context, claimID uuid.UUID, now, leaseUntil time.Time, limit int) ([]ingest.ClaimedQuoteEvent, error) {
+	if r == nil || r.queries == nil {
+		return nil, errors.New("market repository is not initialized")
+	}
+	if ctx == nil || claimID == uuid.Nil || now.IsZero() || !leaseUntil.After(now) || limit <= 0 || limit > 100 {
+		return nil, errors.New("market quote outbox claim is invalid")
+	}
+	rows, err := r.queries.ClaimMarketOutboxEvents(ctx, marketdbgen.ClaimMarketOutboxEventsParams{
+		LeaseToken: uuidValue(claimID), LeaseExpiresAt: timestampValue(leaseUntil),
+		Now: timestampValue(now), BatchSize: int32(limit),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("claim pending market quote events: %w", err)
+	}
+	events := make([]ingest.ClaimedQuoteEvent, 0, len(rows))
+	for _, row := range rows {
+		eventID, err := uuidFromDB(row.ID)
+		if err != nil {
+			return nil, fmt.Errorf("decode claimed market quote event ID: %w", err)
+		}
+		if !row.OccurredAt.Valid {
+			return nil, errors.New("claimed market quote event occurrence time is null")
+		}
+		events = append(events, ingest.ClaimedQuoteEvent{
+			Event: ingest.QuoteEvent{
+				ID: eventID, EventType: row.EventType, OccurredAt: row.OccurredAt.Time.UTC(), Body: append([]byte(nil), row.EventBody...),
+			},
+			Attempts: row.Attempts,
+		})
+	}
+	return events, nil
+}
+
+func (r *Repository) MarkQuoteEventPublished(ctx context.Context, eventID, claimID uuid.UUID, publishedAt time.Time) error {
+	if r == nil || r.queries == nil {
+		return errors.New("market repository is not initialized")
+	}
+	if ctx == nil || eventID == uuid.Nil || claimID == uuid.Nil || publishedAt.IsZero() {
+		return errors.New("market quote published acknowledgement is invalid")
+	}
+	rowsAffected, err := r.queries.MarkMarketOutboxEventPublished(ctx, marketdbgen.MarkMarketOutboxEventPublishedParams{
+		PublishedAt: timestampValue(publishedAt), ID: uuidValue(eventID), LeaseToken: uuidValue(claimID),
+	})
+	if err != nil {
+		return fmt.Errorf("mark market quote event published: %w", err)
+	}
+	if rowsAffected != 1 {
+		return errors.New("market quote outbox claim lease was lost")
+	}
+	return nil
+}
+
+func (r *Repository) ScheduleQuoteEventRetry(ctx context.Context, eventID, claimID uuid.UUID, nextAttemptAt time.Time) error {
+	if r == nil || r.queries == nil {
+		return errors.New("market repository is not initialized")
+	}
+	if ctx == nil || eventID == uuid.Nil || claimID == uuid.Nil || nextAttemptAt.IsZero() {
+		return errors.New("market quote retry schedule is invalid")
+	}
+	rowsAffected, err := r.queries.ScheduleMarketOutboxEventRetry(ctx, marketdbgen.ScheduleMarketOutboxEventRetryParams{
+		NextAttemptAt: timestampValue(nextAttemptAt), ID: uuidValue(eventID), LeaseToken: uuidValue(claimID),
+	})
+	if err != nil {
+		return fmt.Errorf("schedule market quote event retry: %w", err)
+	}
+	if rowsAffected != 1 {
+		return errors.New("market quote outbox claim lease was lost")
+	}
+	return nil
+}
+
 func (r *Repository) CreateAsset(ctx context.Context, asset market.Asset, createdAt time.Time) error {
 	if err := asset.Validate(); err != nil {
 		return fmt.Errorf("validate market asset: %w", err)
@@ -249,4 +320,5 @@ var (
 	_ market.AssetRepository           = (*Repository)(nil)
 	_ market.ProviderMappingRepository = (*Repository)(nil)
 	_ ingest.QuoteStore                = (*Repository)(nil)
+	_ ingest.QuoteOutboxStore          = (*Repository)(nil)
 )

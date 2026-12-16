@@ -11,6 +11,7 @@ import (
 
 	appidentity "github.com/goodaarzii/Chirypto/internal/app/identity"
 	"github.com/goodaarzii/Chirypto/internal/app/identity/password"
+	"github.com/goodaarzii/Chirypto/internal/market/ingest"
 	"github.com/goodaarzii/Chirypto/internal/platform/authjwt"
 	"github.com/goodaarzii/Chirypto/internal/platform/config"
 	"github.com/goodaarzii/Chirypto/internal/platform/grpcserver"
@@ -21,6 +22,7 @@ import (
 	"github.com/goodaarzii/Chirypto/internal/platform/messaging"
 	"github.com/goodaarzii/Chirypto/internal/platform/postgres"
 	"github.com/goodaarzii/Chirypto/internal/platform/postgres/identityrepo"
+	"github.com/goodaarzii/Chirypto/internal/platform/postgres/marketrepo"
 	"github.com/goodaarzii/Chirypto/internal/platform/rediscache"
 	"github.com/goodaarzii/Chirypto/internal/platform/refreshtoken"
 	"github.com/goodaarzii/Chirypto/internal/platform/telemetry"
@@ -50,6 +52,8 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 	checks := make([]health.Check, 0, 3)
 	closers := make([]func() error, 0, 3)
 	var identityRepository appidentity.Repository
+	var marketOutboxRepository *marketrepo.Repository
+	var natsClient *messaging.Client
 	var rateLimiter httpapi.RateLimiter
 	defer func() {
 		for i := len(closers) - 1; i >= 0; i-- {
@@ -75,6 +79,12 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 				return fmt.Errorf("initialize identity repository: %w", err)
 			}
 		}
+		if service == config.MarketData {
+			marketOutboxRepository, err = marketrepo.New(pool)
+			if err != nil {
+				return fmt.Errorf("initialize market data repository: %w", err)
+			}
+		}
 	} else if service != config.Realtime {
 		checks = append(checks, unconfiguredDependencyCheck("postgresql"))
 	}
@@ -96,6 +106,7 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 		if err != nil {
 			return fmt.Errorf("initialize NATS dependency: %w", err)
 		}
+		natsClient = client
 		closers = append(closers, client.Close)
 		checks = append(checks, health.Check{Name: "nats", Run: client.Check})
 	} else {
@@ -161,6 +172,15 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 		servers = append(servers, func(serverCtx context.Context) error {
 			return grpcserver.Run(serverCtx, cfg.GRPCAddress, grpc, logger)
 		})
+		if marketOutboxRepository != nil && natsClient != nil {
+			relay, err := ingest.NewOutboxRelay(marketOutboxRepository, natsClient, ingest.DefaultOutboxRelayConfig(), func(err error) {
+				logger.ErrorContext(ctx, "market quote outbox relay iteration failed", "error", err)
+			})
+			if err != nil {
+				return fmt.Errorf("initialize market quote outbox relay: %w", err)
+			}
+			servers = append(servers, relay.Run)
+		}
 	}
 	return serveConcurrently(ctx, servers)
 }

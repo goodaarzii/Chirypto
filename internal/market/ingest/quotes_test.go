@@ -58,6 +58,30 @@ func TestQuoteIngestorPersistsVersionedEnvelope(t *testing.T) {
 	}
 }
 
+func TestQuoteIngestorNormalizesTimestampsToDatabasePrecision(t *testing.T) {
+	store := &quoteStoreStub{accepted: true}
+	ingestor, err := NewQuoteIngestor(store)
+	if err != nil {
+		t.Fatalf("create quote ingestor: %v", err)
+	}
+	quote := validQuote()
+	quote.EventTime = quote.EventTime.Add(123 * time.Nanosecond)
+	quote.ReceivedAt = quote.ReceivedAt.Add(456 * time.Nanosecond)
+	quote.ProcessedAt = quote.ProcessedAt.Add(789 * time.Nanosecond)
+
+	if accepted, err := ingestor.PersistNormalizedQuote(context.Background(), quote, "poll-run"); err != nil || !accepted {
+		t.Fatalf("persist normalized quote: accepted = %v, error = %v", accepted, err)
+	}
+	if store.quote.EventTime.Nanosecond()%int(time.Microsecond) != 0 ||
+		store.quote.ReceivedAt.Nanosecond()%int(time.Microsecond) != 0 ||
+		store.quote.ProcessedAt.Nanosecond()%int(time.Microsecond) != 0 {
+		t.Fatalf("persisted quote timestamps were not normalized to microseconds: %+v", store.quote)
+	}
+	if err := store.event.ValidateForQuote(store.quote); err != nil {
+		t.Fatalf("validate event after timestamp normalization: %v", err)
+	}
+}
+
 func TestQuoteIngestorRejectsInvalidInputBeforePersistence(t *testing.T) {
 	store := &quoteStoreStub{accepted: true}
 	ingestor, err := NewQuoteIngestor(store)

@@ -214,3 +214,98 @@ func TestMarketQuotePersistenceOrdersSnapshotsAndWritesOutboxAtomically(t *testi
 		t.Fatalf("failed outbox insert was not rolled back: price = %s, event time = %s, events = %d", price, eventTime, countEvents())
 	}
 }
+
+func TestMarketOutboxLeaseRetryAndAcknowledgement(t *testing.T) {
+	connectionURL := os.Getenv("CHIRYPTO_TEST_MARKET_DATABASE_URL")
+	if connectionURL == "" {
+		t.Skip("set CHIRYPTO_TEST_MARKET_DATABASE_URL to a disposable migrated market_db to run PostgreSQL integration tests")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, connectionURL)
+	if err != nil {
+		t.Fatalf("connect to integration database: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	if err := pool.Ping(ctx); err != nil {
+		t.Fatalf("ping integration database: %v", err)
+	}
+	var schemaReady bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'market_outbox_events' AND column_name = 'lease_token')`).Scan(&schemaReady); err != nil {
+		t.Fatalf("check market outbox lease schema: %v", err)
+	}
+	if !schemaReady {
+		t.Fatal("market outbox lease schema is missing; apply all market_db Goose migrations before running this test")
+	}
+	repository, err := New(pool)
+	if err != nil {
+		t.Fatalf("create market repository: %v", err)
+	}
+	assetID := uuid.New()
+	baseTime := time.Now().UTC().Truncate(time.Microsecond)
+	if err := repository.CreateAsset(ctx, market.Asset{
+		ID: assetID, Symbol: "LSE", Name: "Outbox Lease Test", AssetType: market.AssetTypeCrypto,
+	}, baseTime); err != nil {
+		t.Fatalf("create market asset: %v", err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanupCancel()
+		if _, err := pool.Exec(cleanupCtx, `DELETE FROM market_outbox_events WHERE event_body -> 'payload' ->> 'asset_id' = $1`, assetID.String()); err != nil {
+			t.Errorf("delete market quote outbox events: %v", err)
+		}
+		if _, err := pool.Exec(cleanupCtx, `DELETE FROM latest_quotes WHERE asset_id = $1`, assetID); err != nil {
+			t.Errorf("delete latest market quote: %v", err)
+		}
+		if _, err := pool.Exec(cleanupCtx, `DELETE FROM assets WHERE id = $1`, assetID); err != nil {
+			t.Errorf("delete market test asset: %v", err)
+		}
+	})
+	quote := market.Quote{
+		AssetID: assetID, QuoteCurrency: "USD", Price: "23.4500", ProviderID: "integration.lease",
+		EventTime: baseTime, ReceivedAt: baseTime.Add(time.Second), ProcessedAt: baseTime.Add(2 * time.Second), Freshness: market.FreshnessFresh,
+	}
+	event, err := ingest.NewQuoteUpdatedEvent(uuid.New(), quote, "lease-integration")
+	if err != nil {
+		t.Fatalf("create quote event: %v", err)
+	}
+	if accepted, err := repository.PersistLatestQuote(ctx, quote, event); err != nil || !accepted {
+		t.Fatalf("persist quote event: accepted = %v, error = %v", accepted, err)
+	}
+
+	claimTime := baseTime.Add(3 * time.Second)
+	firstClaimID := uuid.New()
+	firstClaim, err := repository.ClaimPendingQuoteEvents(ctx, firstClaimID, claimTime, claimTime.Add(time.Minute), 1)
+	if err != nil || len(firstClaim) != 1 || firstClaim[0].Attempts != 1 || firstClaim[0].Event.ID != event.ID {
+		t.Fatalf("first outbox claim: events = %+v, error = %v", firstClaim, err)
+	}
+	secondClaim, err := repository.ClaimPendingQuoteEvents(ctx, uuid.New(), claimTime.Add(time.Second), claimTime.Add(time.Minute), 1)
+	if err != nil || len(secondClaim) != 0 {
+		t.Fatalf("active outbox lease was claimed twice: events = %+v, error = %v", secondClaim, err)
+	}
+
+	retryAt := claimTime.Add(30 * time.Second)
+	if err := repository.ScheduleQuoteEventRetry(ctx, event.ID, firstClaimID, retryAt); err != nil {
+		t.Fatalf("schedule outbox retry: %v", err)
+	}
+	tooEarly, err := repository.ClaimPendingQuoteEvents(ctx, uuid.New(), retryAt.Add(-time.Second), retryAt.Add(time.Minute), 1)
+	if err != nil || len(tooEarly) != 0 {
+		t.Fatalf("outbox event was claimed before retry time: events = %+v, error = %v", tooEarly, err)
+	}
+
+	secondClaimID := uuid.New()
+	reclaimed, err := repository.ClaimPendingQuoteEvents(ctx, secondClaimID, retryAt, retryAt.Add(time.Minute), 1)
+	if err != nil || len(reclaimed) != 1 || reclaimed[0].Attempts != 2 {
+		t.Fatalf("retry outbox claim: events = %+v, error = %v", reclaimed, err)
+	}
+	if err := repository.MarkQuoteEventPublished(ctx, event.ID, firstClaimID, retryAt); err == nil {
+		t.Fatal("stale outbox claim unexpectedly acknowledged the event")
+	}
+	if err := repository.MarkQuoteEventPublished(ctx, event.ID, secondClaimID, retryAt); err != nil {
+		t.Fatalf("acknowledge reclaimed outbox event: %v", err)
+	}
+	claimedAfterPublish, err := repository.ClaimPendingQuoteEvents(ctx, uuid.New(), retryAt.Add(time.Second), retryAt.Add(time.Minute), 1)
+	if err != nil || len(claimedAfterPublish) != 0 {
+		t.Fatalf("published outbox event was claimed again: events = %+v, error = %v", claimedAfterPublish, err)
+	}
+}

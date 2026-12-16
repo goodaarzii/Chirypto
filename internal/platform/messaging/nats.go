@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
 )
 
@@ -54,6 +55,40 @@ func (c *Client) Check(ctx context.Context) error {
 	}
 	if err := c.connection.FlushWithContext(ctx); err != nil {
 		return errors.New("NATS dependency is unavailable")
+	}
+	return nil
+}
+
+func (c *Client) Publish(ctx context.Context, subject, messageID string, body []byte) error {
+	if ctx == nil {
+		return errors.New("NATS publish context is required")
+	}
+	if subject != "market.quote.updated.v1" {
+		return errors.New("NATS publish subject is unsupported")
+	}
+	id, err := uuid.Parse(messageID)
+	if err != nil || id.String() != messageID {
+		return errors.New("NATS publish message ID must be a canonical UUID")
+	}
+	if len(body) == 0 || len(body) > 64*1024 {
+		return errors.New("NATS publish message body size is invalid")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c == nil || c.connection == nil {
+		return errors.New("NATS client is not initialized")
+	}
+	jetStream, err := c.connection.JetStream()
+	if err != nil {
+		return errors.New("NATS JetStream is unavailable")
+	}
+	_, err = jetStream.PublishMsg(&nats.Msg{Subject: subject, Data: body}, nats.Context(ctx), nats.MsgId(id.String()))
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errors.New("NATS JetStream publish failed")
 	}
 	return nil
 }

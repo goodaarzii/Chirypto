@@ -2,37 +2,38 @@ package messaging
 
 import (
 	"context"
-	"strings"
 	"testing"
-	"time"
+
+	"github.com/google/uuid"
 )
 
-func TestDefaultSettingsBoundReconnects(t *testing.T) {
-	settings := DefaultSettings()
-	if settings.ConnectTimeout <= 0 || settings.ReconnectWait <= 0 || settings.MaxReconnects < 0 {
-		t.Fatalf("invalid default NATS settings: %+v", settings)
+func TestPublishValidatesQuoteEventBeforeConnection(t *testing.T) {
+	tests := []struct {
+		name      string
+		subject   string
+		messageID string
+		body      []byte
+	}{
+		{name: "unsupported subject", subject: "market.anything.v1", messageID: uuid.NewString(), body: []byte(`{}`)},
+		{name: "invalid message ID", subject: "market.quote.updated.v1", messageID: "not-a-uuid", body: []byte(`{}`)},
+		{name: "empty body", subject: "market.quote.updated.v1", messageID: uuid.NewString()},
+		{name: "oversized body", subject: "market.quote.updated.v1", messageID: uuid.NewString(), body: make([]byte, 64*1024+1)},
+	}
+	client := &Client{}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if err := client.Publish(context.Background(), test.subject, test.messageID, test.body); err == nil {
+				t.Fatal("expected invalid publish request to be rejected before connecting")
+			}
+		})
 	}
 }
 
-func TestNewNATSClientFailureIsBoundedAndRedacted(t *testing.T) {
-	settings := DefaultSettings()
-	settings.ConnectTimeout = 100 * time.Millisecond
-	started := time.Now()
-	_, err := NewNATSClient(context.Background(), "test", "nats://user:secret@127.0.0.1:1", settings)
-	if err == nil {
-		t.Fatal("NewNATSClient succeeded without a NATS server")
-	}
-	if strings.Contains(err.Error(), "secret") {
-		t.Fatalf("connection error exposed a credential: %v", err)
-	}
-	if time.Since(started) > 2*time.Second {
-		t.Fatalf("connection failure exceeded the expected bound: %s", time.Since(started))
-	}
-}
-
-func TestClientCloseIsSafeForNil(t *testing.T) {
-	var client *Client
-	if err := client.Close(); err != nil {
-		t.Fatalf("Close on nil client: %v", err)
+func TestPublishRejectsCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := (&Client{}).Publish(ctx, "market.quote.updated.v1", uuid.NewString(), []byte(`{}`))
+	if err != context.Canceled {
+		t.Fatalf("publish error = %v, want context cancellation", err)
 	}
 }

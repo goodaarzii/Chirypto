@@ -30,6 +30,9 @@ func (e QuoteEvent) Validate() error {
 	if e.ID == uuid.Nil || e.EventType != QuoteUpdatedEventType || e.OccurredAt.IsZero() {
 		return errors.New("market quote outbox event is invalid")
 	}
+	if len(e.Body) == 0 || len(e.Body) > maxQuoteEventBodyBytes {
+		return errors.New("market quote outbox event body size is invalid")
+	}
 	envelope, err := e.decode()
 	if err != nil {
 		return err
@@ -102,6 +105,7 @@ func (i *QuoteIngestor) PersistNormalizedQuote(ctx context.Context, quote market
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
+	quote = normalizeQuoteTimestamps(quote)
 	if err := quote.Validate(); err != nil {
 		return false, fmt.Errorf("validate normalized market quote: %w", err)
 	}
@@ -197,4 +201,11 @@ func quoteUpdatedEvent(id uuid.UUID, quote market.Quote, correlationID string) (
 
 func validCorrelationID(value string) bool {
 	return value != "" && len(value) <= 128 && strings.TrimSpace(value) == value
+}
+
+func normalizeQuoteTimestamps(quote market.Quote) market.Quote {
+	quote.EventTime = quote.EventTime.UTC().Truncate(time.Microsecond)
+	quote.ReceivedAt = quote.ReceivedAt.UTC().Truncate(time.Microsecond)
+	quote.ProcessedAt = quote.ProcessedAt.UTC().Truncate(time.Microsecond)
+	return quote
 }

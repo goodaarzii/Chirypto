@@ -11,6 +11,72 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const claimMarketOutboxEvents = `-- name: ClaimMarketOutboxEvents :many
+WITH claimable AS (
+    SELECT outbox.id
+    FROM market_outbox_events AS outbox
+    WHERE outbox.published_at IS NULL
+      AND outbox.next_attempt_at <= $3
+      AND (outbox.lease_expires_at IS NULL OR outbox.lease_expires_at <= $3)
+    ORDER BY outbox.next_attempt_at, outbox.created_at, outbox.id
+    LIMIT $4
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE market_outbox_events AS event
+SET lease_token = $1,
+    lease_expires_at = $2,
+    attempts = event.attempts + 1
+FROM claimable
+WHERE event.id = claimable.id
+RETURNING event.id, event.event_type, event.occurred_at, event.event_body, event.attempts
+`
+
+type ClaimMarketOutboxEventsParams struct {
+	LeaseToken     pgtype.UUID        `json:"lease_token"`
+	LeaseExpiresAt pgtype.Timestamptz `json:"lease_expires_at"`
+	Now            pgtype.Timestamptz `json:"now"`
+	BatchSize      int32              `json:"batch_size"`
+}
+
+type ClaimMarketOutboxEventsRow struct {
+	ID         pgtype.UUID        `json:"id"`
+	EventType  string             `json:"event_type"`
+	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
+	EventBody  []byte             `json:"event_body"`
+	Attempts   int32              `json:"attempts"`
+}
+
+func (q *Queries) ClaimMarketOutboxEvents(ctx context.Context, arg ClaimMarketOutboxEventsParams) ([]ClaimMarketOutboxEventsRow, error) {
+	rows, err := q.db.Query(ctx, claimMarketOutboxEvents,
+		arg.LeaseToken,
+		arg.LeaseExpiresAt,
+		arg.Now,
+		arg.BatchSize,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ClaimMarketOutboxEventsRow
+	for rows.Next() {
+		var i ClaimMarketOutboxEventsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.EventType,
+			&i.OccurredAt,
+			&i.EventBody,
+			&i.Attempts,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const createMarketOutboxEvent = `-- name: CreateMarketOutboxEvent :exec
 INSERT INTO market_outbox_events (id, event_type, occurred_at, event_body)
 VALUES (
@@ -33,6 +99,54 @@ func (q *Queries) CreateMarketOutboxEvent(ctx context.Context, arg CreateMarketO
 		arg.EventBody,
 	)
 	return err
+}
+
+const markMarketOutboxEventPublished = `-- name: MarkMarketOutboxEventPublished :execrows
+UPDATE market_outbox_events
+SET published_at = $1,
+    lease_token = NULL,
+    lease_expires_at = NULL
+WHERE id = $2
+  AND lease_token = $3
+  AND published_at IS NULL
+`
+
+type MarkMarketOutboxEventPublishedParams struct {
+	PublishedAt pgtype.Timestamptz `json:"published_at"`
+	ID          pgtype.UUID        `json:"id"`
+	LeaseToken  pgtype.UUID        `json:"lease_token"`
+}
+
+func (q *Queries) MarkMarketOutboxEventPublished(ctx context.Context, arg MarkMarketOutboxEventPublishedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markMarketOutboxEventPublished, arg.PublishedAt, arg.ID, arg.LeaseToken)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const scheduleMarketOutboxEventRetry = `-- name: ScheduleMarketOutboxEventRetry :execrows
+UPDATE market_outbox_events
+SET next_attempt_at = $1,
+    lease_token = NULL,
+    lease_expires_at = NULL
+WHERE id = $2
+  AND lease_token = $3
+  AND published_at IS NULL
+`
+
+type ScheduleMarketOutboxEventRetryParams struct {
+	NextAttemptAt pgtype.Timestamptz `json:"next_attempt_at"`
+	ID            pgtype.UUID        `json:"id"`
+	LeaseToken    pgtype.UUID        `json:"lease_token"`
+}
+
+func (q *Queries) ScheduleMarketOutboxEventRetry(ctx context.Context, arg ScheduleMarketOutboxEventRetryParams) (int64, error) {
+	result, err := q.db.Exec(ctx, scheduleMarketOutboxEventRetry, arg.NextAttemptAt, arg.ID, arg.LeaseToken)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const upsertLatestMarketQuote = `-- name: UpsertLatestMarketQuote :execrows

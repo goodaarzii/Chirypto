@@ -11,13 +11,16 @@ import (
 )
 
 type Querier interface {
+	ClaimMarketOutboxEvents(ctx context.Context, arg ClaimMarketOutboxEventsParams) ([]ClaimMarketOutboxEventsRow, error)
 	CreateMarketAsset(ctx context.Context, arg CreateMarketAssetParams) error
 	CreateMarketOutboxEvent(ctx context.Context, arg CreateMarketOutboxEventParams) error
 	CreateProviderAssetMapping(ctx context.Context, arg CreateProviderAssetMappingParams) error
 	FindMarketAssetByID(ctx context.Context, id pgtype.UUID) (Asset, error)
 	FindMarketAssetsBySymbol(ctx context.Context, symbol string) ([]Asset, error)
 	FindProviderAssetMapping(ctx context.Context, arg FindProviderAssetMappingParams) (ProviderAssetMapping, error)
+	MarkMarketOutboxEventPublished(ctx context.Context, arg MarkMarketOutboxEventPublishedParams) (int64, error)
 	ReviewProviderAssetMapping(ctx context.Context, arg ReviewProviderAssetMappingParams) (int64, error)
+	ScheduleMarketOutboxEventRetry(ctx context.Context, arg ScheduleMarketOutboxEventRetryParams) (int64, error)
 	UpsertLatestMarketQuote(ctx context.Context, arg UpsertLatestMarketQuoteParams) (int64, error)
 }
 
