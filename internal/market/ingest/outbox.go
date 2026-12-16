@@ -50,9 +50,10 @@ type OutboxRelay struct {
 	publisher QuoteEventPublisher
 	config    OutboxRelayConfig
 	onError   func(error)
+	metrics   MetricsObserver
 }
 
-func NewOutboxRelay(store QuoteOutboxStore, publisher QuoteEventPublisher, config OutboxRelayConfig, onError func(error)) (*OutboxRelay, error) {
+func NewOutboxRelay(store QuoteOutboxStore, publisher QuoteEventPublisher, config OutboxRelayConfig, onError func(error), metrics ...MetricsObserver) (*OutboxRelay, error) {
 	if store == nil {
 		return nil, errors.New("market quote outbox store is required")
 	}
@@ -61,6 +62,9 @@ func NewOutboxRelay(store QuoteOutboxStore, publisher QuoteEventPublisher, confi
 	}
 	if onError == nil {
 		return nil, errors.New("market quote outbox error handler is required")
+	}
+	if len(metrics) > 1 {
+		return nil, errors.New("at most one market metrics observer may be configured")
 	}
 	if config.Now == nil {
 		config.Now = time.Now
@@ -85,7 +89,11 @@ func NewOutboxRelay(store QuoteOutboxStore, publisher QuoteEventPublisher, confi
 	if config.LeaseDuration <= minimumLease {
 		return nil, errors.New("market quote outbox lease must exceed the maximum batch processing time")
 	}
-	return &OutboxRelay{store: store, publisher: publisher, config: config, onError: onError}, nil
+	var metricsObserver MetricsObserver
+	if len(metrics) == 1 {
+		metricsObserver = metrics[0]
+	}
+	return &OutboxRelay{store: store, publisher: publisher, config: config, onError: onError, metrics: metricsObserver}, nil
 }
 
 func (r *OutboxRelay) Run(ctx context.Context) error {
@@ -109,7 +117,7 @@ func (r *OutboxRelay) Run(ctx context.Context) error {
 	}
 }
 
-func (r *OutboxRelay) RunOnce(ctx context.Context) (int, error) {
+func (r *OutboxRelay) RunOnce(ctx context.Context) (published int, relayErr error) {
 	if r == nil || r.store == nil || r.publisher == nil {
 		return 0, errors.New("market quote outbox relay is not initialized")
 	}
@@ -119,6 +127,12 @@ func (r *OutboxRelay) RunOnce(ctx context.Context) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	started := time.Now()
+	defer func() {
+		if r.metrics != nil {
+			r.metrics.ObserveOutboxRelay(time.Since(started), published, relayErr)
+		}
+	}()
 	claimID, err := uuid.NewRandom()
 	if err != nil {
 		return 0, fmt.Errorf("generate market quote outbox claim ID: %w", err)
@@ -137,7 +151,6 @@ func (r *OutboxRelay) RunOnce(ctx context.Context) (int, error) {
 		return 0, errors.New("market quote outbox store returned more events than requested")
 	}
 
-	published := 0
 	var resultErr error
 	for _, pending := range events {
 		if err := ctx.Err(); err != nil {
@@ -182,6 +195,9 @@ func (r *OutboxRelay) retry(ctx context.Context, pending ClaimedQuoteEvent, clai
 	cancelRetry()
 	if err != nil {
 		return errors.Join(cause, fmt.Errorf("schedule market quote event retry: %w", err))
+	}
+	if r.metrics != nil {
+		r.metrics.RecordOutboxRetry()
 	}
 	return cause
 }

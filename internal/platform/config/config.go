@@ -36,6 +36,7 @@ type Config struct {
 	LogLevel               slog.Level
 	HTTPAddress            string
 	GRPCAddress            string
+	MetricsAddress         string
 	DatabaseURL            string
 	RedisURL               string
 	NATSURL                string
@@ -87,6 +88,21 @@ func loadFor(lookupEnv func(string) (string, bool), service Service) (Config, er
 		return Config{}, errors.New(envName + " must be a host:port with a port between 1 and 65535")
 	}
 	cfg.HTTPAddress = address
+	if service == MarketData {
+		metricsAddress := "127.0.0.1:9091"
+		metricsEnvName := "CHIRYPTO_MARKETDATA_METRICS_ADDR"
+		metricsValue, metricsExists := lookupEnv(metricsEnvName)
+		if cfg.Environment == Production && !metricsExists {
+			return Config{}, errors.New(metricsEnvName + " must be set in production")
+		}
+		if metricsExists {
+			metricsAddress = strings.TrimSpace(metricsValue)
+		}
+		if err := validateAddress(metricsAddress); err != nil {
+			return Config{}, errors.New(metricsEnvName + " must be a host:port with a port between 1 and 65535")
+		}
+		cfg.MetricsAddress = metricsAddress
+	}
 
 	cfg.DatabaseURL, err = dependencyURL(lookupEnv, databaseEnvironmentName(service), cfg.Environment, localDatabaseURL(lookupEnv, service), "PostgreSQL")
 	if err != nil {

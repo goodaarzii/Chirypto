@@ -89,10 +89,11 @@ type CandleCollector struct {
 	store      CandleStore
 	ingestor   *CandleIngestor
 	observer   market.QualityObserver
+	metrics    MetricsObserver
 	clock      func() time.Time
 }
 
-func NewCandleCollector(provider market.Provider, store CandleStore, observer market.QualityObserver, clock func() time.Time) (*CandleCollector, error) {
+func NewCandleCollector(provider market.Provider, store CandleStore, observer market.QualityObserver, clock func() time.Time, metrics ...MetricsObserver) (*CandleCollector, error) {
 	if provider == nil {
 		return nil, errors.New("market candle provider is required")
 	}
@@ -106,20 +107,27 @@ func NewCandleCollector(provider market.Provider, store CandleStore, observer ma
 	if clock == nil {
 		return nil, errors.New("market candle collection clock is required")
 	}
+	if len(metrics) > 1 {
+		return nil, errors.New("at most one market metrics observer may be configured")
+	}
 	ingestor, err := NewCandleIngestor(store)
 	if err != nil {
 		return nil, err
 	}
+	var metricsObserver MetricsObserver
+	if len(metrics) == 1 {
+		metricsObserver = metrics[0]
+	}
 	return &CandleCollector{
 		provider: provider, providerID: metadata.ID, store: store,
-		ingestor: ingestor, observer: observer, clock: clock,
+		ingestor: ingestor, observer: observer, metrics: metricsObserver, clock: clock,
 	}, nil
 }
 
 // Poll backfills approved USD daily candle mappings in bounded batches. A
 // successful request advances its UTC coverage cursor; failures remain due
 // after a bounded retry delay.
-func (c *CandleCollector) Poll(ctx context.Context) error {
+func (c *CandleCollector) Poll(ctx context.Context) (pollErr error) {
 	if c == nil || c.provider == nil || c.store == nil || c.ingestor == nil || c.clock == nil {
 		return errors.New("market candle collector is not initialized")
 	}
@@ -129,6 +137,12 @@ func (c *CandleCollector) Poll(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	started := time.Now()
+	defer func() {
+		if c.metrics != nil {
+			c.metrics.ObserveCollection(c.providerID, CollectionCandles, time.Since(started), pollErr)
+		}
+	}()
 	now := c.clock().UTC().Truncate(time.Microsecond)
 	if now.IsZero() {
 		return errors.New("market candle collection clock returned zero time")
@@ -188,6 +202,9 @@ func (c *CandleCollector) Poll(ctx context.Context) error {
 				return ctx.Err()
 			}
 			return c.recordCandleBackfillFailure(ctx, mapping, now, err)
+		}
+		if c.metrics != nil {
+			c.metrics.RecordPersisted(c.providerID, CollectionCandles, len(candles))
 		}
 	}
 	return nil

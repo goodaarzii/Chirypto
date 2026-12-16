@@ -22,6 +22,7 @@ import (
 	"github.com/goodaarzii/Chirypto/internal/platform/httpserver"
 	"github.com/goodaarzii/Chirypto/internal/platform/logging"
 	"github.com/goodaarzii/Chirypto/internal/platform/messaging"
+	"github.com/goodaarzii/Chirypto/internal/platform/observability"
 	"github.com/goodaarzii/Chirypto/internal/platform/postgres"
 	"github.com/goodaarzii/Chirypto/internal/platform/postgres/identityrepo"
 	"github.com/goodaarzii/Chirypto/internal/platform/postgres/marketleader"
@@ -54,6 +55,8 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 
 	checks := make([]health.Check, 0, 3)
 	closers := make([]func() error, 0, 3)
+	var marketMetrics *observability.MarketData
+	var marketMetricsHandler http.Handler
 	var identityRepository appidentity.Repository
 	var marketOutboxRepository *marketrepo.Repository
 	var marketPollLeader *marketleader.Leader
@@ -66,6 +69,20 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 			}
 		}
 	}()
+	if service == config.MarketData {
+		marketMetrics, marketMetricsHandler, err = observability.NewMarketData()
+		if err != nil {
+			return fmt.Errorf("initialize Market Data metrics: %w", err)
+		}
+		closers = append(closers, func() error {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := marketMetrics.Shutdown(shutdownCtx); err != nil {
+				return fmt.Errorf("shutdown Market Data metrics: %w", err)
+			}
+			return nil
+		})
+	}
 
 	if cfg.DatabaseURL != "" {
 		pool, err := postgres.NewPool(ctx, cfg.DatabaseURL, postgres.DefaultSettings())
@@ -178,6 +195,11 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 		},
 	}
 	if service == config.MarketData {
+		metricsRouter := http.NewServeMux()
+		metricsRouter.Handle("GET /metrics", marketMetricsHandler)
+		servers = append(servers, func(metricsCtx context.Context) error {
+			return httpserver.Run(metricsCtx, cfg.MetricsAddress, metricsRouter, logger)
+		})
 		grpc := grpcserver.New()
 		servers = append(servers, func(serverCtx context.Context) error {
 			return grpcserver.Run(serverCtx, cfg.GRPCAddress, grpc, logger)
@@ -189,11 +211,13 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 			}
 			servers = append(servers, func(retentionCtx context.Context) error {
 				return retentionJob.Run(retentionCtx, func(result ingest.RetentionResult) {
+					marketMetrics.ObserveRetention(result, nil)
 					logger.InfoContext(retentionCtx, "market data retention pass completed",
 						"candles_deleted", result.CandlesDeleted,
 						"published_outbox_events_deleted", result.PublishedOutboxEventsDeleted,
 					)
 				}, func(err error) {
+					marketMetrics.ObserveRetention(ingest.RetentionResult{}, err)
 					logger.ErrorContext(retentionCtx, "market data retention pass failed", "error", err)
 				})
 			})
@@ -201,7 +225,7 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 		if marketOutboxRepository != nil && natsClient != nil {
 			relay, err := ingest.NewOutboxRelay(marketOutboxRepository, natsClient, ingest.DefaultOutboxRelayConfig(), func(err error) {
 				logger.ErrorContext(ctx, "market quote outbox relay iteration failed", "error", err)
-			})
+			}, marketMetrics)
 			if err != nil {
 				return fmt.Errorf("initialize market quote outbox relay: %w", err)
 			}
@@ -212,13 +236,15 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 			if err != nil {
 				return fmt.Errorf("initialize market quote ingestor: %w", err)
 			}
-			qualityCounters := market.NewQualityCounters()
 			provider := coinlore.New()
-			collector, err := ingest.NewCollector(provider, marketOutboxRepository, quoteIngestor, qualityCounters, time.Now)
+			providerHealth := provider.Health()
+			marketMetrics.RecordProviderHealth(provider.Metadata().ID, string(providerHealth.CircuitState), providerHealth.ConsecutiveFailures)
+			qualityCounters := market.NewQualityCounters()
+			collector, err := ingest.NewCollector(provider, marketOutboxRepository, quoteIngestor, qualityCounters, time.Now, marketMetrics)
 			if err != nil {
 				return fmt.Errorf("initialize market quote collector: %w", err)
 			}
-			candleCollector, err := ingest.NewCandleCollector(provider, marketOutboxRepository, qualityCounters, time.Now)
+			candleCollector, err := ingest.NewCandleCollector(provider, marketOutboxRepository, qualityCounters, time.Now, marketMetrics)
 			if err != nil {
 				return fmt.Errorf("initialize market candle collector: %w", err)
 			}
@@ -226,7 +252,11 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 				scheduler, err := ingest.NewScheduler(ingest.SchedulerConfig{
 					Interval: cfg.MarketDataPollInterval, Workers: 1, QueueCapacity: 1,
 				}, func(ctx context.Context) error {
-					return errors.Join(collector.Poll(ctx), candleCollector.Poll(ctx))
+					quoteErr := collector.Poll(ctx)
+					candleErr := candleCollector.Poll(ctx)
+					providerHealth := provider.Health()
+					marketMetrics.RecordProviderHealth(provider.Metadata().ID, string(providerHealth.CircuitState), providerHealth.ConsecutiveFailures)
+					return errors.Join(quoteErr, candleErr)
 				}, func(err error) {
 					logger.ErrorContext(pollCtx, "market data collection poll failed", "error", err)
 				})

@@ -34,7 +34,7 @@ curl.exe --include http://127.0.0.1:8081/dev/marketdata/fixtures
 
 The response is deterministic synthetic data, not a live quote. This route is not registered outside the development environment.
 
-Market Data runs bounded retention passes on startup and daily when its database is configured: candle rows are kept for 365 days and successfully published outbox rows for 30 days. Unpublished outbox records and candle backfill cursors are not removed; see [ADR 0014](docs/decisions/0014-market-data-retention.md).
+Market Data runs bounded retention passes on startup and daily when its database is configured: candle rows are kept for 365 days and successfully published outbox rows for 30 days. Unpublished outbox records and candle backfill cursors are not removed; see [ADR 0014](docs/decisions/0014-market-data-retention.md). Operational metrics are available at `GET /metrics` on a separate listener (`127.0.0.1:9091` by default); production requires an explicit private-network `CHIRYPTO_MARKETDATA_METRICS_ADDR`. See the [Market Data dashboard and scrape notes](docs/observability/README.md).
 
 Live Market Data polling is disabled by default. To enable the private/local CoinLore collector, set `CHIRYPTO_MARKETDATA_POLL_ENABLED=true` and optionally `CHIRYPTO_MARKETDATA_POLL_INTERVAL=5m` (minimum `1s`, maximum `24h`); a migrated Market Data database must be configured. Instances use a PostgreSQL advisory lock so only one polls at a time, and CoinLore provider IDs are recorded for review before quotes or candles are ingested. Daily candles use a bounded recent-history backfill and UTC gap cursor; candle events are not published yet. Do not enable broader display or redistribution until provider terms have been reviewed.
 
@@ -53,6 +53,8 @@ Run `task contracts:check` to lint the OpenAPI and Protobuf contracts, verify th
 | [ADR 0010](docs/decisions/0010-marketdata-poll-leadership.md) | Opt-in scheduled collection and PostgreSQL poll leadership |
 | [ADR 0013](docs/decisions/0013-market-candle-backfill.md) | Daily candle persistence and UTC gap backfill policy |
 | [ADR 0014](docs/decisions/0014-market-data-retention.md) | Candle and published outbox retention policy |
+| [ADR 0015](docs/decisions/0015-market-data-observability.md) | Market Data metrics endpoint and dashboard decision |
+| [Market Data observability](docs/observability/README.md) | Prometheus scraping, Grafana dashboard, and endpoint exposure guidance |
 | [System architecture](docs/02-system-architecture.md) | Service responsibilities, communication, ownership, and resilience |
 | [Security architecture](docs/06-security-architecture.md) | Threat model, authentication, authorization, and security controls |
 | [Authentication](docs/authentication.md) | Current auth endpoints, key configuration, rotation and limitations |

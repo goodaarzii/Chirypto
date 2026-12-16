@@ -120,15 +120,48 @@ func TestLoadForMarketDataPollConfiguration(t *testing.T) {
 	if got.MarketDataPollEnabled || got.MarketDataPollInterval != 5*time.Minute {
 		t.Fatalf("default market data poll config = (enabled %v, interval %v), want (false, 5m)", got.MarketDataPollEnabled, got.MarketDataPollInterval)
 	}
+	if got.MetricsAddress != "127.0.0.1:9091" {
+		t.Fatalf("default market data metrics address = %q, want loopback :9091", got.MetricsAddress)
+	}
 
 	values["CHIRYPTO_MARKETDATA_POLL_ENABLED"] = "true"
 	values["CHIRYPTO_MARKETDATA_POLL_INTERVAL"] = "90s"
+	values["CHIRYPTO_MARKETDATA_METRICS_ADDR"] = "127.0.0.1:9191"
 	got, err = loadFor(lookup(values), MarketData)
 	if err != nil {
 		t.Fatalf("load enabled market data poll config: %v", err)
 	}
 	if !got.MarketDataPollEnabled || got.MarketDataPollInterval != 90*time.Second {
 		t.Fatalf("market data poll config = (enabled %v, interval %v), want (true, 90s)", got.MarketDataPollEnabled, got.MarketDataPollInterval)
+	}
+	if got.MetricsAddress != "127.0.0.1:9191" {
+		t.Fatalf("configured market data metrics address = %q, want 127.0.0.1:9191", got.MetricsAddress)
+	}
+}
+
+func TestLoadForValidatesMarketDataMetricsAddressAndRequiresItInProduction(t *testing.T) {
+	base := map[string]string{
+		"CHIRYPTO_ENVIRONMENT":             "test",
+		"CHIRYPTO_MARKETDATA_DATABASE_URL": "postgres://market:secret@localhost:5432/market_db?sslmode=disable",
+	}
+	for _, address := range []string{"", "not-an-address", "127.0.0.1:0", "127.0.0.1:65536"} {
+		values := make(map[string]string, len(base)+1)
+		for key, value := range base {
+			values[key] = value
+		}
+		values["CHIRYPTO_MARKETDATA_METRICS_ADDR"] = address
+		_, err := loadFor(lookup(values), MarketData)
+		if err == nil || err.Error() != "CHIRYPTO_MARKETDATA_METRICS_ADDR must be a host:port with a port between 1 and 65535" {
+			t.Errorf("metrics address %q error = %v, want validation error", address, err)
+		}
+	}
+
+	_, err := loadFor(lookup(map[string]string{
+		"CHIRYPTO_ENVIRONMENT":          "production",
+		"CHIRYPTO_MARKETDATA_HTTP_ADDR": "0.0.0.0:8081",
+	}), MarketData)
+	if err == nil || err.Error() != "CHIRYPTO_MARKETDATA_METRICS_ADDR must be set in production" {
+		t.Fatalf("missing production metrics address error = %v", err)
 	}
 }
 
@@ -380,6 +413,7 @@ func TestLoadForRequiresProductionDependencyAndGRPCSettings(t *testing.T) {
 	marketValues := map[string]string{
 		"CHIRYPTO_ENVIRONMENT":             "production",
 		"CHIRYPTO_MARKETDATA_HTTP_ADDR":    "0.0.0.0:8081",
+		"CHIRYPTO_MARKETDATA_METRICS_ADDR": "0.0.0.0:9091",
 		"CHIRYPTO_MARKETDATA_DATABASE_URL": "postgres://market:secret@postgres/market_db?sslmode=verify-full",
 		"CHIRYPTO_REDIS_URL":               "rediss://:secret@redis:6379/0",
 		"CHIRYPTO_NATS_URL":                "tls://nats:secret@nats:4222",

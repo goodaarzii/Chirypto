@@ -24,10 +24,11 @@ type Collector struct {
 	mappings   market.ProviderMappingRepository
 	ingestor   *QuoteIngestor
 	observer   market.QualityObserver
+	metrics    MetricsObserver
 	clock      func() time.Time
 }
 
-func NewCollector(provider market.Provider, mappings market.ProviderMappingRepository, ingestor *QuoteIngestor, observer market.QualityObserver, clock func() time.Time) (*Collector, error) {
+func NewCollector(provider market.Provider, mappings market.ProviderMappingRepository, ingestor *QuoteIngestor, observer market.QualityObserver, clock func() time.Time, metrics ...MetricsObserver) (*Collector, error) {
 	if provider == nil {
 		return nil, errors.New("market data provider is required")
 	}
@@ -45,16 +46,23 @@ func NewCollector(provider market.Provider, mappings market.ProviderMappingRepos
 	if clock == nil {
 		return nil, errors.New("market collection clock is required")
 	}
+	if len(metrics) > 1 {
+		return nil, errors.New("at most one market metrics observer may be configured")
+	}
+	var metricsObserver MetricsObserver
+	if len(metrics) == 1 {
+		metricsObserver = metrics[0]
+	}
 	return &Collector{
 		provider: provider, providerID: metadata.ID, mappings: mappings,
-		ingestor: ingestor, observer: observer, clock: clock,
+		ingestor: ingestor, observer: observer, metrics: metricsObserver, clock: clock,
 	}, nil
 }
 
 // Poll discovers provider identities and persists quotes only for mappings that
 // have already been explicitly approved. Unknown provider identities remain in
 // pending review; ticker symbols are never used to infer canonical assets.
-func (c *Collector) Poll(ctx context.Context) error {
+func (c *Collector) Poll(ctx context.Context) (pollErr error) {
 	if c == nil || c.provider == nil || c.mappings == nil || c.ingestor == nil || c.clock == nil {
 		return errors.New("market collector is not initialized")
 	}
@@ -64,6 +72,12 @@ func (c *Collector) Poll(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	started := time.Now()
+	defer func() {
+		if c.metrics != nil {
+			c.metrics.ObserveCollection(c.providerID, CollectionQuotes, time.Since(started), pollErr)
+		}
+	}()
 
 	assets, err := c.provider.FetchAssets(ctx)
 	if err != nil {
@@ -171,6 +185,9 @@ func (c *Collector) Poll(ctx context.Context) error {
 			}
 			if _, err := c.ingestor.PersistNormalizedQuote(ctx, quote, correlationID.String()); err != nil {
 				return fmt.Errorf("persist collected market quote: %w", err)
+			}
+			if c.metrics != nil {
+				c.metrics.RecordPersisted(c.providerID, CollectionQuotes, 1)
 			}
 		}
 	}
