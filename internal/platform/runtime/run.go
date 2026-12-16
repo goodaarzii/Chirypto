@@ -11,6 +11,8 @@ import (
 
 	appidentity "github.com/goodaarzii/Chirypto/internal/app/identity"
 	"github.com/goodaarzii/Chirypto/internal/app/identity/password"
+	"github.com/goodaarzii/Chirypto/internal/market"
+	"github.com/goodaarzii/Chirypto/internal/market/coinlore"
 	"github.com/goodaarzii/Chirypto/internal/market/ingest"
 	"github.com/goodaarzii/Chirypto/internal/platform/authjwt"
 	"github.com/goodaarzii/Chirypto/internal/platform/config"
@@ -22,6 +24,7 @@ import (
 	"github.com/goodaarzii/Chirypto/internal/platform/messaging"
 	"github.com/goodaarzii/Chirypto/internal/platform/postgres"
 	"github.com/goodaarzii/Chirypto/internal/platform/postgres/identityrepo"
+	"github.com/goodaarzii/Chirypto/internal/platform/postgres/marketleader"
 	"github.com/goodaarzii/Chirypto/internal/platform/postgres/marketrepo"
 	"github.com/goodaarzii/Chirypto/internal/platform/rediscache"
 	"github.com/goodaarzii/Chirypto/internal/platform/refreshtoken"
@@ -53,6 +56,7 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 	closers := make([]func() error, 0, 3)
 	var identityRepository appidentity.Repository
 	var marketOutboxRepository *marketrepo.Repository
+	var marketPollLeader *marketleader.Leader
 	var natsClient *messaging.Client
 	var rateLimiter httpapi.RateLimiter
 	defer func() {
@@ -83,6 +87,12 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 			marketOutboxRepository, err = marketrepo.New(pool)
 			if err != nil {
 				return fmt.Errorf("initialize market data repository: %w", err)
+			}
+			if cfg.MarketDataPollEnabled {
+				marketPollLeader, err = marketleader.New(pool)
+				if err != nil {
+					return fmt.Errorf("initialize market data poll leadership: %w", err)
+				}
 			}
 		}
 	} else if service != config.Realtime {
@@ -180,6 +190,33 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 				return fmt.Errorf("initialize market quote outbox relay: %w", err)
 			}
 			servers = append(servers, relay.Run)
+		}
+		if cfg.MarketDataPollEnabled {
+			quoteIngestor, err := ingest.NewQuoteIngestor(marketOutboxRepository)
+			if err != nil {
+				return fmt.Errorf("initialize market quote ingestor: %w", err)
+			}
+			qualityCounters := market.NewQualityCounters()
+			collector, err := ingest.NewCollector(coinlore.New(), marketOutboxRepository, quoteIngestor, qualityCounters, time.Now)
+			if err != nil {
+				return fmt.Errorf("initialize market quote collector: %w", err)
+			}
+			poll := func(pollCtx context.Context) error {
+				scheduler, err := ingest.NewScheduler(ingest.SchedulerConfig{
+					Interval: cfg.MarketDataPollInterval, Workers: 1, QueueCapacity: 1,
+				}, collector.Poll, func(err error) {
+					logger.ErrorContext(pollCtx, "market data collection poll failed", "error", err)
+				})
+				if err != nil {
+					return fmt.Errorf("initialize market data poll scheduler: %w", err)
+				}
+				return scheduler.Run(pollCtx)
+			}
+			servers = append(servers, func(leaderCtx context.Context) error {
+				return ingest.RunAsLeader(leaderCtx, marketPollLeader, 5*time.Second, poll, func(err error) {
+					logger.ErrorContext(leaderCtx, "market data poll leadership attempt failed", "error", err)
+				})
+			})
 		}
 	}
 	return serveConcurrently(ctx, servers)

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadDefaultsToDevelopment(t *testing.T) {
@@ -102,6 +103,94 @@ func TestLoadForUsesDistinctServiceAddresses(t *testing.T) {
 			}
 			if got.HTTPAddress != tt.want {
 				t.Errorf("HTTP address = %q, want %q", got.HTTPAddress, tt.want)
+			}
+		})
+	}
+}
+
+func TestLoadForMarketDataPollConfiguration(t *testing.T) {
+	values := map[string]string{
+		"CHIRYPTO_ENVIRONMENT":             "test",
+		"CHIRYPTO_MARKETDATA_DATABASE_URL": "postgres://market:secret@localhost:5432/market_db?sslmode=disable",
+	}
+	got, err := loadFor(lookup(values), MarketData)
+	if err != nil {
+		t.Fatalf("load default market data poll config: %v", err)
+	}
+	if got.MarketDataPollEnabled || got.MarketDataPollInterval != 5*time.Minute {
+		t.Fatalf("default market data poll config = (enabled %v, interval %v), want (false, 5m)", got.MarketDataPollEnabled, got.MarketDataPollInterval)
+	}
+
+	values["CHIRYPTO_MARKETDATA_POLL_ENABLED"] = "true"
+	values["CHIRYPTO_MARKETDATA_POLL_INTERVAL"] = "90s"
+	got, err = loadFor(lookup(values), MarketData)
+	if err != nil {
+		t.Fatalf("load enabled market data poll config: %v", err)
+	}
+	if !got.MarketDataPollEnabled || got.MarketDataPollInterval != 90*time.Second {
+		t.Fatalf("market data poll config = (enabled %v, interval %v), want (true, 90s)", got.MarketDataPollEnabled, got.MarketDataPollInterval)
+	}
+}
+
+func TestLoadForRejectsInvalidMarketDataPollConfiguration(t *testing.T) {
+	base := map[string]string{
+		"CHIRYPTO_ENVIRONMENT":             "test",
+		"CHIRYPTO_MARKETDATA_DATABASE_URL": "postgres://market:secret@localhost:5432/market_db?sslmode=disable",
+	}
+	tests := []struct {
+		name   string
+		values map[string]string
+		want   string
+	}{
+		{
+			name: "invalid enabled flag",
+			values: map[string]string{
+				"CHIRYPTO_MARKETDATA_POLL_ENABLED": "yes",
+			},
+			want: "CHIRYPTO_MARKETDATA_POLL_ENABLED must be true or false",
+		},
+		{
+			name: "non-positive interval",
+			values: map[string]string{
+				"CHIRYPTO_MARKETDATA_POLL_INTERVAL": "0s",
+			},
+			want: "CHIRYPTO_MARKETDATA_POLL_INTERVAL must be at least 1s and no longer than 24h",
+		},
+		{
+			name: "interval below provider pacing",
+			values: map[string]string{
+				"CHIRYPTO_MARKETDATA_POLL_INTERVAL": "500ms",
+			},
+			want: "CHIRYPTO_MARKETDATA_POLL_INTERVAL must be at least 1s and no longer than 24h",
+		},
+		{
+			name: "interval above maximum",
+			values: map[string]string{
+				"CHIRYPTO_MARKETDATA_POLL_INTERVAL": "25h",
+			},
+			want: "CHIRYPTO_MARKETDATA_POLL_INTERVAL must be at least 1s and no longer than 24h",
+		},
+		{
+			name: "database required when enabled",
+			values: map[string]string{
+				"CHIRYPTO_MARKETDATA_POLL_ENABLED": "true",
+				"CHIRYPTO_MARKETDATA_DATABASE_URL": "",
+			},
+			want: "CHIRYPTO_MARKETDATA_DATABASE_URL must be configured when market data polling is enabled",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			values := make(map[string]string, len(base)+len(test.values))
+			for key, value := range base {
+				values[key] = value
+			}
+			for key, value := range test.values {
+				values[key] = value
+			}
+			_, err := loadFor(lookup(values), MarketData)
+			if err == nil || err.Error() != test.want {
+				t.Fatalf("load config error = %v, want %q", err, test.want)
 			}
 		})
 	}

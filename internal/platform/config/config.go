@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type Environment string
@@ -31,15 +32,17 @@ const (
 )
 
 type Config struct {
-	Environment      Environment
-	LogLevel         slog.Level
-	HTTPAddress      string
-	GRPCAddress      string
-	DatabaseURL      string
-	RedisURL         string
-	NATSURL          string
-	AuthJWT          JWTKeyConfig
-	RefreshTokenKeys RefreshTokenKeyConfig
+	Environment            Environment
+	LogLevel               slog.Level
+	HTTPAddress            string
+	GRPCAddress            string
+	DatabaseURL            string
+	RedisURL               string
+	NATSURL                string
+	MarketDataPollEnabled  bool
+	MarketDataPollInterval time.Duration
+	AuthJWT                JWTKeyConfig
+	RefreshTokenKeys       RefreshTokenKeyConfig
 }
 
 type JWTKeyConfig struct {
@@ -102,6 +105,17 @@ func loadFor(lookupEnv func(string) (string, bool), service Service) (Config, er
 		}
 	}
 	if service == MarketData {
+		cfg.MarketDataPollEnabled, err = marketDataPollEnabled(lookupEnv)
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.MarketDataPollInterval, err = marketDataPollInterval(lookupEnv)
+		if err != nil {
+			return Config{}, err
+		}
+		if cfg.MarketDataPollEnabled && cfg.DatabaseURL == "" {
+			return Config{}, errors.New("CHIRYPTO_MARKETDATA_DATABASE_URL must be configured when market data polling is enabled")
+		}
 		grpcAddress := "127.0.0.1:9090"
 		grpcEnvName := "CHIRYPTO_MARKETDATA_GRPC_ADDR"
 		grpcValue, grpcExists := lookupEnv(grpcEnvName)
@@ -238,6 +252,34 @@ func databaseEnvironmentName(service Service) string {
 	default:
 		return ""
 	}
+}
+
+func marketDataPollEnabled(lookupEnv func(string) (string, bool)) (bool, error) {
+	value, exists := lookupEnv("CHIRYPTO_MARKETDATA_POLL_ENABLED")
+	if !exists {
+		return false, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return false, errors.New("CHIRYPTO_MARKETDATA_POLL_ENABLED must be true or false")
+	}
+}
+
+func marketDataPollInterval(lookupEnv func(string) (string, bool)) (time.Duration, error) {
+	const defaultInterval = 5 * time.Minute
+	value, exists := lookupEnv("CHIRYPTO_MARKETDATA_POLL_INTERVAL")
+	if !exists {
+		return defaultInterval, nil
+	}
+	interval, err := time.ParseDuration(strings.TrimSpace(value))
+	if err != nil || interval < time.Second || interval > 24*time.Hour {
+		return 0, errors.New("CHIRYPTO_MARKETDATA_POLL_INTERVAL must be at least 1s and no longer than 24h")
+	}
+	return interval, nil
 }
 
 func serviceRequiresRedis(service Service) bool {

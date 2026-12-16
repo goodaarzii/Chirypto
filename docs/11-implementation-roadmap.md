@@ -325,6 +325,8 @@ Collect, normalize, persist and publish market data with quota control.
 - Outbox events survive broker downtime.
 - Duplicate/out-of-order observations do not corrupt the latest snapshot.
 
+**Current progress (2026-12-16):** Shared request pacing, bounded scheduling, quote normalization/persistence, the transactional outbox, JetStream relay, a tested quote-collection use case, and opt-in runtime polling guarded by a PostgreSQL session advisory lock are implemented. The collector records new provider identities as pending review and requests quotes only for explicitly approved mappings. Polling is disabled by default and CoinLore remains private/local only; review ADR 0010 before enabling multi-instance polling beyond local development. Retry/circuit-breaker policy, candle persistence/backfill, retention, exported ingestion metrics, and live database/broker runtime validation remain open.
+
 ## Phase 8 — Market query API
 
 ### Goal
