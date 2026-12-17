@@ -5,7 +5,8 @@ info:
   description: >-
     Password registration, session, profile, and initial preference endpoints for the Public API.
     Browser-cookie sessions, display and notification preferences, email verification, password recovery,
-    and MFA are not implemented.
+    and MFA are not implemented. Market read responses expose USD data with provider attribution and freshness;
+    production display remains disabled until provider terms have been reviewed and the owner explicitly enables it.
 jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
 servers:
   - url: /api/v1
@@ -231,6 +232,277 @@ paths:
           $ref: '#/components/responses/MethodNotAllowed'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /market/overview:
+    get:
+      security: []
+      operationId: getMarketOverview
+      summary: Read canonical asset and quote freshness coverage
+      description: Returns counts for canonical assets and their latest approved-provider USD quotes. No market-cap total is inferred. Production responses return SERVICE_UNAVAILABLE until provider display is explicitly enabled after the separate terms review.
+      parameters:
+        - name: quote_currency
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [USD]
+            default: USD
+      responses:
+        '200':
+          description: Market coverage and freshness counts
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MarketOverview'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /market/assets:
+    get:
+      security: []
+      operationId: listMarketAssets
+      summary: List or search canonical assets
+      description: Returns canonical assets having at least one approved provider mapping. Symbols are labels and are not unique; results are deterministically ordered and paginated.
+      parameters:
+        - name: search
+          in: query
+          required: false
+          description: Case-insensitive substring search; limited to 128 UTF-8 bytes.
+          schema:
+            type: string
+            maxLength: 128
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 10000
+            default: 0
+      responses:
+        '200':
+          description: Bounded canonical asset page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MarketAssetPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /market/assets/{asset_id}:
+    get:
+      security: []
+      operationId: getMarketAsset
+      summary: Read a canonical asset by stable UUID
+      parameters:
+        - name: asset_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Canonical asset details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MarketAssetDetail'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /market/assets/{asset_id}/quote:
+    get:
+      security: []
+      operationId: getMarketQuote
+      summary: Read the latest approved-provider quote for an asset
+      description: Returns exact price text, provider attribution, source and processing timestamps, and freshness recomputed at response time. Only stored USD quotes are supported.
+      parameters:
+        - name: asset_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: quote_currency
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [USD]
+            default: USD
+      responses:
+        '200':
+          description: Latest quote with provider and freshness metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MarketQuoteDetail'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /market/assets/{asset_id}/candles:
+    get:
+      security: []
+      operationId: getMarketCandles
+      summary: Read bounded USD daily candle history
+      description: Returns stored `1d` bars in the half-open UTC range `[start_time, end_time)`. Missing bars remain absent. Each returned record preserves its provider identity; multiple approved providers can produce separate records for the same open time and must not be merged by clients.
+      parameters:
+        - name: asset_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: quote_currency
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [USD]
+            default: USD
+        - name: interval
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [1d]
+            default: 1d
+        - name: start_time
+          in: query
+          required: true
+          description: RFC3339 UTC timestamp ending in Z.
+          schema:
+            type: string
+            format: date-time
+        - name: end_time
+          in: query
+          required: true
+          description: Exclusive RFC3339 UTC timestamp ending in Z, no more than 365 days after start_time.
+          schema:
+            type: string
+            format: date-time
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 100
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 10000
+            default: 0
+      responses:
+        '200':
+          description: Bounded page of stored daily candles
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MarketCandlePage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /market/movers:
+    get:
+      security: []
+      operationId: getMarketMovers
+      summary: Rank gainers or losers by daily candle change
+      description: Returns one mover per approved provider-specific series. The formula is `(latest_close - comparison_close) / comparison_close * 100`, rounded to six decimal places with midpoint ties away from zero. The latest complete UTC daily close is compared with the close exactly 1, 7, or 30 days earlier; all intervening daily bars must be present for that same provider and provider asset. Exact zero changes are excluded. Results are ordered by rounded percentage change and then stable asset/provider identifiers.
+      parameters:
+        - name: direction
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [gainers, losers]
+        - name: window
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [1d, 7d, 30d]
+        - name: quote_currency
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [USD]
+            default: USD
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 10000
+            default: 0
+      responses:
+        '200':
+          description: Bounded ranking page of eligible provider-specific movers
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MarketMoverPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
         '500':
           $ref: '#/components/responses/InternalError'
         '503':
@@ -514,6 +786,288 @@ components:
           format: date-time
         current:
           type: boolean
+    MarketOverview:
+      type: object
+      additionalProperties: false
+      required:
+        - quote_currency
+        - canonical_asset_count
+        - quoted_asset_count
+        - fresh_quote_count
+        - delayed_quote_count
+        - stale_quote_count
+        - unquoted_asset_count
+        - is_stale_cache
+      properties:
+        quote_currency:
+          type: string
+          enum: [USD]
+        canonical_asset_count:
+          type: integer
+          format: int64
+          minimum: 0
+        quoted_asset_count:
+          type: integer
+          format: int64
+          minimum: 0
+        fresh_quote_count:
+          type: integer
+          format: int64
+          minimum: 0
+        delayed_quote_count:
+          type: integer
+          format: int64
+          minimum: 0
+        stale_quote_count:
+          type: integer
+          format: int64
+          minimum: 0
+        unquoted_asset_count:
+          type: integer
+          format: int64
+          minimum: 0
+        is_stale_cache:
+          type: boolean
+    MarketAsset:
+      type: object
+      additionalProperties: false
+      required: [id, symbol, name, asset_type]
+      properties:
+        id:
+          type: string
+          format: uuid
+        symbol:
+          type: string
+          pattern: '^[A-Z0-9._-]+$'
+          maxLength: 16
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        asset_type:
+          type: string
+          enum: [crypto]
+    MarketAssetPage:
+      type: object
+      additionalProperties: false
+      required: [assets, total_count, limit, offset, is_stale_cache]
+      properties:
+        assets:
+          type: array
+          items:
+            $ref: '#/components/schemas/MarketAsset'
+        total_count:
+          type: integer
+          format: int64
+          minimum: 0
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+        offset:
+          type: integer
+          minimum: 0
+          maximum: 10000
+        is_stale_cache:
+          type: boolean
+    MarketAssetDetail:
+      type: object
+      additionalProperties: false
+      required: [asset, is_stale_cache]
+      properties:
+        asset:
+          $ref: '#/components/schemas/MarketAsset'
+        is_stale_cache:
+          type: boolean
+    MarketQuote:
+      type: object
+      additionalProperties: false
+      required: [asset_id, quote_currency, price, provider_id, event_time, received_at, processed_at, freshness]
+      properties:
+        asset_id:
+          type: string
+          format: uuid
+        quote_currency:
+          type: string
+          enum: [USD]
+        price:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Exact decimal string; do not parse through binary floating point.
+        provider_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        event_time:
+          type: string
+          format: date-time
+        received_at:
+          type: string
+          format: date-time
+        processed_at:
+          type: string
+          format: date-time
+        freshness:
+          type: string
+          enum: [fresh, delayed, stale]
+    MarketQuoteDetail:
+      type: object
+      additionalProperties: false
+      required: [quote, is_stale_cache]
+      properties:
+        quote:
+          $ref: '#/components/schemas/MarketQuote'
+        is_stale_cache:
+          type: boolean
+    MarketCandle:
+      type: object
+      additionalProperties: false
+      required: [asset_id, quote_currency, interval, open, high, low, close, volume, open_time, close_time, provider_id, provider_asset_id, received_at, processed_at, freshness]
+      properties:
+        asset_id:
+          type: string
+          format: uuid
+        quote_currency:
+          type: string
+          enum: [USD]
+        interval:
+          type: string
+          enum: [1d]
+        open:
+          $ref: '#/components/schemas/ExactMarketDecimal'
+        high:
+          $ref: '#/components/schemas/ExactMarketDecimal'
+        low:
+          $ref: '#/components/schemas/ExactMarketDecimal'
+        close:
+          $ref: '#/components/schemas/ExactMarketDecimal'
+        volume:
+          $ref: '#/components/schemas/ExactMarketDecimal'
+        open_time:
+          type: string
+          format: date-time
+        close_time:
+          type: string
+          format: date-time
+        provider_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        provider_asset_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        received_at:
+          type: string
+          format: date-time
+        processed_at:
+          type: string
+          format: date-time
+        freshness:
+          type: string
+          enum: [fresh, delayed, stale]
+    ExactMarketDecimal:
+      type: string
+      minLength: 1
+      maxLength: 128
+      description: Exact decimal string; do not parse through binary floating point.
+    MarketCandlePage:
+      type: object
+      additionalProperties: false
+      required: [candles, total_count, limit, offset, is_stale_cache]
+      properties:
+        candles:
+          type: array
+          items:
+            $ref: '#/components/schemas/MarketCandle'
+        total_count:
+          type: integer
+          format: int64
+          minimum: 0
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+        offset:
+          type: integer
+          minimum: 0
+          maximum: 10000
+        is_stale_cache:
+          type: boolean
+    MarketMover:
+      type: object
+      additionalProperties: false
+      required: [asset, quote_currency, window, latest_close, comparison_close, percent_change, provider_id, provider_asset_id, latest_candle_open_time, latest_candle_close_time, comparison_candle_open_time, comparison_candle_close_time, received_at, processed_at, freshness]
+      properties:
+        asset:
+          $ref: '#/components/schemas/MarketAsset'
+        quote_currency:
+          type: string
+          enum: [USD]
+        window:
+          type: string
+          enum: [1d, 7d, 30d]
+        latest_close:
+          $ref: '#/components/schemas/ExactMarketDecimal'
+        comparison_close:
+          $ref: '#/components/schemas/ExactMarketDecimal'
+        percent_change:
+          type: string
+          pattern: '^-?[0-9]+\.[0-9]{6}$'
+          description: Decimal-safe percentage, rounded half away from zero to six places.
+        provider_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        provider_asset_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        latest_candle_open_time:
+          type: string
+          format: date-time
+        latest_candle_close_time:
+          type: string
+          format: date-time
+        comparison_candle_open_time:
+          type: string
+          format: date-time
+        comparison_candle_close_time:
+          type: string
+          format: date-time
+        received_at:
+          type: string
+          format: date-time
+        processed_at:
+          type: string
+          format: date-time
+        freshness:
+          type: string
+          enum: [fresh, delayed, stale]
+    MarketMoverPage:
+      type: object
+      additionalProperties: false
+      required: [movers, total_count, limit, offset, is_stale_cache]
+      properties:
+        movers:
+          type: array
+          items:
+            $ref: '#/components/schemas/MarketMover'
+        total_count:
+          type: integer
+          format: int64
+          minimum: 0
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+        offset:
+          type: integer
+          minimum: 0
+          maximum: 10000
+        is_stale_cache:
+          type: boolean
   responses:
     BadRequest:
       description: Invalid request
@@ -534,7 +1088,7 @@ components:
           schema:
             $ref: '#/components/schemas/ErrorEnvelope'
     NotFound:
-      description: The requested user resource does not exist or is not owned by the authenticated user
+      description: The requested resource does not exist or is not accessible
       content:
         application/json:
           schema:

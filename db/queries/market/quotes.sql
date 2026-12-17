@@ -1,3 +1,63 @@
+-- name: GetMarketOverview :one
+WITH canonical_assets AS (
+    SELECT asset.id
+    FROM assets AS asset
+    WHERE EXISTS (
+        SELECT 1
+        FROM provider_asset_mappings AS mapping
+        WHERE mapping.canonical_asset_id = asset.id
+          AND mapping.review_status = 'approved'
+    )
+),
+eligible_quotes AS (
+    SELECT DISTINCT ON (quote.asset_id) quote.asset_id, quote.event_time
+    FROM latest_quotes AS quote
+    JOIN canonical_assets AS asset ON asset.id = quote.asset_id
+    WHERE quote.quote_currency = sqlc.arg(quote_currency)::text
+      AND EXISTS (
+          SELECT 1
+          FROM provider_asset_mappings AS mapping
+          WHERE mapping.canonical_asset_id = quote.asset_id
+            AND mapping.provider_id = quote.provider_id
+            AND mapping.review_status = 'approved'
+      )
+    ORDER BY quote.asset_id, quote.event_time DESC, quote.received_at DESC,
+             quote.processed_at DESC, quote.provider_id ASC
+)
+SELECT count(asset.id) AS canonical_asset_count,
+       count(quote.asset_id) AS quoted_asset_count,
+       count(quote.asset_id) FILTER (
+           WHERE quote.event_time >= sqlc.arg(fresh_cutoff)::timestamptz
+             AND quote.event_time <= sqlc.arg(future_cutoff)::timestamptz
+       ) AS fresh_quote_count,
+       count(quote.asset_id) FILTER (
+           WHERE quote.event_time < sqlc.arg(fresh_cutoff)::timestamptz
+             AND quote.event_time >= sqlc.arg(delayed_cutoff)::timestamptz
+       ) AS delayed_quote_count,
+       count(quote.asset_id) FILTER (
+           WHERE quote.event_time < sqlc.arg(delayed_cutoff)::timestamptz
+              OR quote.event_time > sqlc.arg(future_cutoff)::timestamptz
+       ) AS stale_quote_count,
+       count(asset.id) FILTER (WHERE quote.asset_id IS NULL) AS unquoted_asset_count
+FROM canonical_assets AS asset
+LEFT JOIN eligible_quotes AS quote ON quote.asset_id = asset.id;
+
+-- name: FindLatestCanonicalMarketQuote :one
+SELECT quote.asset_id, quote.quote_currency, quote.price::text AS price, quote.provider_id,
+       quote.event_time, quote.received_at, quote.processed_at, quote.freshness
+FROM latest_quotes AS quote
+WHERE quote.asset_id = sqlc.arg(asset_id)::uuid
+  AND quote.quote_currency = sqlc.arg(quote_currency)::text
+  AND EXISTS (
+      SELECT 1
+      FROM provider_asset_mappings AS mapping
+      WHERE mapping.canonical_asset_id = quote.asset_id
+        AND mapping.provider_id = quote.provider_id
+        AND mapping.review_status = 'approved'
+  )
+ORDER BY quote.event_time DESC, quote.received_at DESC, quote.processed_at DESC, quote.provider_id ASC
+LIMIT 1;
+
 -- name: UpsertLatestMarketQuote :execrows
 INSERT INTO latest_quotes (
     asset_id, quote_currency, provider_id, price, event_time,

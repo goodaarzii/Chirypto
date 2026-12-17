@@ -8,14 +8,17 @@ import (
 	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"google.golang.org/grpc"
 
 	appidentity "github.com/goodaarzii/Chirypto/internal/app/identity"
 	"github.com/goodaarzii/Chirypto/internal/app/identity/password"
+	"github.com/goodaarzii/Chirypto/internal/app/marketread"
 	"github.com/goodaarzii/Chirypto/internal/market"
 	"github.com/goodaarzii/Chirypto/internal/market/coinlore"
 	"github.com/goodaarzii/Chirypto/internal/market/ingest"
 	"github.com/goodaarzii/Chirypto/internal/platform/authjwt"
 	"github.com/goodaarzii/Chirypto/internal/platform/config"
+	"github.com/goodaarzii/Chirypto/internal/platform/grpcsecurity"
 	"github.com/goodaarzii/Chirypto/internal/platform/grpcserver"
 	"github.com/goodaarzii/Chirypto/internal/platform/health"
 	"github.com/goodaarzii/Chirypto/internal/platform/httpmiddleware"
@@ -31,6 +34,7 @@ import (
 	"github.com/goodaarzii/Chirypto/internal/platform/refreshtoken"
 	"github.com/goodaarzii/Chirypto/internal/platform/telemetry"
 	"github.com/goodaarzii/Chirypto/internal/transport/httpapi"
+	"github.com/goodaarzii/Chirypto/internal/transport/marketgrpc"
 )
 
 func Run(ctx context.Context, service config.Service) (runErr error) {
@@ -58,6 +62,8 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 	var marketMetrics *observability.MarketData
 	var marketMetricsHandler http.Handler
 	var identityRepository appidentity.Repository
+	var marketReadService *marketread.Service
+	var marketReadCache marketread.Cache
 	var marketOutboxRepository *marketrepo.Repository
 	var marketPollLeader *marketleader.Leader
 	var natsClient *messaging.Client
@@ -116,7 +122,12 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 		checks = append(checks, unconfiguredDependencyCheck("postgresql"))
 	}
 	if cfg.RedisURL != "" {
-		client, err := rediscache.NewClient(ctx, cfg.RedisURL, rediscache.DefaultSettings())
+		var client *rediscache.Client
+		if service == config.MarketData {
+			client, err = rediscache.NewClientWithoutPing(cfg.RedisURL, rediscache.DefaultSettings())
+		} else {
+			client, err = rediscache.NewClient(ctx, cfg.RedisURL, rediscache.DefaultSettings())
+		}
 		if err != nil {
 			return fmt.Errorf("initialize Redis dependency: %w", err)
 		}
@@ -124,9 +135,17 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 		checks = append(checks, health.Check{Name: "redis", Run: client.Check})
 		if service == config.API {
 			rateLimiter = client
+		} else if service == config.MarketData {
+			marketReadCache = client
 		}
 	} else if service == config.API || service == config.MarketData {
 		checks = append(checks, unconfiguredDependencyCheck("redis"))
+	}
+	if service == config.MarketData && marketOutboxRepository != nil {
+		marketReadService, err = marketread.New(marketOutboxRepository, time.Now, marketReadCache, marketMetrics)
+		if err != nil {
+			return fmt.Errorf("initialize market read service: %w", err)
+		}
 	}
 	if cfg.NATSURL != "" {
 		client, err := messaging.NewNATSClient(ctx, string(service), cfg.NATSURL, messaging.DefaultSettings())
@@ -143,6 +162,12 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 	router := http.NewServeMux()
 	router.Handle("/health/", health.NewHandler(logger, checks...))
 	if service == config.API {
+		marketDataClient, err := marketgrpc.NewClient(cfg.MarketDataGRPCAddress, cfg.Environment, cfg.MarketDataGRPCClientTLS)
+		if err != nil {
+			return fmt.Errorf("initialize Market Data gRPC client: %w", err)
+		}
+		closers = append(closers, marketDataClient.Close)
+		httpapi.NewMarketHandler(marketDataClient, cfg.MarketDataPublicDisplayEnabled).RegisterRoutes(router)
 		var authService httpapi.AuthService
 		if identityRepository != nil {
 			var accessTokens appidentity.AccessTokens
@@ -200,9 +225,20 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 		servers = append(servers, func(metricsCtx context.Context) error {
 			return httpserver.Run(metricsCtx, cfg.MetricsAddress, metricsRouter, logger)
 		})
-		grpc := grpcserver.New()
+		grpcOptions := make([]grpc.ServerOption, 0, 1)
+		if cfg.MarketDataGRPCServerTLS.Enabled() {
+			transportCredentials, err := grpcsecurity.ServerCredentials(cfg.MarketDataGRPCServerTLS)
+			if err != nil {
+				return fmt.Errorf("load Market Data gRPC mutual TLS credentials: %w", err)
+			}
+			grpcOptions = append(grpcOptions, grpc.Creds(transportCredentials))
+		} else if cfg.Environment == config.Production {
+			return errors.New("Market Data gRPC mutual TLS is required in production")
+		}
+		grpcServer := grpcserver.New(grpcOptions...)
+		marketgrpc.RegisterServer(grpcServer, marketReadService)
 		servers = append(servers, func(serverCtx context.Context) error {
-			return grpcserver.Run(serverCtx, cfg.GRPCAddress, grpc, logger)
+			return grpcserver.Run(serverCtx, cfg.GRPCAddress, grpcServer, logger)
 		})
 		if marketOutboxRepository != nil {
 			retentionJob, err := ingest.NewRetentionJob(marketOutboxRepository, ingest.DefaultRetentionPolicy(), time.Now)

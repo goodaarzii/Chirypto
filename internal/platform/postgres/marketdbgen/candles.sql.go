@@ -11,6 +11,45 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const countCanonicalMarketCandles = `-- name: CountCanonicalMarketCandles :one
+SELECT count(*)
+FROM market_candles AS candle
+WHERE candle.asset_id = $1::uuid
+  AND candle.quote_currency = $2::text
+  AND candle.interval = $3::text
+  AND candle.open_time >= $4::timestamptz
+  AND candle.open_time < $5::timestamptz
+  AND EXISTS (
+      SELECT 1
+      FROM provider_asset_mappings AS mapping
+      WHERE mapping.canonical_asset_id = candle.asset_id
+        AND mapping.provider_id = candle.provider_id
+        AND mapping.provider_asset_id = candle.provider_asset_id
+        AND mapping.review_status = 'approved'
+  )
+`
+
+type CountCanonicalMarketCandlesParams struct {
+	AssetID       pgtype.UUID        `json:"asset_id"`
+	QuoteCurrency string             `json:"quote_currency"`
+	Interval      string             `json:"interval"`
+	StartTime     pgtype.Timestamptz `json:"start_time"`
+	EndTime       pgtype.Timestamptz `json:"end_time"`
+}
+
+func (q *Queries) CountCanonicalMarketCandles(ctx context.Context, arg CountCanonicalMarketCandlesParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countCanonicalMarketCandles,
+		arg.AssetID,
+		arg.QuoteCurrency,
+		arg.Interval,
+		arg.StartTime,
+		arg.EndTime,
+	)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const deleteExpiredMarketCandles = `-- name: DeleteExpiredMarketCandles :execrows
 WITH expired AS MATERIALIZED (
     SELECT candle.provider_id, candle.provider_asset_id, candle.quote_currency, candle.interval, candle.open_time
@@ -40,6 +79,103 @@ func (q *Queries) DeleteExpiredMarketCandles(ctx context.Context, arg DeleteExpi
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const listCanonicalMarketCandles = `-- name: ListCanonicalMarketCandles :many
+SELECT candle.asset_id, candle.quote_currency, candle.interval,
+       candle.open::text AS open, candle.high::text AS high, candle.low::text AS low,
+       candle.close::text AS close, candle.volume::text AS volume,
+       candle.open_time, candle.close_time, candle.provider_id, candle.provider_asset_id,
+       candle.received_at, candle.processed_at, candle.freshness
+FROM market_candles AS candle
+WHERE candle.asset_id = $1::uuid
+  AND candle.quote_currency = $2::text
+  AND candle.interval = $3::text
+  AND candle.open_time >= $4::timestamptz
+  AND candle.open_time < $5::timestamptz
+  AND EXISTS (
+      SELECT 1
+      FROM provider_asset_mappings AS mapping
+      WHERE mapping.canonical_asset_id = candle.asset_id
+        AND mapping.provider_id = candle.provider_id
+        AND mapping.provider_asset_id = candle.provider_asset_id
+        AND mapping.review_status = 'approved'
+  )
+ORDER BY candle.open_time ASC, candle.provider_id ASC, candle.provider_asset_id ASC
+LIMIT $7::integer
+OFFSET $6::integer
+`
+
+type ListCanonicalMarketCandlesParams struct {
+	AssetID       pgtype.UUID        `json:"asset_id"`
+	QuoteCurrency string             `json:"quote_currency"`
+	Interval      string             `json:"interval"`
+	StartTime     pgtype.Timestamptz `json:"start_time"`
+	EndTime       pgtype.Timestamptz `json:"end_time"`
+	PageOffset    int32              `json:"page_offset"`
+	PageSize      int32              `json:"page_size"`
+}
+
+type ListCanonicalMarketCandlesRow struct {
+	AssetID         pgtype.UUID        `json:"asset_id"`
+	QuoteCurrency   string             `json:"quote_currency"`
+	Interval        string             `json:"interval"`
+	Open            string             `json:"open"`
+	High            string             `json:"high"`
+	Low             string             `json:"low"`
+	Close           string             `json:"close"`
+	Volume          string             `json:"volume"`
+	OpenTime        pgtype.Timestamptz `json:"open_time"`
+	CloseTime       pgtype.Timestamptz `json:"close_time"`
+	ProviderID      string             `json:"provider_id"`
+	ProviderAssetID string             `json:"provider_asset_id"`
+	ReceivedAt      pgtype.Timestamptz `json:"received_at"`
+	ProcessedAt     pgtype.Timestamptz `json:"processed_at"`
+	Freshness       string             `json:"freshness"`
+}
+
+func (q *Queries) ListCanonicalMarketCandles(ctx context.Context, arg ListCanonicalMarketCandlesParams) ([]ListCanonicalMarketCandlesRow, error) {
+	rows, err := q.db.Query(ctx, listCanonicalMarketCandles,
+		arg.AssetID,
+		arg.QuoteCurrency,
+		arg.Interval,
+		arg.StartTime,
+		arg.EndTime,
+		arg.PageOffset,
+		arg.PageSize,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListCanonicalMarketCandlesRow
+	for rows.Next() {
+		var i ListCanonicalMarketCandlesRow
+		if err := rows.Scan(
+			&i.AssetID,
+			&i.QuoteCurrency,
+			&i.Interval,
+			&i.Open,
+			&i.High,
+			&i.Low,
+			&i.Close,
+			&i.Volume,
+			&i.OpenTime,
+			&i.CloseTime,
+			&i.ProviderID,
+			&i.ProviderAssetID,
+			&i.ReceivedAt,
+			&i.ProcessedAt,
+			&i.Freshness,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listDueMarketCandleBackfills = `-- name: ListDueMarketCandleBackfills :many
@@ -139,6 +275,119 @@ func (q *Queries) ListDueMarketCandleBackfills(ctx context.Context, arg ListDueM
 			&i.ReviewedAt,
 			&i.CoveredThrough,
 			&i.EarliestGap,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listMarketMoverCandidates = `-- name: ListMarketMoverCandidates :many
+SELECT asset.id AS asset_id, asset.symbol, asset.name, asset.asset_type,
+       'USD'::text AS quote_currency, latest.close::text AS latest_close,
+       comparison.close::text AS comparison_close, mapping.provider_id, mapping.provider_asset_id,
+       latest.open_time AS latest_candle_open_time, latest.close_time AS latest_candle_close_time,
+       comparison.open_time AS comparison_candle_open_time, comparison.close_time AS comparison_candle_close_time,
+       latest.received_at, latest.processed_at, latest.freshness
+FROM provider_asset_mappings AS mapping
+JOIN assets AS asset ON asset.id = mapping.canonical_asset_id
+CROSS JOIN LATERAL (
+    SELECT candle.open_time, candle.close_time, candle.close, candle.received_at, candle.processed_at, candle.freshness
+    FROM market_candles AS candle
+    WHERE candle.asset_id = mapping.canonical_asset_id
+      AND candle.provider_id = mapping.provider_id
+      AND candle.provider_asset_id = mapping.provider_asset_id
+      AND candle.quote_currency = 'USD'
+      AND candle.interval = '1d'
+      AND candle.close_time = candle.open_time + interval '1 day'
+      AND candle.close_time <= $1::timestamptz
+    ORDER BY candle.open_time DESC
+    LIMIT 1
+) AS latest
+JOIN LATERAL (
+    SELECT candle.open_time, candle.close_time, candle.close
+    FROM market_candles AS candle
+    WHERE candle.asset_id = mapping.canonical_asset_id
+      AND candle.provider_id = mapping.provider_id
+      AND candle.provider_asset_id = mapping.provider_asset_id
+      AND candle.quote_currency = 'USD'
+      AND candle.interval = '1d'
+      AND candle.open_time = latest.open_time - ($2::integer * interval '1 day')
+      AND candle.close_time = candle.open_time + interval '1 day'
+      AND candle.close_time <= $1::timestamptz
+) AS comparison ON true
+WHERE mapping.review_status = 'approved'
+  AND mapping.canonical_asset_id IS NOT NULL
+  AND (
+      SELECT count(*)
+      FROM market_candles AS series
+      WHERE series.asset_id = mapping.canonical_asset_id
+        AND series.provider_id = mapping.provider_id
+        AND series.provider_asset_id = mapping.provider_asset_id
+        AND series.quote_currency = 'USD'
+        AND series.interval = '1d'
+        AND series.open_time >= comparison.open_time
+        AND series.open_time <= latest.open_time
+        AND series.close_time = series.open_time + interval '1 day'
+        AND series.close_time <= $1::timestamptz
+  ) = $2::bigint + 1
+ORDER BY asset.id, mapping.provider_id, mapping.provider_asset_id
+`
+
+type ListMarketMoverCandidatesParams struct {
+	AsOf       pgtype.Timestamptz `json:"as_of"`
+	WindowDays int32              `json:"window_days"`
+}
+
+type ListMarketMoverCandidatesRow struct {
+	AssetID                   pgtype.UUID        `json:"asset_id"`
+	Symbol                    string             `json:"symbol"`
+	Name                      string             `json:"name"`
+	AssetType                 string             `json:"asset_type"`
+	QuoteCurrency             string             `json:"quote_currency"`
+	LatestClose               string             `json:"latest_close"`
+	ComparisonClose           string             `json:"comparison_close"`
+	ProviderID                string             `json:"provider_id"`
+	ProviderAssetID           string             `json:"provider_asset_id"`
+	LatestCandleOpenTime      pgtype.Timestamptz `json:"latest_candle_open_time"`
+	LatestCandleCloseTime     pgtype.Timestamptz `json:"latest_candle_close_time"`
+	ComparisonCandleOpenTime  pgtype.Timestamptz `json:"comparison_candle_open_time"`
+	ComparisonCandleCloseTime pgtype.Timestamptz `json:"comparison_candle_close_time"`
+	ReceivedAt                pgtype.Timestamptz `json:"received_at"`
+	ProcessedAt               pgtype.Timestamptz `json:"processed_at"`
+	Freshness                 string             `json:"freshness"`
+}
+
+func (q *Queries) ListMarketMoverCandidates(ctx context.Context, arg ListMarketMoverCandidatesParams) ([]ListMarketMoverCandidatesRow, error) {
+	rows, err := q.db.Query(ctx, listMarketMoverCandidates, arg.AsOf, arg.WindowDays)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListMarketMoverCandidatesRow
+	for rows.Next() {
+		var i ListMarketMoverCandidatesRow
+		if err := rows.Scan(
+			&i.AssetID,
+			&i.Symbol,
+			&i.Name,
+			&i.AssetType,
+			&i.QuoteCurrency,
+			&i.LatestClose,
+			&i.ComparisonClose,
+			&i.ProviderID,
+			&i.ProviderAssetID,
+			&i.LatestCandleOpenTime,
+			&i.LatestCandleCloseTime,
+			&i.ComparisonCandleOpenTime,
+			&i.ComparisonCandleCloseTime,
+			&i.ReceivedAt,
+			&i.ProcessedAt,
+			&i.Freshness,
 		); err != nil {
 			return nil, err
 		}

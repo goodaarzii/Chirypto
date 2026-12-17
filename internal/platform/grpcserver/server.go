@@ -19,13 +19,15 @@ const (
 	gracefulShutdownLimit = 10 * time.Second
 )
 
-func New() *grpc.Server {
-	server := grpc.NewServer(
+func New(options ...grpc.ServerOption) *grpc.Server {
+	serverOptions := []grpc.ServerOption{
 		grpc.StatsHandler(otelgrpc.NewServerHandler()),
 		grpc.MaxConcurrentStreams(100),
 		grpc.ChainUnaryInterceptor(deadlineUnaryInterceptor(maxRequestDuration)),
 		grpc.ChainStreamInterceptor(deadlineStreamInterceptor(maxRequestDuration)),
-	)
+	}
+	serverOptions = append(serverOptions, options...)
+	server := grpc.NewServer(serverOptions...)
 	healthServer := health.NewServer()
 	healthpb.RegisterHealthServer(server, healthServer)
 	healthServer.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)

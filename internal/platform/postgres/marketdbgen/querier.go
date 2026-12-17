@@ -12,16 +12,24 @@ import (
 
 type Querier interface {
 	ClaimMarketOutboxEvents(ctx context.Context, arg ClaimMarketOutboxEventsParams) ([]ClaimMarketOutboxEventsRow, error)
+	CountCanonicalMarketAssets(ctx context.Context, search string) (int64, error)
+	CountCanonicalMarketCandles(ctx context.Context, arg CountCanonicalMarketCandlesParams) (int64, error)
 	CreateMarketAsset(ctx context.Context, arg CreateMarketAssetParams) error
 	CreateMarketOutboxEvent(ctx context.Context, arg CreateMarketOutboxEventParams) error
 	CreatePendingMarketProviderMappings(ctx context.Context, arg CreatePendingMarketProviderMappingsParams) error
 	CreateProviderAssetMapping(ctx context.Context, arg CreateProviderAssetMappingParams) error
 	DeleteExpiredMarketCandles(ctx context.Context, arg DeleteExpiredMarketCandlesParams) (int64, error)
 	DeletePublishedMarketOutboxEvents(ctx context.Context, arg DeletePublishedMarketOutboxEventsParams) (int64, error)
+	FindCanonicalMarketAssetByID(ctx context.Context, assetID pgtype.UUID) (Asset, error)
+	FindLatestCanonicalMarketQuote(ctx context.Context, arg FindLatestCanonicalMarketQuoteParams) (FindLatestCanonicalMarketQuoteRow, error)
 	FindMarketAssetByID(ctx context.Context, id pgtype.UUID) (Asset, error)
 	FindMarketAssetsBySymbol(ctx context.Context, symbol string) ([]Asset, error)
 	FindProviderAssetMapping(ctx context.Context, arg FindProviderAssetMappingParams) (ProviderAssetMapping, error)
+	GetMarketOverview(ctx context.Context, arg GetMarketOverviewParams) (GetMarketOverviewRow, error)
+	ListCanonicalMarketAssets(ctx context.Context, arg ListCanonicalMarketAssetsParams) ([]Asset, error)
+	ListCanonicalMarketCandles(ctx context.Context, arg ListCanonicalMarketCandlesParams) ([]ListCanonicalMarketCandlesRow, error)
 	ListDueMarketCandleBackfills(ctx context.Context, arg ListDueMarketCandleBackfillsParams) ([]ListDueMarketCandleBackfillsRow, error)
+	ListMarketMoverCandidates(ctx context.Context, arg ListMarketMoverCandidatesParams) ([]ListMarketMoverCandidatesRow, error)
 	ListMarketProviderMappings(ctx context.Context, arg ListMarketProviderMappingsParams) ([]ProviderAssetMapping, error)
 	MarkMarketOutboxEventPublished(ctx context.Context, arg MarkMarketOutboxEventPublishedParams) (int64, error)
 	RecordMarketCandleBackfillAttempt(ctx context.Context, arg RecordMarketCandleBackfillAttemptParams) error

@@ -104,6 +104,15 @@ func TestLoadForUsesDistinctServiceAddresses(t *testing.T) {
 			if got.HTTPAddress != tt.want {
 				t.Errorf("HTTP address = %q, want %q", got.HTTPAddress, tt.want)
 			}
+			if tt.service == API && got.MarketDataGRPCAddress != "127.0.0.1:9090" {
+				t.Errorf("Market Data gRPC address = %q, want default 127.0.0.1:9090", got.MarketDataGRPCAddress)
+			}
+			if tt.service == API && !got.MarketDataPublicDisplayEnabled {
+				t.Error("local API market display should be enabled by default")
+			}
+			if tt.service == MarketData && got.GRPCAddress != "127.0.0.1:9090" {
+				t.Errorf("gRPC listen address = %q, want default 127.0.0.1:9090", got.GRPCAddress)
+			}
 		})
 	}
 }
@@ -268,6 +277,57 @@ func TestLoadForAcceptsConfiguredListenAddress(t *testing.T) {
 	}
 }
 
+func TestLoadForRejectsInvalidMarketDataGRPCTarget(t *testing.T) {
+	for _, target := range []string{"", "not-an-address", "127.0.0.1:0", "127.0.0.1:65536"} {
+		_, err := loadFor(lookup(map[string]string{"CHIRYPTO_MARKETDATA_GRPC_TARGET": target}), API)
+		if err == nil || err.Error() != "CHIRYPTO_MARKETDATA_GRPC_TARGET must be a host:port with a port between 1 and 65535" {
+			t.Errorf("Market Data gRPC target %q error = %v, want validation error", target, err)
+		}
+	}
+}
+
+func TestLoadForRejectsPartialGRPCMutualTLSConfiguration(t *testing.T) {
+	values := map[string]string{
+		"CHIRYPTO_API_GRPC_CLIENT_CERT_FILE": "certs/api-client.pem",
+	}
+	if _, err := loadFor(lookup(values), API); err == nil || err.Error() != "gRPC mutual TLS certificate, key, and CA file paths must be configured together" {
+		t.Fatalf("API partial TLS configuration error = %v", err)
+	}
+	values = map[string]string{
+		"CHIRYPTO_MARKETDATA_GRPC_SERVER_CERT_FILE": "certs/marketdata-server.pem",
+	}
+	if _, err := loadFor(lookup(values), MarketData); err == nil || err.Error() != "gRPC mutual TLS certificate, key, and CA file paths must be configured together" {
+		t.Fatalf("Market Data partial TLS configuration error = %v", err)
+	}
+}
+
+func TestMarketDataPublicDisplayGateDefaultsAndValidation(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		environment Environment
+		values      map[string]string
+		want        bool
+		wantError   bool
+	}{
+		{name: "development default", environment: Development, want: true},
+		{name: "test default", environment: Test, want: true},
+		{name: "production default deny", environment: Production, want: false},
+		{name: "production explicit enable", environment: Production, values: map[string]string{"CHIRYPTO_MARKETDATA_PUBLIC_DISPLAY_ENABLED": "true"}, want: true},
+		{name: "explicit disable", environment: Development, values: map[string]string{"CHIRYPTO_MARKETDATA_PUBLIC_DISPLAY_ENABLED": "false"}, want: false},
+		{name: "invalid value", environment: Production, values: map[string]string{"CHIRYPTO_MARKETDATA_PUBLIC_DISPLAY_ENABLED": "yes"}, wantError: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := marketDataPublicDisplayEnabled(lookup(test.values), test.environment)
+			if (err != nil) != test.wantError {
+				t.Fatalf("error = %v, wantError = %v", err, test.wantError)
+			}
+			if err == nil && got != test.want {
+				t.Errorf("enabled = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
 func TestLoadForRequiresListenAddressInProduction(t *testing.T) {
 	_, err := loadFor(lookup(map[string]string{"CHIRYPTO_ENVIRONMENT": "production"}), API)
 	if err == nil || err.Error() != "CHIRYPTO_API_HTTP_ADDR must be set in production" {
@@ -276,11 +336,15 @@ func TestLoadForRequiresListenAddressInProduction(t *testing.T) {
 
 	want := "0.0.0.0:8080"
 	values := map[string]string{
-		"CHIRYPTO_ENVIRONMENT":      "production",
-		"CHIRYPTO_API_HTTP_ADDR":    want,
-		"CHIRYPTO_API_DATABASE_URL": "postgres://app:secret@postgres/app_db?sslmode=verify-full",
-		"CHIRYPTO_REDIS_URL":        "rediss://:secret@redis:6379/0",
-		"CHIRYPTO_NATS_URL":         "tls://nats:secret@nats:4222",
+		"CHIRYPTO_ENVIRONMENT":            "production",
+		"CHIRYPTO_API_HTTP_ADDR":          want,
+		"CHIRYPTO_API_DATABASE_URL":       "postgres://app:secret@postgres/app_db?sslmode=verify-full",
+		"CHIRYPTO_MARKETDATA_GRPC_TARGET": "marketdata:9090",
+		"CHIRYPTO_REDIS_URL":              "rediss://:secret@redis:6379/0",
+		"CHIRYPTO_NATS_URL":               "tls://nats:secret@nats:4222",
+	}
+	for key, value := range testGRPCClientTLSConfiguration() {
+		values[key] = value
 	}
 	for key, value := range testJWTConfiguration() {
 		values[key] = value
@@ -292,15 +356,22 @@ func TestLoadForRequiresListenAddressInProduction(t *testing.T) {
 	if got.HTTPAddress != want {
 		t.Errorf("HTTP address = %q, want %q", got.HTTPAddress, want)
 	}
+	if got.MarketDataPublicDisplayEnabled {
+		t.Error("production market display should remain disabled by default")
+	}
 }
 
 func TestLoadForRequiresConfiguredJWTKeysInProduction(t *testing.T) {
 	values := map[string]string{
-		"CHIRYPTO_ENVIRONMENT":      "production",
-		"CHIRYPTO_API_HTTP_ADDR":    "0.0.0.0:8080",
-		"CHIRYPTO_API_DATABASE_URL": "postgres://app:secret@postgres/app_db?sslmode=verify-full",
-		"CHIRYPTO_REDIS_URL":        "rediss://:secret@redis:6379/0",
-		"CHIRYPTO_NATS_URL":         "tls://nats:secret@nats:4222",
+		"CHIRYPTO_ENVIRONMENT":            "production",
+		"CHIRYPTO_API_HTTP_ADDR":          "0.0.0.0:8080",
+		"CHIRYPTO_API_DATABASE_URL":       "postgres://app:secret@postgres/app_db?sslmode=verify-full",
+		"CHIRYPTO_MARKETDATA_GRPC_TARGET": "marketdata:9090",
+		"CHIRYPTO_REDIS_URL":              "rediss://:secret@redis:6379/0",
+		"CHIRYPTO_NATS_URL":               "tls://nats:secret@nats:4222",
+	}
+	for key, value := range testGRPCClientTLSConfiguration() {
+		values[key] = value
 	}
 	_, err := loadFor(lookup(values), API)
 	if err == nil || err.Error() != "JWT signing key configuration must be set in production" {
@@ -321,11 +392,15 @@ func TestLoadForRejectsMismatchedJWTKeyRing(t *testing.T) {
 
 func TestLoadForRequiresRefreshDerivationKeysInProduction(t *testing.T) {
 	values := map[string]string{
-		"CHIRYPTO_ENVIRONMENT":      "production",
-		"CHIRYPTO_API_HTTP_ADDR":    "0.0.0.0:8080",
-		"CHIRYPTO_API_DATABASE_URL": "postgres://app:secret@postgres/app_db?sslmode=verify-full",
-		"CHIRYPTO_REDIS_URL":        "rediss://:secret@redis:6379/0",
-		"CHIRYPTO_NATS_URL":         "tls://nats:secret@nats:4222",
+		"CHIRYPTO_ENVIRONMENT":            "production",
+		"CHIRYPTO_API_HTTP_ADDR":          "0.0.0.0:8080",
+		"CHIRYPTO_API_DATABASE_URL":       "postgres://app:secret@postgres/app_db?sslmode=verify-full",
+		"CHIRYPTO_MARKETDATA_GRPC_TARGET": "marketdata:9090",
+		"CHIRYPTO_REDIS_URL":              "rediss://:secret@redis:6379/0",
+		"CHIRYPTO_NATS_URL":               "tls://nats:secret@nats:4222",
+	}
+	for key, value := range testGRPCClientTLSConfiguration() {
+		values[key] = value
 	}
 	for key, value := range testJWTConfiguration() {
 		values[key] = value
@@ -362,7 +437,10 @@ func TestLoadForBuildsDevelopmentDependencyURLsFromLocalCredentials(t *testing.T
 		}
 	}
 	if got.GRPCAddress != "" {
-		t.Errorf("API gRPC address = %q, want empty", got.GRPCAddress)
+		t.Errorf("API gRPC listen address = %q, want empty", got.GRPCAddress)
+	}
+	if got.MarketDataGRPCAddress != "127.0.0.1:9090" {
+		t.Errorf("API Market Data gRPC address = %q, want default 127.0.0.1:9090", got.MarketDataGRPCAddress)
 	}
 
 	realtime, err := loadFor(lookup(values), Realtime)
@@ -409,6 +487,22 @@ func TestLoadForRequiresProductionDependencyAndGRPCSettings(t *testing.T) {
 	if _, err := loadFor(lookup(apiValues), API); err == nil || err.Error() != "CHIRYPTO_API_DATABASE_URL must be set in production" {
 		t.Fatalf("API error = %v, want required database URL", err)
 	}
+	apiValues["CHIRYPTO_API_DATABASE_URL"] = "postgres://app:secret@postgres/app_db?sslmode=verify-full"
+	apiValues["CHIRYPTO_REDIS_URL"] = "rediss://:secret@redis:6379/0"
+	apiValues["CHIRYPTO_NATS_URL"] = "tls://nats:secret@nats:4222"
+	if _, err := loadFor(lookup(apiValues), API); err == nil || err.Error() != "CHIRYPTO_MARKETDATA_GRPC_TARGET must be set in production" {
+		t.Fatalf("API error = %v, want required Market Data gRPC target", err)
+	}
+	apiValues["CHIRYPTO_MARKETDATA_GRPC_TARGET"] = "marketdata:9090"
+	if _, err := loadFor(lookup(apiValues), API); err == nil || err.Error() != "CHIRYPTO_MARKETDATA_GRPC_CA_FILE must be set in production" {
+		t.Fatalf("API error = %v, want required gRPC server CA", err)
+	}
+	for key, value := range testGRPCClientTLSConfiguration() {
+		apiValues[key] = value
+	}
+	if _, err := loadFor(lookup(apiValues), API); err == nil || err.Error() != "JWT signing key configuration must be set in production" {
+		t.Fatalf("API error = %v, want next required JWT configuration", err)
+	}
 
 	marketValues := map[string]string{
 		"CHIRYPTO_ENVIRONMENT":             "production",
@@ -422,12 +516,31 @@ func TestLoadForRequiresProductionDependencyAndGRPCSettings(t *testing.T) {
 		t.Fatalf("Market Data error = %v, want required gRPC address", err)
 	}
 	marketValues["CHIRYPTO_MARKETDATA_GRPC_ADDR"] = "0.0.0.0:9090"
+	for key, value := range testGRPCServerTLSConfiguration() {
+		marketValues[key] = value
+	}
 	got, err := loadFor(lookup(marketValues), MarketData)
 	if err != nil {
 		t.Fatalf("load production Market Data config: %v", err)
 	}
 	if got.GRPCAddress != "0.0.0.0:9090" {
 		t.Errorf("gRPC address = %q", got.GRPCAddress)
+	}
+}
+
+func testGRPCClientTLSConfiguration() map[string]string {
+	return map[string]string{
+		"CHIRYPTO_MARKETDATA_GRPC_CA_FILE":   "certs/marketdata-ca.pem",
+		"CHIRYPTO_API_GRPC_CLIENT_CERT_FILE": "certs/api-client.pem",
+		"CHIRYPTO_API_GRPC_CLIENT_KEY_FILE":  "certs/api-client-key.pem",
+	}
+}
+
+func testGRPCServerTLSConfiguration() map[string]string {
+	return map[string]string{
+		"CHIRYPTO_MARKETDATA_GRPC_SERVER_CERT_FILE": "certs/marketdata-server.pem",
+		"CHIRYPTO_MARKETDATA_GRPC_SERVER_KEY_FILE":  "certs/marketdata-server-key.pem",
+		"CHIRYPTO_MARKETDATA_GRPC_CLIENT_CA_FILE":   "certs/api-client-ca.pem",
 	}
 }
 

@@ -84,6 +84,98 @@ WHERE provider_id = sqlc.arg(provider_id)
   AND review_status = 'approved'
 FOR SHARE;
 
+-- name: ListCanonicalMarketCandles :many
+SELECT candle.asset_id, candle.quote_currency, candle.interval,
+       candle.open::text AS open, candle.high::text AS high, candle.low::text AS low,
+       candle.close::text AS close, candle.volume::text AS volume,
+       candle.open_time, candle.close_time, candle.provider_id, candle.provider_asset_id,
+       candle.received_at, candle.processed_at, candle.freshness
+FROM market_candles AS candle
+WHERE candle.asset_id = sqlc.arg(asset_id)::uuid
+  AND candle.quote_currency = sqlc.arg(quote_currency)::text
+  AND candle.interval = sqlc.arg(interval)::text
+  AND candle.open_time >= sqlc.arg(start_time)::timestamptz
+  AND candle.open_time < sqlc.arg(end_time)::timestamptz
+  AND EXISTS (
+      SELECT 1
+      FROM provider_asset_mappings AS mapping
+      WHERE mapping.canonical_asset_id = candle.asset_id
+        AND mapping.provider_id = candle.provider_id
+        AND mapping.provider_asset_id = candle.provider_asset_id
+        AND mapping.review_status = 'approved'
+  )
+ORDER BY candle.open_time ASC, candle.provider_id ASC, candle.provider_asset_id ASC
+LIMIT sqlc.arg(page_size)::integer
+OFFSET sqlc.arg(page_offset)::integer;
+
+-- name: CountCanonicalMarketCandles :one
+SELECT count(*)
+FROM market_candles AS candle
+WHERE candle.asset_id = sqlc.arg(asset_id)::uuid
+  AND candle.quote_currency = sqlc.arg(quote_currency)::text
+  AND candle.interval = sqlc.arg(interval)::text
+  AND candle.open_time >= sqlc.arg(start_time)::timestamptz
+  AND candle.open_time < sqlc.arg(end_time)::timestamptz
+  AND EXISTS (
+      SELECT 1
+      FROM provider_asset_mappings AS mapping
+      WHERE mapping.canonical_asset_id = candle.asset_id
+        AND mapping.provider_id = candle.provider_id
+        AND mapping.provider_asset_id = candle.provider_asset_id
+        AND mapping.review_status = 'approved'
+  );
+
+-- name: ListMarketMoverCandidates :many
+SELECT asset.id AS asset_id, asset.symbol, asset.name, asset.asset_type,
+       'USD'::text AS quote_currency, latest.close::text AS latest_close,
+       comparison.close::text AS comparison_close, mapping.provider_id, mapping.provider_asset_id,
+       latest.open_time AS latest_candle_open_time, latest.close_time AS latest_candle_close_time,
+       comparison.open_time AS comparison_candle_open_time, comparison.close_time AS comparison_candle_close_time,
+       latest.received_at, latest.processed_at, latest.freshness
+FROM provider_asset_mappings AS mapping
+JOIN assets AS asset ON asset.id = mapping.canonical_asset_id
+CROSS JOIN LATERAL (
+    SELECT candle.open_time, candle.close_time, candle.close, candle.received_at, candle.processed_at, candle.freshness
+    FROM market_candles AS candle
+    WHERE candle.asset_id = mapping.canonical_asset_id
+      AND candle.provider_id = mapping.provider_id
+      AND candle.provider_asset_id = mapping.provider_asset_id
+      AND candle.quote_currency = 'USD'
+      AND candle.interval = '1d'
+      AND candle.close_time = candle.open_time + interval '1 day'
+      AND candle.close_time <= sqlc.arg(as_of)::timestamptz
+    ORDER BY candle.open_time DESC
+    LIMIT 1
+) AS latest
+JOIN LATERAL (
+    SELECT candle.open_time, candle.close_time, candle.close
+    FROM market_candles AS candle
+    WHERE candle.asset_id = mapping.canonical_asset_id
+      AND candle.provider_id = mapping.provider_id
+      AND candle.provider_asset_id = mapping.provider_asset_id
+      AND candle.quote_currency = 'USD'
+      AND candle.interval = '1d'
+      AND candle.open_time = latest.open_time - (sqlc.arg(window_days)::integer * interval '1 day')
+      AND candle.close_time = candle.open_time + interval '1 day'
+      AND candle.close_time <= sqlc.arg(as_of)::timestamptz
+) AS comparison ON true
+WHERE mapping.review_status = 'approved'
+  AND mapping.canonical_asset_id IS NOT NULL
+  AND (
+      SELECT count(*)
+      FROM market_candles AS series
+      WHERE series.asset_id = mapping.canonical_asset_id
+        AND series.provider_id = mapping.provider_id
+        AND series.provider_asset_id = mapping.provider_asset_id
+        AND series.quote_currency = 'USD'
+        AND series.interval = '1d'
+        AND series.open_time >= comparison.open_time
+        AND series.open_time <= latest.open_time
+        AND series.close_time = series.open_time + interval '1 day'
+        AND series.close_time <= sqlc.arg(as_of)::timestamptz
+  ) = sqlc.arg(window_days)::bigint + 1
+ORDER BY asset.id, mapping.provider_id, mapping.provider_asset_id;
+
 -- name: RecordMarketCandleBackfillAttempt :exec
 INSERT INTO market_candle_backfill_state (
     provider_id, provider_asset_id, quote_currency, interval,

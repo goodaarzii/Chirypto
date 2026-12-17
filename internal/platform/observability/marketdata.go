@@ -33,6 +33,8 @@ type MarketData struct {
 	retentionRowsDeleted   metric.Int64Counter
 	providerCircuitState   metric.Int64Gauge
 	providerCircuitFailure metric.Int64Gauge
+	marketQueryRequests    metric.Int64Counter
+	marketQueryDuration    metric.Float64Histogram
 }
 
 func NewMarketData() (*MarketData, http.Handler, error) {
@@ -80,6 +82,12 @@ func NewMarketData() (*MarketData, http.Handler, error) {
 	if metrics.providerCircuitFailure, err = meter.Int64Gauge("market_provider_circuit_consecutive_failures", metric.WithDescription("Consecutive failed CoinLore operations")); err != nil {
 		return nil, nil, closeMeterProvider(provider, err)
 	}
+	if metrics.marketQueryRequests, err = meter.Int64Counter("market_query_requests", metric.WithDescription("Market read query outcomes by operation and cache result")); err != nil {
+		return nil, nil, closeMeterProvider(provider, err)
+	}
+	if metrics.marketQueryDuration, err = meter.Float64Histogram("market_query_duration_seconds", metric.WithUnit("s"), metric.WithDescription("Market read query duration in seconds")); err != nil {
+		return nil, nil, closeMeterProvider(provider, err)
+	}
 	return metrics, promhttp.HandlerFor(registry, promhttp.HandlerOpts{}), nil
 }
 
@@ -109,6 +117,47 @@ func (m *MarketData) ObserveCollection(provider market.ProviderID, dataset strin
 	}
 	m.polls.Add(ctx, 1, metric.WithAttributes(attrs...))
 	m.pollDuration.Record(ctx, duration.Seconds(), metric.WithAttributes(attrs...))
+}
+
+func (m *MarketData) ObserveMarketQuery(operation, result, cache string, duration time.Duration) {
+	if m == nil || duration < 0 {
+		return
+	}
+	attributes := metric.WithAttributes(
+		attribute.String("operation", boundedMarketQueryOperation(operation)),
+		attribute.String("outcome", boundedMarketQueryOutcome(result)),
+		attribute.String("cache", boundedMarketQueryCache(cache)),
+	)
+	ctx := context.Background()
+	m.marketQueryRequests.Add(ctx, 1, attributes)
+	m.marketQueryDuration.Record(ctx, duration.Seconds(), attributes)
+}
+
+func boundedMarketQueryOperation(value string) string {
+	switch value {
+	case "overview", "asset_list", "asset", "quote", "candles", "movers":
+		return value
+	default:
+		return "unknown"
+	}
+}
+
+func boundedMarketQueryOutcome(value string) string {
+	switch value {
+	case "success", "failure":
+		return value
+	default:
+		return "unknown"
+	}
+}
+
+func boundedMarketQueryCache(value string) string {
+	switch value {
+	case "disabled", "hit", "miss", "read_error", "stale_candidate", "stale", "write_error", "corrupt":
+		return value
+	default:
+		return "unknown"
+	}
 }
 
 func (m *MarketData) RecordPersisted(provider market.ProviderID, dataset string, count int) {

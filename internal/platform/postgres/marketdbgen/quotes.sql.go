@@ -129,6 +129,135 @@ func (q *Queries) DeletePublishedMarketOutboxEvents(ctx context.Context, arg Del
 	return result.RowsAffected(), nil
 }
 
+const findLatestCanonicalMarketQuote = `-- name: FindLatestCanonicalMarketQuote :one
+SELECT quote.asset_id, quote.quote_currency, quote.price::text AS price, quote.provider_id,
+       quote.event_time, quote.received_at, quote.processed_at, quote.freshness
+FROM latest_quotes AS quote
+WHERE quote.asset_id = $1::uuid
+  AND quote.quote_currency = $2::text
+  AND EXISTS (
+      SELECT 1
+      FROM provider_asset_mappings AS mapping
+      WHERE mapping.canonical_asset_id = quote.asset_id
+        AND mapping.provider_id = quote.provider_id
+        AND mapping.review_status = 'approved'
+  )
+ORDER BY quote.event_time DESC, quote.received_at DESC, quote.processed_at DESC, quote.provider_id ASC
+LIMIT 1
+`
+
+type FindLatestCanonicalMarketQuoteParams struct {
+	AssetID       pgtype.UUID `json:"asset_id"`
+	QuoteCurrency string      `json:"quote_currency"`
+}
+
+type FindLatestCanonicalMarketQuoteRow struct {
+	AssetID       pgtype.UUID        `json:"asset_id"`
+	QuoteCurrency string             `json:"quote_currency"`
+	Price         string             `json:"price"`
+	ProviderID    string             `json:"provider_id"`
+	EventTime     pgtype.Timestamptz `json:"event_time"`
+	ReceivedAt    pgtype.Timestamptz `json:"received_at"`
+	ProcessedAt   pgtype.Timestamptz `json:"processed_at"`
+	Freshness     string             `json:"freshness"`
+}
+
+func (q *Queries) FindLatestCanonicalMarketQuote(ctx context.Context, arg FindLatestCanonicalMarketQuoteParams) (FindLatestCanonicalMarketQuoteRow, error) {
+	row := q.db.QueryRow(ctx, findLatestCanonicalMarketQuote, arg.AssetID, arg.QuoteCurrency)
+	var i FindLatestCanonicalMarketQuoteRow
+	err := row.Scan(
+		&i.AssetID,
+		&i.QuoteCurrency,
+		&i.Price,
+		&i.ProviderID,
+		&i.EventTime,
+		&i.ReceivedAt,
+		&i.ProcessedAt,
+		&i.Freshness,
+	)
+	return i, err
+}
+
+const getMarketOverview = `-- name: GetMarketOverview :one
+WITH canonical_assets AS (
+    SELECT asset.id
+    FROM assets AS asset
+    WHERE EXISTS (
+        SELECT 1
+        FROM provider_asset_mappings AS mapping
+        WHERE mapping.canonical_asset_id = asset.id
+          AND mapping.review_status = 'approved'
+    )
+),
+eligible_quotes AS (
+    SELECT DISTINCT ON (quote.asset_id) quote.asset_id, quote.event_time
+    FROM latest_quotes AS quote
+    JOIN canonical_assets AS asset ON asset.id = quote.asset_id
+    WHERE quote.quote_currency = $4::text
+      AND EXISTS (
+          SELECT 1
+          FROM provider_asset_mappings AS mapping
+          WHERE mapping.canonical_asset_id = quote.asset_id
+            AND mapping.provider_id = quote.provider_id
+            AND mapping.review_status = 'approved'
+      )
+    ORDER BY quote.asset_id, quote.event_time DESC, quote.received_at DESC,
+             quote.processed_at DESC, quote.provider_id ASC
+)
+SELECT count(asset.id) AS canonical_asset_count,
+       count(quote.asset_id) AS quoted_asset_count,
+       count(quote.asset_id) FILTER (
+           WHERE quote.event_time >= $1::timestamptz
+             AND quote.event_time <= $2::timestamptz
+       ) AS fresh_quote_count,
+       count(quote.asset_id) FILTER (
+           WHERE quote.event_time < $1::timestamptz
+             AND quote.event_time >= $3::timestamptz
+       ) AS delayed_quote_count,
+       count(quote.asset_id) FILTER (
+           WHERE quote.event_time < $3::timestamptz
+              OR quote.event_time > $2::timestamptz
+       ) AS stale_quote_count,
+       count(asset.id) FILTER (WHERE quote.asset_id IS NULL) AS unquoted_asset_count
+FROM canonical_assets AS asset
+LEFT JOIN eligible_quotes AS quote ON quote.asset_id = asset.id
+`
+
+type GetMarketOverviewParams struct {
+	FreshCutoff   pgtype.Timestamptz `json:"fresh_cutoff"`
+	FutureCutoff  pgtype.Timestamptz `json:"future_cutoff"`
+	DelayedCutoff pgtype.Timestamptz `json:"delayed_cutoff"`
+	QuoteCurrency string             `json:"quote_currency"`
+}
+
+type GetMarketOverviewRow struct {
+	CanonicalAssetCount int64 `json:"canonical_asset_count"`
+	QuotedAssetCount    int64 `json:"quoted_asset_count"`
+	FreshQuoteCount     int64 `json:"fresh_quote_count"`
+	DelayedQuoteCount   int64 `json:"delayed_quote_count"`
+	StaleQuoteCount     int64 `json:"stale_quote_count"`
+	UnquotedAssetCount  int64 `json:"unquoted_asset_count"`
+}
+
+func (q *Queries) GetMarketOverview(ctx context.Context, arg GetMarketOverviewParams) (GetMarketOverviewRow, error) {
+	row := q.db.QueryRow(ctx, getMarketOverview,
+		arg.FreshCutoff,
+		arg.FutureCutoff,
+		arg.DelayedCutoff,
+		arg.QuoteCurrency,
+	)
+	var i GetMarketOverviewRow
+	err := row.Scan(
+		&i.CanonicalAssetCount,
+		&i.QuotedAssetCount,
+		&i.FreshQuoteCount,
+		&i.DelayedQuoteCount,
+		&i.StaleQuoteCount,
+		&i.UnquotedAssetCount,
+	)
+	return i, err
+}
+
 const markMarketOutboxEventPublished = `-- name: MarkMarketOutboxEventPublished :execrows
 UPDATE market_outbox_events
 SET published_at = $1,

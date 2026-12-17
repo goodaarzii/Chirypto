@@ -8,8 +8,77 @@ import "google/protobuf/timestamp.proto";
 
 // MarketDataService exposes internal, read-only market queries to the Public API.
 service MarketDataService {
+  rpc GetOverview(GetOverviewRequest) returns (GetOverviewResponse);
+  rpc ListAssets(ListAssetsRequest) returns (ListAssetsResponse);
+  rpc GetAsset(GetAssetRequest) returns (GetAssetResponse);
   rpc GetQuote(GetQuoteRequest) returns (GetQuoteResponse);
   rpc GetCandles(GetCandlesRequest) returns (GetCandlesResponse);
+  rpc GetMovers(GetMoversRequest) returns (GetMoversResponse);
+}
+
+enum Freshness {
+  FRESHNESS_UNSPECIFIED = 0;
+  FRESHNESS_FRESH = 1;
+  FRESHNESS_DELAYED = 2;
+  FRESHNESS_STALE = 3;
+}
+
+enum MoverDirection {
+  MOVER_DIRECTION_UNSPECIFIED = 0;
+  MOVER_DIRECTION_GAINERS = 1;
+  MOVER_DIRECTION_LOSERS = 2;
+}
+
+enum MoverWindow {
+  MOVER_WINDOW_UNSPECIFIED = 0;
+  MOVER_WINDOW_1D = 1;
+  MOVER_WINDOW_7D = 2;
+  MOVER_WINDOW_30D = 3;
+}
+
+message GetOverviewRequest {
+  string quote_currency = 1;
+}
+
+message GetOverviewResponse {
+  string quote_currency = 1;
+  uint64 canonical_asset_count = 2;
+  uint64 quoted_asset_count = 3;
+  uint64 fresh_quote_count = 4;
+  uint64 delayed_quote_count = 5;
+  uint64 stale_quote_count = 6;
+  uint64 unquoted_asset_count = 7;
+  bool is_stale_cache = 8;
+}
+
+message ListAssetsRequest {
+  string search = 1;
+  // Zero requests the service default; all non-zero values are bounded by the service.
+  uint32 page_size = 2;
+  uint32 offset = 3;
+}
+
+message ListAssetsResponse {
+  repeated Asset assets = 1;
+  uint64 total_count = 2;
+  bool is_stale_cache = 3;
+}
+
+message GetAssetRequest {
+  // Stable internal asset ID; a ticker symbol is not an asset identity.
+  string asset_id = 1;
+}
+
+message GetAssetResponse {
+  Asset asset = 1;
+  bool is_stale_cache = 2;
+}
+
+message Asset {
+  string id = 1;
+  string symbol = 2;
+  string name = 3;
+  string asset_type = 4;
 }
 
 message GetQuoteRequest {
@@ -20,6 +89,7 @@ message GetQuoteRequest {
 
 message GetQuoteResponse {
   Quote quote = 1;
+  bool is_stale_cache = 2;
 }
 
 message Quote {
@@ -32,6 +102,7 @@ message Quote {
   google.protobuf.Timestamp received_at = 6;
   google.protobuf.Timestamp processed_at = 7;
   bool is_stale = 8;
+  Freshness freshness = 9;
 }
 
 message GetCandlesRequest {
@@ -45,13 +116,13 @@ message GetCandlesRequest {
   google.protobuf.Timestamp end_time = 5;
   // Zero requests the service default; all non-zero values are bounded by the service.
   uint32 page_size = 6;
-  // Opaque continuation token returned by the service.
-  string page_token = 7;
+  uint32 offset = 7;
 }
 
 message GetCandlesResponse {
   repeated Candle candles = 1;
-  string next_page_token = 2;
+  uint64 total_count = 2;
+  bool is_stale_cache = 3;
 }
 
 message Candle {
@@ -69,4 +140,40 @@ message Candle {
   string provider_id = 11;
   google.protobuf.Timestamp received_at = 12;
   google.protobuf.Timestamp processed_at = 13;
+  string provider_asset_id = 14;
+  Freshness freshness = 15;
+}
+
+message GetMoversRequest {
+  MoverDirection direction = 1;
+  MoverWindow window = 2;
+  string quote_currency = 3;
+  // Zero requests the service default; all non-zero values are bounded by the service.
+  uint32 page_size = 4;
+  uint32 offset = 5;
+}
+
+message GetMoversResponse {
+  repeated Mover movers = 1;
+  uint64 total_count = 2;
+  bool is_stale_cache = 3;
+}
+
+message Mover {
+  Asset asset = 1;
+  string quote_currency = 2;
+  MoverWindow window = 3;
+  // Close values and percentage change are exact decimal strings.
+  string latest_close = 4;
+  string comparison_close = 5;
+  string percent_change = 6;
+  string provider_id = 7;
+  string provider_asset_id = 8;
+  google.protobuf.Timestamp latest_candle_open_time = 9;
+  google.protobuf.Timestamp latest_candle_close_time = 10;
+  google.protobuf.Timestamp comparison_candle_open_time = 11;
+  google.protobuf.Timestamp received_at = 12;
+  google.protobuf.Timestamp processed_at = 13;
+  Freshness freshness = 14;
+  google.protobuf.Timestamp comparison_candle_close_time = 15;
 }

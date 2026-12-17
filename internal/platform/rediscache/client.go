@@ -53,6 +53,23 @@ return count
 `
 
 func NewClient(ctx context.Context, connectionURL string, settings Settings) (*Client, error) {
+	if ctx == nil {
+		return nil, errors.New("Redis client context is required")
+	}
+	client, err := NewClientWithoutPing(connectionURL, settings)
+	if err != nil {
+		return nil, err
+	}
+	connectCtx, cancel := context.WithTimeout(ctx, settings.ConnectTimeout)
+	defer cancel()
+	if err := client.client.Ping(connectCtx).Err(); err != nil {
+		_ = client.Close()
+		return nil, errors.New("Redis dependency is unavailable")
+	}
+	return client, nil
+}
+
+func NewClientWithoutPing(connectionURL string, settings Settings) (*Client, error) {
 	if err := validateSettings(settings); err != nil {
 		return nil, err
 	}
@@ -71,15 +88,7 @@ func NewClient(ctx context.Context, connectionURL string, settings Settings) (*C
 	options.MaxRetries = settings.MaxRetries
 	options.MinRetryBackoff = settings.MinRetryBackoff
 	options.MaxRetryBackoff = settings.MaxRetryBackoff
-	client := redis.NewClient(options)
-
-	connectCtx, cancel := context.WithTimeout(ctx, settings.ConnectTimeout)
-	defer cancel()
-	if err := client.Ping(connectCtx).Err(); err != nil {
-		_ = client.Close()
-		return nil, errors.New("Redis dependency is unavailable")
-	}
-	return &Client{client: client}, nil
+	return &Client{client: redis.NewClient(options)}, nil
 }
 
 func (c *Client) Check(ctx context.Context) error {
@@ -106,6 +115,34 @@ func (c *Client) Allow(ctx context.Context, key string, limit int64, window time
 	return count <= limit, nil
 }
 
+func (c *Client) Get(ctx context.Context, key string) ([]byte, bool, error) {
+	if c == nil || c.client == nil || ctx == nil || len(key) == 0 || len(key) > 256 {
+		return nil, false, errors.New("invalid Redis cache read")
+	}
+	value, err := c.client.Get(ctx, key).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, errors.New("Redis cache read failed")
+	}
+	if len(value) > maximumCacheValueSize {
+		return nil, false, errors.New("Redis cache value exceeds the size limit")
+	}
+	return value, true, nil
+}
+
+func (c *Client) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error {
+	if c == nil || c.client == nil || ctx == nil || len(key) == 0 || len(key) > 256 ||
+		len(value) == 0 || len(value) > maximumCacheValueSize || ttl < time.Millisecond || ttl > 24*time.Hour {
+		return errors.New("invalid Redis cache write")
+	}
+	if err := c.client.Set(ctx, key, value, ttl).Err(); err != nil {
+		return errors.New("Redis cache write failed")
+	}
+	return nil
+}
+
 func (c *Client) Close() error {
 	if c == nil || c.client == nil {
 		return nil
@@ -123,3 +160,5 @@ func validateSettings(settings Settings) error {
 	}
 	return nil
 }
+
+const maximumCacheValueSize = 1024 * 1024

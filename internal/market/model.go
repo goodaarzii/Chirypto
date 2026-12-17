@@ -10,8 +10,12 @@ import (
 
 var (
 	ErrAssetNotFound           = errors.New("market asset not found")
+	ErrQuoteNotFound           = errors.New("market quote not found")
 	ErrProviderMappingNotFound = errors.New("provider asset mapping not found")
 )
+
+const QuoteCurrencyUSD = "USD"
+const CandleIntervalDaily = "1d"
 
 type AssetType string
 

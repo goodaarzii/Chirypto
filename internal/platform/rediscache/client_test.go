@@ -32,6 +32,20 @@ func TestNewClientFailureIsBoundedAndRedacted(t *testing.T) {
 	}
 }
 
+func TestNewClientWithoutPingAllowsMarketDataStartupDuringRedisOutage(t *testing.T) {
+	client, err := NewClientWithoutPing("redis://:secret@127.0.0.1:1/0", DefaultSettings())
+	if err != nil {
+		t.Fatalf("construct lazy Redis client: %v", err)
+	}
+	defer client.Close()
+	if _, found, err := client.Get(context.Background(), "market:read:v1:test:key"); err == nil || found {
+		t.Fatalf("Redis read result = found %v, error %v; want outage error", found, err)
+	}
+	if err := client.Set(context.Background(), "market:read:v1:test:key", []byte("value"), time.Second); err == nil {
+		t.Fatal("Redis cache write succeeded without a Redis server")
+	}
+}
+
 func TestClientCloseIsSafeForNil(t *testing.T) {
 	var client *Client
 	if err := client.Close(); err != nil {

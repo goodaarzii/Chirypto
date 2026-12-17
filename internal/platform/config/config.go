@@ -32,18 +32,22 @@ const (
 )
 
 type Config struct {
-	Environment            Environment
-	LogLevel               slog.Level
-	HTTPAddress            string
-	GRPCAddress            string
-	MetricsAddress         string
-	DatabaseURL            string
-	RedisURL               string
-	NATSURL                string
-	MarketDataPollEnabled  bool
-	MarketDataPollInterval time.Duration
-	AuthJWT                JWTKeyConfig
-	RefreshTokenKeys       RefreshTokenKeyConfig
+	Environment                    Environment
+	LogLevel                       slog.Level
+	HTTPAddress                    string
+	GRPCAddress                    string
+	MarketDataGRPCAddress          string
+	MarketDataGRPCClientTLS        GRPCClientTLSConfig
+	MarketDataGRPCServerTLS        GRPCServerTLSConfig
+	MarketDataPublicDisplayEnabled bool
+	MetricsAddress                 string
+	DatabaseURL                    string
+	RedisURL                       string
+	NATSURL                        string
+	MarketDataPollEnabled          bool
+	MarketDataPollInterval         time.Duration
+	AuthJWT                        JWTKeyConfig
+	RefreshTokenKeys               RefreshTokenKeyConfig
 }
 
 type JWTKeyConfig struct {
@@ -55,6 +59,26 @@ type JWTKeyConfig struct {
 type RefreshTokenKeyConfig struct {
 	ActiveKeyID string
 	Keys        map[string][]byte
+}
+
+type GRPCClientTLSConfig struct {
+	RootCAFile      string
+	CertificateFile string
+	PrivateKeyFile  string
+}
+
+func (c GRPCClientTLSConfig) Enabled() bool {
+	return c.RootCAFile != "" && c.CertificateFile != "" && c.PrivateKeyFile != ""
+}
+
+type GRPCServerTLSConfig struct {
+	CertificateFile string
+	PrivateKeyFile  string
+	ClientCAFile    string
+}
+
+func (c GRPCServerTLSConfig) Enabled() bool {
+	return c.CertificateFile != "" && c.PrivateKeyFile != "" && c.ClientCAFile != ""
 }
 
 func Load() (Config, error) {
@@ -120,7 +144,31 @@ func loadFor(lookupEnv func(string) (string, bool), service Service) (Config, er
 			return Config{}, err
 		}
 	}
+	if service == API {
+		grpcAddress, err := marketDataGRPCTarget(lookupEnv, cfg.Environment)
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.MarketDataGRPCAddress = grpcAddress
+		cfg.MarketDataGRPCClientTLS, err = marketDataGRPCClientTLSConfig(lookupEnv, cfg.Environment)
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.MarketDataPublicDisplayEnabled, err = marketDataPublicDisplayEnabled(lookupEnv, cfg.Environment)
+		if err != nil {
+			return Config{}, err
+		}
+	}
 	if service == MarketData {
+		grpcAddress, err := marketDataGRPCAddress(lookupEnv, cfg.Environment)
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.GRPCAddress = grpcAddress
+		cfg.MarketDataGRPCServerTLS, err = marketDataGRPCServerTLSConfig(lookupEnv, cfg.Environment)
+		if err != nil {
+			return Config{}, err
+		}
 		cfg.MarketDataPollEnabled, err = marketDataPollEnabled(lookupEnv)
 		if err != nil {
 			return Config{}, err
@@ -132,19 +180,6 @@ func loadFor(lookupEnv func(string) (string, bool), service Service) (Config, er
 		if cfg.MarketDataPollEnabled && cfg.DatabaseURL == "" {
 			return Config{}, errors.New("CHIRYPTO_MARKETDATA_DATABASE_URL must be configured when market data polling is enabled")
 		}
-		grpcAddress := "127.0.0.1:9090"
-		grpcEnvName := "CHIRYPTO_MARKETDATA_GRPC_ADDR"
-		grpcValue, grpcExists := lookupEnv(grpcEnvName)
-		if cfg.Environment == Production && !grpcExists {
-			return Config{}, errors.New(grpcEnvName + " must be set in production")
-		}
-		if grpcExists {
-			grpcAddress = strings.TrimSpace(grpcValue)
-		}
-		if err := validateAddress(grpcAddress); err != nil {
-			return Config{}, errors.New(grpcEnvName + " must be a host:port with a port between 1 and 65535")
-		}
-		cfg.GRPCAddress = grpcAddress
 	}
 	if service == API {
 		cfg.AuthJWT, err = loadJWTKeyConfig(lookupEnv, cfg.Environment)
@@ -453,6 +488,95 @@ func serviceAddress(service Service) (envName, defaultAddress string, ok bool) {
 	default:
 		return "", "", false
 	}
+}
+
+func marketDataGRPCAddress(lookupEnv func(string) (string, bool), environment Environment) (string, error) {
+	const envName = "CHIRYPTO_MARKETDATA_GRPC_ADDR"
+	return configuredGRPCAddress(lookupEnv, environment, envName)
+}
+
+func marketDataGRPCTarget(lookupEnv func(string) (string, bool), environment Environment) (string, error) {
+	const envName = "CHIRYPTO_MARKETDATA_GRPC_TARGET"
+	return configuredGRPCAddress(lookupEnv, environment, envName)
+}
+
+func configuredGRPCAddress(lookupEnv func(string) (string, bool), environment Environment, envName string) (string, error) {
+	address := "127.0.0.1:9090"
+	value, exists := lookupEnv(envName)
+	if environment == Production && !exists {
+		return "", errors.New(envName + " must be set in production")
+	}
+	if exists {
+		address = strings.TrimSpace(value)
+	}
+	if err := validateAddress(address); err != nil {
+		return "", errors.New(envName + " must be a host:port with a port between 1 and 65535")
+	}
+	return address, nil
+}
+
+func marketDataGRPCClientTLSConfig(lookupEnv func(string) (string, bool), environment Environment) (GRPCClientTLSConfig, error) {
+	envNames := []string{
+		"CHIRYPTO_MARKETDATA_GRPC_CA_FILE",
+		"CHIRYPTO_API_GRPC_CLIENT_CERT_FILE",
+		"CHIRYPTO_API_GRPC_CLIENT_KEY_FILE",
+	}
+	files, err := configuredGRPCTLSFiles(lookupEnv, environment, envNames)
+	if err != nil {
+		return GRPCClientTLSConfig{}, err
+	}
+	return GRPCClientTLSConfig{RootCAFile: files[0], CertificateFile: files[1], PrivateKeyFile: files[2]}, nil
+}
+
+func marketDataGRPCServerTLSConfig(lookupEnv func(string) (string, bool), environment Environment) (GRPCServerTLSConfig, error) {
+	envNames := []string{
+		"CHIRYPTO_MARKETDATA_GRPC_SERVER_CERT_FILE",
+		"CHIRYPTO_MARKETDATA_GRPC_SERVER_KEY_FILE",
+		"CHIRYPTO_MARKETDATA_GRPC_CLIENT_CA_FILE",
+	}
+	files, err := configuredGRPCTLSFiles(lookupEnv, environment, envNames)
+	if err != nil {
+		return GRPCServerTLSConfig{}, err
+	}
+	return GRPCServerTLSConfig{CertificateFile: files[0], PrivateKeyFile: files[1], ClientCAFile: files[2]}, nil
+}
+
+func configuredGRPCTLSFiles(lookupEnv func(string) (string, bool), environment Environment, envNames []string) ([]string, error) {
+	files := make([]string, len(envNames))
+	configured := 0
+	for index, envName := range envNames {
+		if value, exists := lookupEnv(envName); exists {
+			files[index] = strings.TrimSpace(value)
+		}
+		if files[index] != "" {
+			configured++
+		}
+	}
+	if environment == Production {
+		for index, file := range files {
+			if file == "" {
+				return nil, errors.New(envNames[index] + " must be set in production")
+			}
+		}
+	}
+	if configured != 0 && configured != len(envNames) {
+		return nil, errors.New("gRPC mutual TLS certificate, key, and CA file paths must be configured together")
+	}
+	return files, nil
+}
+
+func marketDataPublicDisplayEnabled(lookupEnv func(string) (string, bool), environment Environment) (bool, error) {
+	const envName = "CHIRYPTO_MARKETDATA_PUBLIC_DISPLAY_ENABLED"
+	enabled := environment != Production
+	value, exists := lookupEnv(envName)
+	if !exists {
+		return enabled, nil
+	}
+	parsed, err := strconv.ParseBool(strings.TrimSpace(value))
+	if err != nil {
+		return false, errors.New(envName + " must be true or false")
+	}
+	return parsed, nil
 }
 
 func validateAddress(address string) error {

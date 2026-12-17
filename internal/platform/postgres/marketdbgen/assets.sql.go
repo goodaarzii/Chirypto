@@ -11,6 +11,29 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const countCanonicalMarketAssets = `-- name: CountCanonicalMarketAssets :one
+SELECT count(*)
+FROM assets AS asset
+WHERE EXISTS (
+    SELECT 1
+    FROM provider_asset_mappings AS mapping
+    WHERE mapping.canonical_asset_id = asset.id
+      AND mapping.review_status = 'approved'
+)
+  AND (
+      $1::text = ''
+      OR strpos(lower(asset.symbol), lower($1::text)) > 0
+      OR strpos(lower(asset.name), lower($1::text)) > 0
+  )
+`
+
+func (q *Queries) CountCanonicalMarketAssets(ctx context.Context, search string) (int64, error) {
+	row := q.db.QueryRow(ctx, countCanonicalMarketAssets, search)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const createMarketAsset = `-- name: CreateMarketAsset :exec
 INSERT INTO assets (id, symbol, name, asset_type, created_at, updated_at)
 VALUES ($1, $2, $3, $4, $5, $5)
@@ -90,6 +113,32 @@ func (q *Queries) CreateProviderAssetMapping(ctx context.Context, arg CreateProv
 		arg.ReviewedAt,
 	)
 	return err
+}
+
+const findCanonicalMarketAssetByID = `-- name: FindCanonicalMarketAssetByID :one
+SELECT asset.id, asset.symbol, asset.name, asset.asset_type, asset.created_at, asset.updated_at
+FROM assets AS asset
+WHERE asset.id = $1::uuid
+  AND EXISTS (
+      SELECT 1
+      FROM provider_asset_mappings AS mapping
+      WHERE mapping.canonical_asset_id = asset.id
+        AND mapping.review_status = 'approved'
+  )
+`
+
+func (q *Queries) FindCanonicalMarketAssetByID(ctx context.Context, assetID pgtype.UUID) (Asset, error) {
+	row := q.db.QueryRow(ctx, findCanonicalMarketAssetByID, assetID)
+	var i Asset
+	err := row.Scan(
+		&i.ID,
+		&i.Symbol,
+		&i.Name,
+		&i.AssetType,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const findMarketAssetByID = `-- name: FindMarketAssetByID :one
@@ -173,6 +222,58 @@ func (q *Queries) FindProviderAssetMapping(ctx context.Context, arg FindProvider
 		&i.ReviewedAt,
 	)
 	return i, err
+}
+
+const listCanonicalMarketAssets = `-- name: ListCanonicalMarketAssets :many
+SELECT asset.id, asset.symbol, asset.name, asset.asset_type, asset.created_at, asset.updated_at
+FROM assets AS asset
+WHERE EXISTS (
+    SELECT 1
+    FROM provider_asset_mappings AS mapping
+    WHERE mapping.canonical_asset_id = asset.id
+      AND mapping.review_status = 'approved'
+)
+  AND (
+      $1::text = ''
+      OR strpos(lower(asset.symbol), lower($1::text)) > 0
+      OR strpos(lower(asset.name), lower($1::text)) > 0
+  )
+ORDER BY lower(asset.symbol), lower(asset.name), asset.id
+LIMIT $3::integer
+OFFSET $2::integer
+`
+
+type ListCanonicalMarketAssetsParams struct {
+	Search     string `json:"search"`
+	PageOffset int32  `json:"page_offset"`
+	PageSize   int32  `json:"page_size"`
+}
+
+func (q *Queries) ListCanonicalMarketAssets(ctx context.Context, arg ListCanonicalMarketAssetsParams) ([]Asset, error) {
+	rows, err := q.db.Query(ctx, listCanonicalMarketAssets, arg.Search, arg.PageOffset, arg.PageSize)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Asset
+	for rows.Next() {
+		var i Asset
+		if err := rows.Scan(
+			&i.ID,
+			&i.Symbol,
+			&i.Name,
+			&i.AssetType,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listMarketProviderMappings = `-- name: ListMarketProviderMappings :many

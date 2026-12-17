@@ -40,6 +40,8 @@ func TestMarketDataPrometheusExporterExposesOperationalMetrics(t *testing.T) {
 	metrics.ObserveRetention(ingest.RetentionResult{CandlesDeleted: 3, PublishedOutboxEventsDeleted: 1}, nil)
 	metrics.RecordProviderHealth("coinlore.v2", "open", 3)
 	metrics.RecordProviderHealth("coinlore.v2", "closed", 0)
+	metrics.ObserveMarketQuery("overview", "success", "hit", 10*time.Millisecond)
+	metrics.ObserveMarketQuery("asset_id:secret", "unexpected", "provider_private", 20*time.Millisecond)
 
 	request := httptest.NewRequest(http.MethodGet, "/metrics", nil)
 	response := httptest.NewRecorder()
@@ -62,7 +64,14 @@ func TestMarketDataPrometheusExporterExposesOperationalMetrics(t *testing.T) {
 		"market_outbox_retries_total",
 		"market_retention_rows_deleted_total",
 		"market_provider_circuit_state",
+		"market_query_requests_total",
+		"market_query_duration_seconds",
 		"outcome=\"success\"",
+		"operation=\"overview\"",
+		"cache=\"hit\"",
+		"operation=\"unknown\"",
+		"outcome=\"unknown\"",
+		"cache=\"unknown\"",
 		"reason=\"invalid_decimal\"",
 		"reason=\"invalid_provider_asset\"",
 		"provider=\"coinlore.v2\"",
@@ -85,7 +94,8 @@ func TestMarketDataPrometheusExporterExposesOperationalMetrics(t *testing.T) {
 			t.Errorf("metrics output missing %s sample with value %s and labels %v:\n%s", sample.name, sample.value, sample.labels, text)
 		}
 	}
-	if strings.Contains(text, "provider_asset_id") || strings.Contains(text, "event_body") {
+	if strings.Contains(text, "provider_asset_id") || strings.Contains(text, "event_body") ||
+		strings.Contains(text, "asset_id:secret") || strings.Contains(text, "provider_private") {
 		t.Fatalf("metrics output exposed provider identity or event payload details:\n%s", text)
 	}
 }

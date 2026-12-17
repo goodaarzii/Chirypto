@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/goodaarzii/Chirypto/internal/app/marketread"
 	"github.com/goodaarzii/Chirypto/internal/market"
 	"github.com/goodaarzii/Chirypto/internal/market/ingest"
 	"github.com/goodaarzii/Chirypto/internal/platform/postgres/marketdbgen"
@@ -369,6 +370,220 @@ func (r *Repository) FindAssetsBySymbol(ctx context.Context, symbol string) ([]m
 	return assets, nil
 }
 
+func (r *Repository) GetMarketOverview(ctx context.Context, quoteCurrency string, now time.Time, policy market.FreshnessPolicy) (marketread.Overview, error) {
+	if r == nil || r.queries == nil {
+		return marketread.Overview{}, errors.New("market repository is not initialized")
+	}
+	if ctx == nil || quoteCurrency != market.QuoteCurrencyUSD || now.IsZero() || policy.Validate() != nil {
+		return marketread.Overview{}, errors.New("market overview query is invalid")
+	}
+	row, err := r.queries.GetMarketOverview(ctx, marketdbgen.GetMarketOverviewParams{
+		FreshCutoff: timestampValue(now.Add(-policy.FreshFor)), FutureCutoff: timestampValue(now.Add(policy.MaximumFutureSkew)),
+		DelayedCutoff: timestampValue(now.Add(-policy.DelayedFor)), QuoteCurrency: quoteCurrency,
+	})
+	if err != nil {
+		return marketread.Overview{}, fmt.Errorf("%w: get market overview: %w", marketread.ErrDependencyUnavailable, err)
+	}
+	if row.CanonicalAssetCount < 0 || row.QuotedAssetCount < 0 || row.QuotedAssetCount > row.CanonicalAssetCount ||
+		row.FreshQuoteCount < 0 || row.DelayedQuoteCount < 0 || row.StaleQuoteCount < 0 || row.UnquotedAssetCount < 0 ||
+		row.FreshQuoteCount+row.DelayedQuoteCount+row.StaleQuoteCount != row.QuotedAssetCount ||
+		row.UnquotedAssetCount+row.QuotedAssetCount != row.CanonicalAssetCount {
+		return marketread.Overview{}, errors.New("market overview query returned inconsistent counts")
+	}
+	return marketread.Overview{
+		QuoteCurrency: quoteCurrency, CanonicalAssetCount: row.CanonicalAssetCount, QuotedAssetCount: row.QuotedAssetCount,
+		FreshQuoteCount: row.FreshQuoteCount, DelayedQuoteCount: row.DelayedQuoteCount, StaleQuoteCount: row.StaleQuoteCount,
+		UnquotedAssetCount: row.UnquotedAssetCount,
+	}, nil
+}
+
+func (r *Repository) ListCanonicalAssets(ctx context.Context, search string, pageSize, offset int) (marketread.AssetPage, error) {
+	if r == nil || r.queries == nil {
+		return marketread.AssetPage{}, errors.New("market repository is not initialized")
+	}
+	if ctx == nil || len(search) > marketread.MaximumSearchSize || pageSize < 1 || pageSize > marketread.MaximumPageSize || offset < 0 || offset > marketread.MaximumPageOffset {
+		return marketread.AssetPage{}, errors.New("canonical market asset query is invalid")
+	}
+	totalCount, err := r.queries.CountCanonicalMarketAssets(ctx, search)
+	if err != nil {
+		return marketread.AssetPage{}, fmt.Errorf("%w: count canonical market assets: %w", marketread.ErrDependencyUnavailable, err)
+	}
+	rows, err := r.queries.ListCanonicalMarketAssets(ctx, marketdbgen.ListCanonicalMarketAssetsParams{
+		Search: search, PageOffset: int32(offset), PageSize: int32(pageSize),
+	})
+	if err != nil {
+		return marketread.AssetPage{}, fmt.Errorf("%w: list canonical market assets: %w", marketread.ErrDependencyUnavailable, err)
+	}
+	assets := make([]market.Asset, 0, len(rows))
+	for _, row := range rows {
+		assetID, err := uuidFromDB(row.ID)
+		if err != nil {
+			return marketread.AssetPage{}, fmt.Errorf("decode canonical market asset ID: %w", err)
+		}
+		asset := market.Asset{ID: assetID, Symbol: row.Symbol, Name: row.Name, AssetType: market.AssetType(row.AssetType)}
+		if err := asset.Validate(); err != nil {
+			return marketread.AssetPage{}, fmt.Errorf("validate canonical market asset: %w", err)
+		}
+		assets = append(assets, asset)
+	}
+	return marketread.AssetPage{Assets: assets, TotalCount: totalCount}, nil
+}
+
+func (r *Repository) FindCanonicalAsset(ctx context.Context, id uuid.UUID) (market.Asset, error) {
+	if r == nil || r.queries == nil {
+		return market.Asset{}, errors.New("market repository is not initialized")
+	}
+	if ctx == nil || id == uuid.Nil {
+		return market.Asset{}, errors.New("canonical market asset ID is invalid")
+	}
+	row, err := r.queries.FindCanonicalMarketAssetByID(ctx, uuidValue(id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return market.Asset{}, market.ErrAssetNotFound
+	}
+	if err != nil {
+		return market.Asset{}, fmt.Errorf("%w: find canonical market asset: %w", marketread.ErrDependencyUnavailable, err)
+	}
+	assetID, err := uuidFromDB(row.ID)
+	if err != nil {
+		return market.Asset{}, fmt.Errorf("decode canonical market asset ID: %w", err)
+	}
+	asset := market.Asset{ID: assetID, Symbol: row.Symbol, Name: row.Name, AssetType: market.AssetType(row.AssetType)}
+	if err := asset.Validate(); err != nil {
+		return market.Asset{}, fmt.Errorf("validate canonical market asset: %w", err)
+	}
+	return asset, nil
+}
+
+func (r *Repository) FindLatestCanonicalQuote(ctx context.Context, id uuid.UUID, quoteCurrency string) (market.Quote, error) {
+	if r == nil || r.queries == nil {
+		return market.Quote{}, errors.New("market repository is not initialized")
+	}
+	if ctx == nil || id == uuid.Nil || quoteCurrency != market.QuoteCurrencyUSD {
+		return market.Quote{}, errors.New("canonical market quote query is invalid")
+	}
+	row, err := r.queries.FindLatestCanonicalMarketQuote(ctx, marketdbgen.FindLatestCanonicalMarketQuoteParams{
+		AssetID: uuidValue(id), QuoteCurrency: quoteCurrency,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return market.Quote{}, market.ErrQuoteNotFound
+	}
+	if err != nil {
+		return market.Quote{}, fmt.Errorf("%w: find latest canonical market quote: %w", marketread.ErrDependencyUnavailable, err)
+	}
+	assetID, err := uuidFromDB(row.AssetID)
+	if err != nil {
+		return market.Quote{}, fmt.Errorf("decode canonical market quote asset ID: %w", err)
+	}
+	if !row.EventTime.Valid || !row.ReceivedAt.Valid || !row.ProcessedAt.Valid {
+		return market.Quote{}, errors.New("canonical market quote timestamps are missing")
+	}
+	quote := market.Quote{
+		AssetID: assetID, QuoteCurrency: row.QuoteCurrency, Price: market.Decimal(row.Price), ProviderID: market.ProviderID(row.ProviderID),
+		EventTime: row.EventTime.Time.UTC(), ReceivedAt: row.ReceivedAt.Time.UTC(), ProcessedAt: row.ProcessedAt.Time.UTC(),
+		Freshness: market.Freshness(row.Freshness),
+	}
+	if err := quote.Validate(); err != nil {
+		return market.Quote{}, fmt.Errorf("validate persisted canonical market quote: %w", err)
+	}
+	return quote, nil
+}
+
+func (r *Repository) ListCanonicalCandles(ctx context.Context, assetID uuid.UUID, quoteCurrency, interval string, startTime, endTime time.Time, pageSize, offset int) (marketread.CandlePage, error) {
+	if r == nil || r.queries == nil {
+		return marketread.CandlePage{}, errors.New("market repository is not initialized")
+	}
+	_, startOffset := startTime.Zone()
+	_, endOffset := endTime.Zone()
+	if ctx == nil || assetID == uuid.Nil || quoteCurrency != market.QuoteCurrencyUSD || interval != market.CandleIntervalDaily ||
+		startTime.IsZero() || endTime.IsZero() || startOffset != 0 || endOffset != 0 || !startTime.Before(endTime) ||
+		endTime.Sub(startTime) > marketread.MaximumCandleHistory || pageSize < 1 || pageSize > marketread.MaximumPageSize ||
+		offset < 0 || offset > marketread.MaximumPageOffset {
+		return marketread.CandlePage{}, errors.New("canonical market candle query is invalid")
+	}
+	params := marketdbgen.CountCanonicalMarketCandlesParams{
+		AssetID: uuidValue(assetID), QuoteCurrency: quoteCurrency, Interval: interval,
+		StartTime: timestampValue(startTime.UTC()), EndTime: timestampValue(endTime.UTC()),
+	}
+	totalCount, err := r.queries.CountCanonicalMarketCandles(ctx, params)
+	if err != nil {
+		return marketread.CandlePage{}, fmt.Errorf("%w: count canonical market candles: %w", marketread.ErrDependencyUnavailable, err)
+	}
+	rows, err := r.queries.ListCanonicalMarketCandles(ctx, marketdbgen.ListCanonicalMarketCandlesParams{
+		AssetID: uuidValue(assetID), QuoteCurrency: quoteCurrency, Interval: interval,
+		StartTime: timestampValue(startTime.UTC()), EndTime: timestampValue(endTime.UTC()),
+		PageOffset: int32(offset), PageSize: int32(pageSize),
+	})
+	if err != nil {
+		return marketread.CandlePage{}, fmt.Errorf("%w: list canonical market candles: %w", marketread.ErrDependencyUnavailable, err)
+	}
+	candles := make([]market.Candle, 0, len(rows))
+	for _, row := range rows {
+		rowAssetID, err := uuidFromDB(row.AssetID)
+		if err != nil {
+			return marketread.CandlePage{}, fmt.Errorf("decode canonical market candle asset ID: %w", err)
+		}
+		if !row.OpenTime.Valid || !row.CloseTime.Valid || !row.ReceivedAt.Valid || !row.ProcessedAt.Valid {
+			return marketread.CandlePage{}, errors.New("canonical market candle timestamps are missing")
+		}
+		candle := market.Candle{
+			AssetID: rowAssetID, QuoteCurrency: row.QuoteCurrency, Interval: row.Interval,
+			Open: market.Decimal(row.Open), High: market.Decimal(row.High), Low: market.Decimal(row.Low),
+			Close: market.Decimal(row.Close), Volume: market.Decimal(row.Volume),
+			OpenTime: row.OpenTime.Time.UTC(), CloseTime: row.CloseTime.Time.UTC(),
+			ProviderID: market.ProviderID(row.ProviderID), ProviderAssetID: row.ProviderAssetID,
+			ReceivedAt: row.ReceivedAt.Time.UTC(), ProcessedAt: row.ProcessedAt.Time.UTC(), Freshness: market.Freshness(row.Freshness),
+		}
+		if err := candle.Validate(); err != nil || candle.AssetID != assetID || candle.QuoteCurrency != quoteCurrency ||
+			candle.Interval != interval || candle.OpenTime.Before(startTime) || !candle.OpenTime.Before(endTime) {
+			return marketread.CandlePage{}, errors.New("persisted canonical market candle is invalid")
+		}
+		candles = append(candles, candle)
+	}
+	if totalCount < 0 || int64(len(candles)) > totalCount {
+		return marketread.CandlePage{}, errors.New("canonical market candle query returned inconsistent counts")
+	}
+	return marketread.CandlePage{Candles: candles, TotalCount: totalCount}, nil
+}
+
+func (r *Repository) ListMoverCandidates(ctx context.Context, windowDays int, asOf time.Time) ([]marketread.MoverCandidate, error) {
+	if r == nil || r.queries == nil {
+		return nil, errors.New("market repository is not initialized")
+	}
+	if ctx == nil || (windowDays != 1 && windowDays != 7 && windowDays != 30) || asOf.IsZero() {
+		return nil, errors.New("market mover query is invalid")
+	}
+	rows, err := r.queries.ListMarketMoverCandidates(ctx, marketdbgen.ListMarketMoverCandidatesParams{
+		AsOf: timestampValue(asOf.UTC()), WindowDays: int32(windowDays),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%w: list market mover candidates: %w", marketread.ErrDependencyUnavailable, err)
+	}
+	candidates := make([]marketread.MoverCandidate, 0, len(rows))
+	for _, row := range rows {
+		assetID, err := uuidFromDB(row.AssetID)
+		if err != nil {
+			return nil, fmt.Errorf("decode market mover asset ID: %w", err)
+		}
+		if !row.LatestCandleOpenTime.Valid || !row.LatestCandleCloseTime.Valid || !row.ComparisonCandleOpenTime.Valid ||
+			!row.ComparisonCandleCloseTime.Valid || !row.ReceivedAt.Valid || !row.ProcessedAt.Valid {
+			return nil, errors.New("market mover timestamps are missing")
+		}
+		asset := market.Asset{ID: assetID, Symbol: row.Symbol, Name: row.Name, AssetType: market.AssetType(row.AssetType)}
+		if err := asset.Validate(); err != nil {
+			return nil, fmt.Errorf("validate market mover asset: %w", err)
+		}
+		candidates = append(candidates, marketread.MoverCandidate{
+			Asset: asset, QuoteCurrency: row.QuoteCurrency, LatestClose: market.Decimal(row.LatestClose),
+			ComparisonClose: market.Decimal(row.ComparisonClose), ProviderID: market.ProviderID(row.ProviderID),
+			ProviderAssetID: row.ProviderAssetID, LatestCandleOpenTime: row.LatestCandleOpenTime.Time.UTC(),
+			LatestCandleCloseTime: row.LatestCandleCloseTime.Time.UTC(), ComparisonCandleOpenTime: row.ComparisonCandleOpenTime.Time.UTC(),
+			ComparisonCandleCloseTime: row.ComparisonCandleCloseTime.Time.UTC(), ReceivedAt: row.ReceivedAt.Time.UTC(),
+			ProcessedAt: row.ProcessedAt.Time.UTC(), Freshness: market.Freshness(row.Freshness),
+		})
+	}
+	return candidates, nil
+}
+
 func (r *Repository) DiscoverProviderAssets(ctx context.Context, provider market.ProviderID, assets []market.ProviderAsset, seenAt time.Time) (discovered []market.ProviderAssetMapping, resultErr error) {
 	if r == nil || r.pool == nil || r.queries == nil {
 		return nil, errors.New("market repository is not initialized")
@@ -602,6 +817,7 @@ func timestampValue(value time.Time) pgtype.Timestamptz {
 
 var (
 	_ market.AssetRepository           = (*Repository)(nil)
+	_ marketread.Repository            = (*Repository)(nil)
 	_ market.ProviderMappingRepository = (*Repository)(nil)
 	_ ingest.QuoteStore                = (*Repository)(nil)
 	_ ingest.QuoteOutboxStore          = (*Repository)(nil)
