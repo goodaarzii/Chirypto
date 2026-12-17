@@ -32,10 +32,11 @@ INSERT INTO provider_asset_mappings (
     source_symbol, source_name, first_seen_at, last_seen_at, reviewed_at
 )
 SELECT sqlc.arg(provider_id)::text, discovered.provider_asset_id, NULL::uuid, 'pending_review'::text,
-       discovered.source_symbol, discovered.source_name, sqlc.arg(first_seen_at)::timestamptz,
-       sqlc.arg(first_seen_at)::timestamptz, NULL::timestamptz
+       discovered.source_symbol, discovered.source_name, sqlc.arg(seen_at)::timestamptz,
+       sqlc.arg(seen_at)::timestamptz, NULL::timestamptz
 FROM jsonb_to_recordset(sqlc.arg(mapping_json)::jsonb) AS discovered(provider_asset_id text, source_symbol text, source_name text)
-ON CONFLICT (provider_id, provider_asset_id) DO NOTHING;
+ON CONFLICT (provider_id, provider_asset_id) DO UPDATE
+SET last_seen_at = GREATEST(provider_asset_mappings.last_seen_at, EXCLUDED.last_seen_at);
 
 -- name: ListMarketProviderMappings :many
 SELECT provider_id, provider_asset_id, canonical_asset_id, review_status,

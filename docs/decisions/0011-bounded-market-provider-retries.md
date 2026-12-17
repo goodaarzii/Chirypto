@@ -1,6 +1,6 @@
 # ADR 0011: Bounded retries for market provider GET requests
 
-- Status: Proposed
+- Status: Accepted — owner approved on 2026-12-17
 - Date: 2026-12-16
 - Supersedes: The no-automatic-retry behavior in ADR 0008, section “Decision”
 
@@ -20,6 +20,6 @@ The Phase 7 collector schedules repeated, idempotent provider reads. A transient
 ## Consequences
 
 - A transient poll can make up to two extra outbound requests; each remains subject to one-second process-local pacing and the provider's supplied retry delay.
-- The retry policy is per request and process-local. It does not provide cross-replica quota coordination or durable provider health state; the adapter-local circuit breaker is described separately in proposed ADR 0012.
-- The 30-second retry window and delay bounds are provisional and require owner review alongside the multi-instance polling decision in ADR 0010.
+- The retry policy is per request and process-local. It does not provide cross-replica quota coordination or durable provider health state; the adapter-local circuit breaker is described separately in accepted ADR 0012.
+- The owner approved the 30-second retry window and delay bounds on 2026-12-17; revisit them if provider terms or rate-limit behavior changes.
 - CoinLore remains approved for private/local use only; retries do not expand data-display or redistribution rights.

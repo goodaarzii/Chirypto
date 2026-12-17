@@ -112,13 +112,37 @@ func TestMarketCatalogPersistsDistinctAssetsAndMappingReview(t *testing.T) {
 	if approvedAfterDiscovery.Status != market.MappingApproved || approvedAfterDiscovery.AssetID == nil || *approvedAfterDiscovery.AssetID != firstID || approvedAfterDiscovery.SourceSymbol != "tst" {
 		t.Fatalf("bulk discovery changed reviewed mapping: %+v", approvedAfterDiscovery)
 	}
+	firstPollSeenAt := reviewedAt.Add(time.Second)
+	var storedFirstSeenAt, storedLastSeenAt time.Time
+	readMappingSeenTimes := func() {
+		t.Helper()
+		if err := pool.QueryRow(ctx, `SELECT first_seen_at, last_seen_at FROM provider_asset_mappings WHERE provider_id = $1 AND provider_asset_id = $2`, pending.ProviderID, providerAssetID).Scan(&storedFirstSeenAt, &storedLastSeenAt); err != nil {
+			t.Fatalf("read provider mapping seen times: %v", err)
+		}
+	}
+	readMappingSeenTimes()
+	if !storedFirstSeenAt.Equal(firstSeenAt) || !storedLastSeenAt.Equal(firstPollSeenAt) {
+		t.Fatalf("first/last seen after discovery = %s/%s, want %s/%s", storedFirstSeenAt, storedLastSeenAt, firstSeenAt, firstPollSeenAt)
+	}
 	newlyDiscovered := byProviderAssetID[discoveryProviderAssetIDs[0]]
 	if newlyDiscovered.Status != market.MappingPendingReview || newlyDiscovered.AssetID != nil || newlyDiscovered.ReviewedAt != nil {
 		t.Fatalf("newly discovered provider mapping was not pending review: %+v", newlyDiscovered)
 	}
-	repeatedMappings, err := repository.DiscoverProviderAssets(ctx, pending.ProviderID, discoveredAssets, reviewedAt.Add(2*time.Second))
+	secondPollSeenAt := reviewedAt.Add(2 * time.Second)
+	repeatedMappings, err := repository.DiscoverProviderAssets(ctx, pending.ProviderID, discoveredAssets, secondPollSeenAt)
 	if err != nil || len(repeatedMappings) != len(discoveredAssets) {
 		t.Fatalf("repeated bulk discovery returned %d mappings, error %v; want %d", len(repeatedMappings), err, len(discoveredAssets))
+	}
+	readMappingSeenTimes()
+	if !storedFirstSeenAt.Equal(firstSeenAt) || !storedLastSeenAt.Equal(secondPollSeenAt) {
+		t.Fatalf("first/last seen after repeated discovery = %s/%s, want %s/%s", storedFirstSeenAt, storedLastSeenAt, firstSeenAt, secondPollSeenAt)
+	}
+	if _, err := repository.DiscoverProviderAssets(ctx, pending.ProviderID, discoveredAssets[:1], firstPollSeenAt); err != nil {
+		t.Fatalf("discover provider asset with an older poll timestamp: %v", err)
+	}
+	readMappingSeenTimes()
+	if !storedLastSeenAt.Equal(secondPollSeenAt) {
+		t.Fatalf("older poll regressed last_seen_at to %s, want it to remain %s", storedLastSeenAt, secondPollSeenAt)
 	}
 	if _, err := repository.FindAsset(ctx, uuid.New()); !errors.Is(err, market.ErrAssetNotFound) {
 		t.Fatalf("missing asset error = %v, want ErrAssetNotFound", err)

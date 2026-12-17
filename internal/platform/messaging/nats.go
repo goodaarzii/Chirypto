@@ -19,7 +19,7 @@ func DefaultSettings() Settings {
 	return Settings{
 		ConnectTimeout: 3 * time.Second,
 		ReconnectWait:  time.Second,
-		MaxReconnects:  5,
+		MaxReconnects:  -1,
 	}
 }
 
@@ -101,7 +101,7 @@ func (c *Client) Close() error {
 }
 
 func validateSettings(settings Settings) error {
-	if settings.ConnectTimeout <= 0 || settings.ReconnectWait <= 0 || settings.MaxReconnects < 0 {
+	if settings.ConnectTimeout <= 0 || settings.ReconnectWait <= 0 || settings.MaxReconnects < -1 {
 		return errors.New("invalid NATS client settings")
 	}
 	return nil

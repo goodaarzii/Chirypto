@@ -1,6 +1,6 @@
 # ADR 0012: CoinLore adapter-local circuit breaker
 
-- Status: Proposed
+- Status: Accepted — owner approved on 2026-12-17
 - Date: 2026-12-16
 
 ## Context
@@ -18,6 +18,6 @@ Bounded retries limit one request's attempts, but repeated scheduled calls can c
 ## Consequences
 
 - After repeated provider failures, scheduled calls fail fast until the cooldown expires, protecting provider quota and reducing repeated load.
-- The failure threshold and cooldown are provisional and require owner review alongside the request retry policy in ADR 0011.
-- Runtime metrics, durable provider health, and shared breaker state remain separate Phase 7 work.
+- The owner approved the failure threshold and cooldown on 2026-12-17; revisit them if provider availability or quota behavior changes.
+- Runtime metrics are implemented under accepted ADR 0015; durable provider health and shared breaker state remain out of scope for this phase.
 - CoinLore remains approved for private/local use only; the breaker does not expand data-display or redistribution rights.

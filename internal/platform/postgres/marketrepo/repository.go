@@ -425,7 +425,7 @@ func (r *Repository) DiscoverProviderAssets(ctx context.Context, provider market
 			return nil, fmt.Errorf("encode provider asset discovery batch: %w", err)
 		}
 		if err := queries.CreatePendingMarketProviderMappings(ctx, marketdbgen.CreatePendingMarketProviderMappingsParams{
-			ProviderID: string(provider), FirstSeenAt: timestampValue(seenAt), MappingJson: payload,
+			ProviderID: string(provider), SeenAt: timestampValue(seenAt), MappingJson: payload,
 		}); err != nil {
 			return nil, fmt.Errorf("create pending provider mapping batch: %w", err)
 		}

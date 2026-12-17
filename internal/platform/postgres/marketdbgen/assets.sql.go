@@ -44,17 +44,18 @@ SELECT $1::text, discovered.provider_asset_id, NULL::uuid, 'pending_review'::tex
        discovered.source_symbol, discovered.source_name, $2::timestamptz,
        $2::timestamptz, NULL::timestamptz
 FROM jsonb_to_recordset($3::jsonb) AS discovered(provider_asset_id text, source_symbol text, source_name text)
-ON CONFLICT (provider_id, provider_asset_id) DO NOTHING
+ON CONFLICT (provider_id, provider_asset_id) DO UPDATE
+SET last_seen_at = GREATEST(provider_asset_mappings.last_seen_at, EXCLUDED.last_seen_at)
 `
 
 type CreatePendingMarketProviderMappingsParams struct {
 	ProviderID  string             `json:"provider_id"`
-	FirstSeenAt pgtype.Timestamptz `json:"first_seen_at"`
+	SeenAt      pgtype.Timestamptz `json:"seen_at"`
 	MappingJson []byte             `json:"mapping_json"`
 }
 
 func (q *Queries) CreatePendingMarketProviderMappings(ctx context.Context, arg CreatePendingMarketProviderMappingsParams) error {
-	_, err := q.db.Exec(ctx, createPendingMarketProviderMappings, arg.ProviderID, arg.FirstSeenAt, arg.MappingJson)
+	_, err := q.db.Exec(ctx, createPendingMarketProviderMappings, arg.ProviderID, arg.SeenAt, arg.MappingJson)
 	return err
 }
 

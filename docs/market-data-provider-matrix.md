@@ -29,7 +29,7 @@ This document records the Phase 6 fixture and live-provider adapter, plus the us
 
 ## Phase 7 catalog polling
 
-- The CoinLore adapter skips individually invalid asset records and counts them as `invalid_provider_asset`; duplicate valid provider IDs still reject the catalog. Polling is capped at `market.MaxProviderAssetsPerPoll` (20,000 accepted records), and mapping discovery uses transactional batches of 1,000 while preserving existing review decisions.
+- The CoinLore adapter skips individually invalid asset records and counts them as `invalid_provider_asset`; duplicate valid provider IDs still reject the catalog. Polling is capped at `market.MaxProviderAssetsPerPoll` (20,000 accepted records), and mapping discovery uses transactional batches of 1,000. Repeat discovery advances `last_seen_at` monotonically without changing reviewed status or provider labels.
 
 ## Future use review gate
 

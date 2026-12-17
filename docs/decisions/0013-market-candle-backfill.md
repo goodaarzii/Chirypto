@@ -1,6 +1,6 @@
 # ADR 0013: Daily candle persistence and UTC gap backfill
 
-- Status: Proposed — owner review requested
+- Status: Accepted — owner approved on 2026-12-17
 - Date: 2026-12-16
 
 ## Context
@@ -20,5 +20,5 @@ CoinLore provides one-asset-at-a-time USD daily candles with a maximum 365-item 
 
 - Backfill and daily catch-up are bounded and resumable, and provider corrections can replace older stored candle observations without merging different providers.
 - Gaps are inferred only after at least one candle exists for a mapping; data older than the provider's rolling window cannot be fetched again. A permanently omitted date may be requested once per day until provider behavior changes or an explicit policy is added.
-- Quote updates remain the only Market Data events currently persisted and relayed. Candle event publication, retention, metrics, and live database acceptance testing remain separate work.
-- The 364-day complete-candle window and daily retry policy are provisional and require owner review; this ADR does not expand CoinLore's private/local-use approval.
+- Quote updates remain the only Market Data events currently persisted and relayed; candle event publication remains separate. Retention and metrics are implemented under ADRs 0014 and 0015. An owner-approved temporary BTC mapping was exercised through the live runtime: one quote and 363 daily candles were persisted, and JetStream acknowledged the quote event. Test rows were removed and the provider mapping was restored to pending review.
+- The owner approved the 364-day complete-candle window and daily retry policy on 2026-12-17; this ADR does not expand CoinLore's private/local-use approval.

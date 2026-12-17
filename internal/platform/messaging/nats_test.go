@@ -37,3 +37,21 @@ func TestPublishRejectsCanceledContext(t *testing.T) {
 		t.Fatalf("publish error = %v, want context cancellation", err)
 	}
 }
+
+func TestDefaultSettingsRetryNATSReconnectsUntilClosed(t *testing.T) {
+	settings := DefaultSettings()
+	if settings.MaxReconnects != -1 {
+		t.Fatalf("default maximum reconnects = %d, want -1 (unlimited)", settings.MaxReconnects)
+	}
+	if err := validateSettings(settings); err != nil {
+		t.Fatalf("validate default NATS settings: %v", err)
+	}
+}
+
+func TestValidateSettingsRejectsUnsupportedNegativeReconnectCount(t *testing.T) {
+	settings := DefaultSettings()
+	settings.MaxReconnects = -2
+	if err := validateSettings(settings); err == nil {
+		t.Fatal("expected reconnect counts below the unlimited sentinel to be rejected")
+	}
+}

@@ -1,6 +1,6 @@
 # ADR 0010: Market Data poll leadership
 
-- Status: Proposed — owner review requested
+- Status: Accepted — owner approved on 2026-12-17
 - Date: 2026-12-16
 
 ## Context

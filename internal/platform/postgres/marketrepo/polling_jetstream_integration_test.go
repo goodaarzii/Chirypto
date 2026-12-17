@@ -14,6 +14,7 @@ import (
 	"github.com/nats-io/nats.go"
 
 	"github.com/goodaarzii/Chirypto/internal/market"
+	"github.com/goodaarzii/Chirypto/internal/market/coinlore"
 	"github.com/goodaarzii/Chirypto/internal/market/ingest"
 	"github.com/goodaarzii/Chirypto/internal/platform/messaging"
 )
@@ -267,4 +268,83 @@ func (p *pollingIntegrationProvider) FetchCandles(ctx context.Context, providerA
 		Open: "12.00", High: "13.00", Low: "11.00", Close: "12.34", Volume: "100.5",
 		OpenTime: openTime.Format(time.RFC3339Nano), CloseTime: closeTime.Format(time.RFC3339Nano),
 	}}, nil
+}
+
+func TestCoinLoreLiveCatalogDiscovery(t *testing.T) {
+	if os.Getenv("CHIRYPTO_TEST_MARKET_LIVE_PROVIDER") != "1" {
+		t.Skip("set CHIRYPTO_TEST_MARKET_LIVE_PROVIDER=1 to run the CoinLore catalog integration test")
+	}
+	databaseURL := os.Getenv("CHIRYPTO_TEST_MARKET_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("set CHIRYPTO_TEST_MARKET_DATABASE_URL to a disposable Market Data test database")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, databaseURL)
+	if err != nil {
+		t.Fatalf("connect to integration database: %v", err)
+	}
+	t.Cleanup(func() { pool.Close() })
+	if err := pool.Ping(ctx); err != nil {
+		t.Fatalf("ping integration database: %v", err)
+	}
+	var databaseName string
+	if err := pool.QueryRow(ctx, `SELECT current_database()`).Scan(&databaseName); err != nil {
+		t.Fatalf("read integration database name: %v", err)
+	}
+	if !strings.Contains(strings.ToLower(databaseName), "test") {
+		t.Fatalf("live provider ingestion requires a disposable test database, got %q", databaseName)
+	}
+	var existingMappings int64
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM provider_asset_mappings WHERE provider_id = $1`, string(coinlore.ProviderID)).Scan(&existingMappings); err != nil {
+		t.Fatalf("check existing CoinLore mappings: %v", err)
+	}
+	if existingMappings != 0 {
+		t.Fatalf("live provider ingestion requires no pre-existing CoinLore mappings, found %d", existingMappings)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cleanupCancel()
+		if _, err := pool.Exec(cleanupCtx, `DELETE FROM provider_asset_mappings WHERE provider_id = $1`, string(coinlore.ProviderID)); err != nil {
+			t.Errorf("delete live CoinLore test mappings: %v", err)
+		}
+	})
+	repository, err := New(pool)
+	if err != nil {
+		t.Fatalf("create market repository: %v", err)
+	}
+	qualityCounters := market.NewQualityCounters()
+	provider := coinlore.NewWithQualityObserver(qualityCounters)
+	ingestor, err := ingest.NewQuoteIngestor(repository)
+	if err != nil {
+		t.Fatalf("create quote ingestor: %v", err)
+	}
+	collector, err := ingest.NewCollector(provider, repository, ingestor, qualityCounters, time.Now)
+	if err != nil {
+		t.Fatalf("create live CoinLore collector: %v", err)
+	}
+	if err := collector.Poll(ctx); err != nil {
+		t.Fatalf("poll live CoinLore catalog: %v", err)
+	}
+	var discoveredMappings, reviewedMappings int64
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*), count(*) FILTER (WHERE review_status <> 'pending_review' OR canonical_asset_id IS NOT NULL OR reviewed_at IS NOT NULL)
+		FROM provider_asset_mappings WHERE provider_id = $1
+	`, string(coinlore.ProviderID)).Scan(&discoveredMappings, &reviewedMappings); err != nil {
+		t.Fatalf("read persisted CoinLore mappings: %v", err)
+	}
+	if discoveredMappings == 0 || discoveredMappings > market.MaxProviderAssetsPerPoll {
+		t.Fatalf("discovered CoinLore mappings = %d, want a positive count no greater than %d", discoveredMappings, market.MaxProviderAssetsPerPoll)
+	}
+	if reviewedMappings != 0 {
+		t.Fatalf("live discovery changed %d provider mappings from pending review", reviewedMappings)
+	}
+	var quoteCount int64
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM latest_quotes WHERE provider_id = $1`, string(coinlore.ProviderID)).Scan(&quoteCount); err != nil {
+		t.Fatalf("check quote writes without approved mappings: %v", err)
+	}
+	if quoteCount != 0 {
+		t.Fatalf("live catalog poll persisted %d quotes without approved mappings", quoteCount)
+	}
+	t.Logf("discovered %d CoinLore identities as pending review; no quote requests were made", discoveredMappings)
 }
