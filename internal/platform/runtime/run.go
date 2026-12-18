@@ -34,6 +34,7 @@ import (
 	"github.com/goodaarzii/Chirypto/internal/platform/rediscache"
 	"github.com/goodaarzii/Chirypto/internal/platform/refreshtoken"
 	"github.com/goodaarzii/Chirypto/internal/platform/telemetry"
+	apprealtime "github.com/goodaarzii/Chirypto/internal/realtime"
 	"github.com/goodaarzii/Chirypto/internal/transport/httpapi"
 	"github.com/goodaarzii/Chirypto/internal/transport/marketgrpc"
 	transportrealtime "github.com/goodaarzii/Chirypto/internal/transport/realtime"
@@ -69,7 +70,11 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 	var marketOutboxRepository *marketrepo.Repository
 	var marketPollLeader *marketleader.Leader
 	var natsClient *messaging.Client
+	var realtimeHub *apprealtime.Hub
 	var rateLimiter httpapi.RateLimiter
+	if service == config.Realtime {
+		realtimeHub = apprealtime.NewHub()
+	}
 	defer func() {
 		for i := len(closers) - 1; i >= 0; i-- {
 			if err := closers[i](); err != nil {
@@ -165,6 +170,22 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 	} else {
 		checks = append(checks, unconfiguredDependencyCheck("nats"))
 	}
+	if service == config.Realtime && natsClient != nil {
+		unsubscribe, err := natsClient.Subscribe(ctx, messaging.MarketQuoteUpdatedSubject, func(body []byte) {
+			quote, err := apprealtime.DecodeQuoteEvent(body)
+			if err != nil {
+				logger.WarnContext(ctx, "discarding invalid market quote event", "error", err)
+				return
+			}
+			if err := realtimeHub.Publish(quote); err != nil {
+				logger.WarnContext(ctx, "discarding market quote event", "error", err)
+			}
+		})
+		if err != nil {
+			return fmt.Errorf("initialize realtime quote subscription: %w", err)
+		}
+		closers = append(closers, unsubscribe)
+	}
 
 	router := http.NewServeMux()
 	router.Handle("/health/", health.NewHandler(logger, checks...))
@@ -228,7 +249,7 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 				return fmt.Errorf("initialize realtime JWT verifier: %w", err)
 			}
 		}
-		router.Handle("GET /ws", transportrealtime.NewHandler(ctx, verifier))
+		router.Handle("GET /ws", transportrealtime.NewHandlerWithHub(ctx, verifier, realtimeHub))
 	}
 	handler := otelhttp.NewHandler(httpmiddleware.Middleware(logger, router), "http.server")
 	serveHTTP := httpserver.Run

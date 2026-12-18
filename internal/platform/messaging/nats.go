@@ -9,6 +9,8 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
+const MarketQuoteUpdatedSubject = "market.quote.updated.v1"
+
 type Settings struct {
 	ConnectTimeout time.Duration
 	ReconnectWait  time.Duration
@@ -91,6 +93,41 @@ func (c *Client) Publish(ctx context.Context, subject, messageID string, body []
 		return errors.New("NATS JetStream publish failed")
 	}
 	return nil
+}
+
+// Subscribe registers an independent Core NATS subscription for one gateway replica.
+// Quote delivery is best-effort; clients recover missed updates through the REST snapshot API.
+func (c *Client) Subscribe(ctx context.Context, subject string, handler func([]byte)) (func() error, error) {
+	if ctx == nil {
+		return nil, errors.New("NATS subscription context is required")
+	}
+	if subject != MarketQuoteUpdatedSubject || handler == nil {
+		return nil, errors.New("NATS subscription request is invalid")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if c == nil || c.connection == nil {
+		return nil, errors.New("NATS client is not initialized")
+	}
+	subscription, err := c.connection.Subscribe(subject, func(message *nats.Msg) {
+		handler(append([]byte(nil), message.Data...))
+	})
+	if err != nil {
+		return nil, errors.New("NATS quote subscription failed")
+	}
+	if err := subscription.SetPendingLimits(256, 1<<20); err != nil {
+		_ = subscription.Unsubscribe()
+		return nil, errors.New("NATS quote subscription limits could not be configured")
+	}
+	if err := c.connection.FlushWithContext(ctx); err != nil {
+		_ = subscription.Unsubscribe()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, errors.New("NATS quote subscription could not be activated")
+	}
+	return subscription.Unsubscribe, nil
 }
 
 func (c *Client) Close() error {

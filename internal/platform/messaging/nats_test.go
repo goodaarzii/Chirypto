@@ -38,6 +38,38 @@ func TestPublishRejectsCanceledContext(t *testing.T) {
 	}
 }
 
+func TestSubscribeValidatesBeforeConnection(t *testing.T) {
+	client := &Client{}
+	handler := func([]byte) {}
+	tests := []struct {
+		name    string
+		subject string
+		handler func([]byte)
+	}{
+		{name: "unsupported subject", subject: "market.anything.v1", handler: handler},
+		{name: "missing handler", subject: MarketQuoteUpdatedSubject},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := client.Subscribe(context.Background(), test.subject, test.handler); err == nil {
+				t.Fatal("expected invalid subscription request to be rejected")
+			}
+		})
+	}
+	if _, err := client.Subscribe(context.Background(), MarketQuoteUpdatedSubject, handler); err == nil {
+		t.Fatal("expected uninitialized NATS connection to be rejected")
+	}
+}
+
+func TestSubscribeRejectsCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := (&Client{}).Subscribe(ctx, MarketQuoteUpdatedSubject, func([]byte) {})
+	if err != context.Canceled {
+		t.Fatalf("subscribe error = %v, want context cancellation", err)
+	}
+}
+
 func TestDefaultSettingsRetryNATSReconnectsUntilClosed(t *testing.T) {
 	settings := DefaultSettings()
 	if settings.MaxReconnects != -1 {

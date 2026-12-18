@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/goodaarzii/Chirypto/internal/platform/authjwt"
+	apprealtime "github.com/goodaarzii/Chirypto/internal/realtime"
 )
 
 const (
@@ -68,18 +69,34 @@ type errorMessage struct {
 	Message   string `json:"message"`
 }
 
+type quoteUpdateMessage struct {
+	Type          string    `json:"type"`
+	AssetID       string    `json:"asset_id"`
+	QuoteCurrency string    `json:"quote_currency"`
+	Price         string    `json:"price"`
+	ProviderID    string    `json:"provider_id"`
+	EventTime     time.Time `json:"event_time"`
+	ReceivedAt    time.Time `json:"received_at"`
+	ProcessedAt   time.Time `json:"processed_at"`
+	IsStale       bool      `json:"is_stale"`
+}
+
 type subscriptionState struct {
 	subscriptions map[string][]string
 	assetCounts   map[string]int
 }
 
 func NewHandler(ctx context.Context, verifier *authjwt.Verifier) http.Handler {
+	return NewHandlerWithHub(ctx, verifier, apprealtime.NewHub())
+}
+
+func NewHandlerWithHub(ctx context.Context, verifier *authjwt.Verifier, hub *apprealtime.Hub) http.Handler {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if verifier == nil {
+	if verifier == nil || hub == nil {
 		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			http.Error(w, "realtime authentication is not configured", http.StatusServiceUnavailable)
+			http.Error(w, "realtime service is not configured", http.StatusServiceUnavailable)
 		})
 	}
 
@@ -111,6 +128,19 @@ func NewHandler(ctx context.Context, verifier *authjwt.Verifier) http.Handler {
 		connection.SetReadLimit(maxClientMessageBytes)
 		connectionContext, cancel := context.WithDeadline(ctx, verified.ExpiresAt)
 		defer cancel()
+		client := hub.Register()
+		writerContext, cancelWriter := context.WithCancel(connectionContext)
+		writerDone := make(chan struct{})
+		go func() {
+			defer close(writerDone)
+			writeMessages(writerContext, connection, client)
+		}()
+		defer func() {
+			cancelWriter()
+			client.Close()
+			<-writerDone
+			_ = connection.CloseNow()
+		}()
 		subscriptions := subscriptionState{
 			subscriptions: make(map[string][]string),
 			assetCounts:   make(map[string]int),
@@ -138,15 +168,15 @@ func NewHandler(ctx context.Context, verifier *authjwt.Verifier) http.Handler {
 					_ = connection.Close(websocket.StatusPolicyViolation, "invalid or unsupported message")
 					return
 				}
-				if err := writeMessage(connectionContext, connection, pongMessage{Type: "pong", RequestID: request.RequestID}); err != nil {
+				if !queueMessage(client, pongMessage{Type: "pong", RequestID: request.RequestID}) {
 					return
 				}
 			case "subscribe":
 				var request subscribeMessage
 				if !decodeMessage(payload, &request) {
-					if err := writeMessage(connectionContext, connection, errorMessage{
+					if !queueMessage(client, errorMessage{
 						Type: "error", Code: "INVALID_MESSAGE", Message: "invalid subscription request",
-					}); err != nil {
+					}) {
 						return
 					}
 					continue
@@ -157,22 +187,23 @@ func NewHandler(ctx context.Context, verifier *authjwt.Verifier) http.Handler {
 					if !validRequestID(requestID) {
 						requestID = ""
 					}
-					if err := writeMessage(connectionContext, connection, errorMessage{
+					if !queueMessage(client, errorMessage{
 						Type: "error", RequestID: requestID, Code: code, Message: message,
-					}); err != nil {
+					}) {
 						return
 					}
 					continue
 				}
-				if err := writeMessage(connectionContext, connection, response); err != nil {
+				responsePayload, err := json.Marshal(response)
+				if err != nil || !client.SubscribeAndSend(response.SubscriptionID, response.AssetIDs, response.QuoteCurrency, responsePayload) {
 					return
 				}
 			case "unsubscribe":
 				var request unsubscribeMessage
 				if !decodeMessage(payload, &request) {
-					if err := writeMessage(connectionContext, connection, errorMessage{
+					if !queueMessage(client, errorMessage{
 						Type: "error", Code: "INVALID_MESSAGE", Message: "invalid unsubscribe request",
-					}); err != nil {
+					}) {
 						return
 					}
 					continue
@@ -183,14 +214,15 @@ func NewHandler(ctx context.Context, verifier *authjwt.Verifier) http.Handler {
 					if !validRequestID(requestID) {
 						requestID = ""
 					}
-					if err := writeMessage(connectionContext, connection, errorMessage{
+					if !queueMessage(client, errorMessage{
 						Type: "error", RequestID: requestID, Code: code, Message: message,
-					}); err != nil {
+					}) {
 						return
 					}
 					continue
 				}
-				if err := writeMessage(connectionContext, connection, response); err != nil {
+				responsePayload, err := json.Marshal(response)
+				if err != nil || !client.UnsubscribeAndSend(response.SubscriptionID, responsePayload) {
 					return
 				}
 			default:
@@ -199,6 +231,61 @@ func NewHandler(ctx context.Context, verifier *authjwt.Verifier) http.Handler {
 			}
 		}
 	})
+}
+
+func queueMessage(client *apprealtime.Client, message any) bool {
+	payload, err := json.Marshal(message)
+	if err != nil {
+		client.Close()
+		return false
+	}
+	return client.Send(payload)
+}
+
+func writeMessages(ctx context.Context, connection *websocket.Conn, client *apprealtime.Client) {
+	for {
+		select {
+		case <-client.Done():
+			status := websocket.StatusNormalClosure
+			reason := ""
+			if client.IsSlow() {
+				status = websocket.StatusTryAgainLater
+				reason = "client is too slow"
+			}
+			_ = connection.Close(status, reason)
+			return
+		default:
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-client.Done():
+			continue
+		case delivery := <-client.Deliveries():
+			var err error
+			if delivery.Quote != nil {
+				quote := delivery.Quote
+				err = writeMessage(ctx, connection, quoteUpdateMessage{
+					Type:          "quote_update",
+					AssetID:       quote.AssetID,
+					QuoteCurrency: quote.QuoteCurrency,
+					Price:         quote.Price,
+					ProviderID:    quote.ProviderID,
+					EventTime:     quote.EventTime,
+					ReceivedAt:    quote.ReceivedAt,
+					ProcessedAt:   quote.ProcessedAt,
+					IsStale:       quote.Freshness == "stale",
+				})
+			} else {
+				err = writePayload(ctx, connection, delivery.Payload)
+			}
+			if err != nil {
+				client.Close()
+				_ = connection.CloseNow()
+				return
+			}
+		}
+	}
 }
 
 func clientMessageType(payload []byte) (string, bool) {
@@ -308,6 +395,10 @@ func writeMessage(ctx context.Context, connection *websocket.Conn, message any) 
 		_ = connection.Close(websocket.StatusInternalError, "failed to encode response")
 		return err
 	}
+	return writePayload(ctx, connection, payload)
+}
+
+func writePayload(ctx context.Context, connection *websocket.Conn, payload []byte) error {
 	writeContext, cancelWrite := context.WithTimeout(ctx, websocketWriteTimeout)
 	defer cancelWrite()
 	return connection.Write(writeContext, websocket.MessageText, payload)

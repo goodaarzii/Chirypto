@@ -130,7 +130,7 @@ No access tokens, secrets, or unnecessary personal data belong in event payloads
 
 Use durable JetStream consumers for alert evaluation and other work that must survive restarts. Use explicit acknowledgements and idempotent consumers. JetStream redelivers messages that are not acknowledged; therefore the system promises at-least-once delivery, not exactly-once business effects.
 
-For realtime fan-out, each gateway replica receives its own ephemeral consumer or equivalent broadcast subscription. Missed transient quote updates are recovered by a REST snapshot after reconnect. Do not use a single queue consumer group that distributes each quote to only one gateway pod when every pod has different connected clients.
+For realtime fan-out, each gateway replica receives its own independent Core NATS broadcast subscription; it is not a durable JetStream consumer and does not acknowledge quote events. The gateway applies bounded process-local duplicate suppression and per-connection outbound queues, disconnecting slow clients rather than buffering without limit. Missed transient quote updates are recovered by a REST snapshot after connect or reconnect. Do not use a single queue consumer group that distributes each quote to only one gateway pod when every pod has different connected clients.
 
 ## 6. Data ownership
 

@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/goodaarzii/Chirypto/internal/platform/authjwt"
+	apprealtime "github.com/goodaarzii/Chirypto/internal/realtime"
 )
 
 const testJWTKeyID = "realtime-test"
@@ -146,6 +147,48 @@ func TestSubscribeAndUnsubscribe(t *testing.T) {
 	if unsubscribed.Type != "unsubscribed" || unsubscribed.RequestID != "unsubscribe-1" ||
 		unsubscribed.SubscriptionID != subscribed.SubscriptionID {
 		t.Fatalf("unsubscribe response = %+v, want matching unsubscribed acknowledgement", unsubscribed)
+	}
+}
+
+func TestQuoteUpdateIsDeliveredToSubscribedWebSocket(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	hub := apprealtime.NewHub()
+	connection, ctx := dialTestRealtimeWithHub(t, verifier, token, hub)
+	assetID := uuid.NewString()
+	writeRealtimeMessage(t, connection, ctx, testClientMessage{
+		Type:          "subscribe",
+		RequestID:     "subscribe-quote",
+		AssetIDs:      []string{assetID},
+		QuoteCurrency: "USD",
+	})
+	subscribed := readRealtimeMessage(t, connection, ctx)
+	if subscribed.Type != "subscribed" {
+		t.Fatalf("subscribe response = %+v, want subscribed", subscribed)
+	}
+	processedAt := time.Now().UTC().Truncate(time.Second)
+	quote := apprealtime.QuoteUpdate{
+		EventID:       uuid.NewString(),
+		AssetID:       assetID,
+		QuoteCurrency: "USD",
+		Price:         "456.789",
+		ProviderID:    "coinlore",
+		EventTime:     processedAt.Add(-time.Second),
+		ReceivedAt:    processedAt.Add(-time.Second / 2),
+		ProcessedAt:   processedAt,
+		Freshness:     "stale",
+	}
+	if err := hub.Publish(quote); err != nil {
+		t.Fatalf("publish quote to hub: %v", err)
+	}
+	update := readRealtimeMessage(t, connection, ctx)
+	if update.Type != "quote_update" || update.AssetID != assetID || update.QuoteCurrency != "USD" ||
+		update.Price != quote.Price || update.ProviderID != quote.ProviderID || !update.IsStale ||
+		update.EventTime != quote.EventTime.Format(time.RFC3339Nano) ||
+		update.ReceivedAt != quote.ReceivedAt.Format(time.RFC3339Nano) ||
+		update.ProcessedAt != quote.ProcessedAt.Format(time.RFC3339Nano) {
+		t.Fatalf("quote update = %+v, want source quote fields and stale flag", update)
 	}
 }
 
@@ -376,8 +419,12 @@ func TestHandshakeClosesConnectionAtTokenExpiry(t *testing.T) {
 }
 
 func dialTestRealtime(t *testing.T, verifier *authjwt.Verifier, token string) (*websocket.Conn, context.Context) {
+	return dialTestRealtimeWithHub(t, verifier, token, apprealtime.NewHub())
+}
+
+func dialTestRealtimeWithHub(t *testing.T, verifier *authjwt.Verifier, token string, hub *apprealtime.Hub) (*websocket.Conn, context.Context) {
 	t.Helper()
-	server := httptest.NewServer(NewHandler(context.Background(), verifier))
+	server := httptest.NewServer(NewHandlerWithHub(context.Background(), verifier, hub))
 	t.Cleanup(server.Close)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	t.Cleanup(cancel)
@@ -447,6 +494,13 @@ type testServerMessage struct {
 	AssetIDs       []string `json:"asset_ids"`
 	QuoteCurrency  string   `json:"quote_currency"`
 	Code           string   `json:"code"`
+	AssetID        string   `json:"asset_id"`
+	Price          string   `json:"price"`
+	ProviderID     string   `json:"provider_id"`
+	EventTime      string   `json:"event_time"`
+	ReceivedAt     string   `json:"received_at"`
+	ProcessedAt    string   `json:"processed_at"`
+	IsStale        bool     `json:"is_stale"`
 }
 
 func newTestVerifier(t *testing.T) (*authjwt.Verifier, ed25519.PrivateKey) {
