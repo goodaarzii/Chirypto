@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/goodaarzii/Chirypto/internal/platform/authjwt"
+	"github.com/goodaarzii/Chirypto/internal/platform/httpmiddleware"
 	apprealtime "github.com/goodaarzii/Chirypto/internal/realtime"
 )
 
@@ -176,6 +177,8 @@ func newHandlerWithMetricsAndHeartbeatPolicy(ctx context.Context, verifier *auth
 		if metrics != nil {
 			metrics.RecordHandshake("accepted")
 		}
+		connectionLogger := httpmiddleware.LoggerFromContext(r.Context(), nil)
+		connectionLogger.Info("realtime websocket connection opened")
 
 		connection.SetReadLimit(maxClientMessageBytes)
 		connectionContext, cancel := context.WithDeadline(ctx, verified.ExpiresAt)
@@ -198,6 +201,7 @@ func newHandlerWithMetricsAndHeartbeatPolicy(ctx context.Context, verifier *auth
 			if metrics != nil {
 				metrics.ConnectionClosed()
 			}
+			connectionLogger.Info("realtime websocket connection closed")
 		}()
 		subscriptions := subscriptionState{
 			subscriptions: make(map[string][]string),

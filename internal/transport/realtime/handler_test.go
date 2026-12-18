@@ -1,11 +1,13 @@
 package realtime
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,8 +17,10 @@ import (
 	"github.com/coder/websocket"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/goodaarzii/Chirypto/internal/platform/authjwt"
+	"github.com/goodaarzii/Chirypto/internal/platform/httpmiddleware"
 	"github.com/goodaarzii/Chirypto/internal/platform/observability"
 	apprealtime "github.com/goodaarzii/Chirypto/internal/realtime"
 )
@@ -113,6 +117,58 @@ func TestPingReturnsPong(t *testing.T) {
 	}
 	if messageType != websocket.MessageText || string(payload) != `{"type":"pong","request_id":"ping-1"}` {
 		t.Fatalf("pong = (%v, %s), want matching text pong", messageType, payload)
+	}
+}
+
+func TestWebSocketLifecycleLogsCarryRequestAndTraceCorrelation(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	traceID := trace.TraceID{1}
+	spanContext := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    traceID,
+		SpanID:     trace.SpanID{1},
+		TraceFlags: trace.FlagsSampled,
+	})
+	requestHandler := httpmiddleware.Middleware(logger, NewHandler(context.Background(), verifier))
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestContext := trace.ContextWithSpanContext(r.Context(), spanContext)
+		requestHandler.ServeHTTP(w, r.WithContext(requestContext))
+	})
+	server := httptest.NewServer(handler)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	requestHeaders := make(http.Header)
+	requestHeaders.Set("Authorization", "Bearer "+token)
+	requestHeaders.Set("X-Correlation-ID", "ws-correlation-1")
+	connection, _, err := websocket.Dial(ctx, server.URL, &websocket.DialOptions{HTTPHeader: requestHeaders})
+	if err != nil {
+		server.Close()
+		t.Fatalf("dial realtime websocket: %v", err)
+	}
+	if err := connection.Close(websocket.StatusNormalClosure, "test complete"); err != nil {
+		connection.CloseNow()
+		server.Close()
+		t.Fatalf("close realtime websocket: %v", err)
+	}
+	server.Close()
+
+	traceIDText := traceID.String()
+	for _, event := range []string{"realtime websocket connection opened", "realtime websocket connection closed"} {
+		foundCorrelatedEvent := false
+		for _, line := range strings.Split(logs.String(), "\n") {
+			if strings.Contains(line, event) {
+				foundCorrelatedEvent = strings.Contains(line, `"request_id":"`) &&
+					strings.Contains(line, `"correlation_id":"ws-correlation-1"`) &&
+					strings.Contains(line, `"trace_id":"`+traceIDText+`"`)
+				break
+			}
+		}
+		if !foundCorrelatedEvent {
+			t.Errorf("no %q lifecycle log with request/correlation/trace IDs found in:\n%s", event, logs.String())
+		}
 	}
 }
 

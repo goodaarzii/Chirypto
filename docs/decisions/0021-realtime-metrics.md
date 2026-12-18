@@ -12,10 +12,10 @@ The Realtime Gateway needs operational visibility into authenticated connection 
 - Expose Prometheus-format metrics at `/metrics` on a dedicated Realtime HTTP listener, defaulting to `127.0.0.1:9092`; require `CHIRYPTO_REALTIME_METRICS_ADDR` explicitly in production and restrict it to a trusted scrape network.
 - Record active authenticated connections, handshake outcomes, inbound application-message types, and quote-delivery outcomes.
 - Restrict all metric labels to fixed enumerations. Do not label by user, asset, event, correlation/request ID, payload, URL, or error text.
-- Keep metrics process-local; this does not add tracing or correlation IDs to WebSocket message spans.
+- Keep metrics process-local and use the existing request logger to correlate authenticated connection open/close events with request, correlation, and trace IDs when available. Do not put these identifiers in WebSocket messages or metric labels.
 
 ## Consequences
 
 - Operators can monitor connection and delivery volume without putting a scrape endpoint on the public WebSocket listener.
 - Metrics reset on process restart and do not replace structured logs, distributed tracing, or durable delivery state.
-- Browser Origin/authentication policy, global rate limits, and WebSocket trace correlation remain separate Phase 9 work.
+- Browser Origin/authentication policy and global rate limits remain separate Phase 9 work; lifecycle log correlation does not add per-message tracing spans.
