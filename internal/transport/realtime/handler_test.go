@@ -115,6 +115,50 @@ func TestPingReturnsPong(t *testing.T) {
 	}
 }
 
+func TestHeartbeatKeepsResponsiveConnectionOpen(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	heartbeatInterval := 10 * time.Millisecond
+	connection, ctx := dialTestRealtimeWithHeartbeat(t, verifier, token, heartbeatInterval, 40*time.Millisecond)
+
+	type readResult struct {
+		payload []byte
+		err     error
+	}
+	reads := make(chan readResult, 1)
+	go func() {
+		_, payload, err := connection.Read(ctx)
+		reads <- readResult{payload: payload, err: err}
+	}()
+	time.Sleep(100 * time.Millisecond)
+	if err := connection.Write(ctx, websocket.MessageText, []byte(`{"type":"ping","request_id":"after-heartbeat"}`)); err != nil {
+		t.Fatalf("write ping after server heartbeats: %v", err)
+	}
+	select {
+	case result := <-reads:
+		if result.err != nil || string(result.payload) != `{"type":"pong","request_id":"after-heartbeat"}` {
+			t.Fatalf("response after server heartbeats = (%s, %v), want matching pong", result.payload, result.err)
+		}
+	case <-ctx.Done():
+		t.Fatal("responsive connection did not receive application pong")
+	}
+}
+
+func TestHeartbeatClosesConnectionWithoutPong(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	heartbeatInterval := 20 * time.Millisecond
+	heartbeatTimeout := 40 * time.Millisecond
+	connection, ctx := dialTestRealtimeWithHeartbeat(t, verifier, token, heartbeatInterval, heartbeatTimeout)
+
+	time.Sleep(heartbeatInterval + heartbeatTimeout + 50*time.Millisecond)
+	if _, _, err := connection.Read(ctx); err == nil {
+		t.Fatal("connection remained open without replying to server heartbeat")
+	}
+}
+
 func TestSubscribeAndUnsubscribe(t *testing.T) {
 	verifier, privateKey := newTestVerifier(t)
 	issuedAt := time.Now().UTC().Truncate(time.Second)
@@ -492,8 +536,16 @@ func dialTestRealtimeWithAssetLookup(t *testing.T, verifier *authjwt.Verifier, t
 }
 
 func dialTestRealtimeWithHubAndAssetLookup(t *testing.T, verifier *authjwt.Verifier, token string, hub *apprealtime.Hub, lookup testAssetLookup) (*websocket.Conn, context.Context) {
+	return dialTestRealtimeWithHeartbeatAndDependencies(t, verifier, token, hub, lookup, websocketHeartbeatInterval, websocketHeartbeatTimeout)
+}
+
+func dialTestRealtimeWithHeartbeat(t *testing.T, verifier *authjwt.Verifier, token string, heartbeatInterval, heartbeatTimeout time.Duration) (*websocket.Conn, context.Context) {
+	return dialTestRealtimeWithHeartbeatAndDependencies(t, verifier, token, apprealtime.NewHub(), testAssetLookup{}, heartbeatInterval, heartbeatTimeout)
+}
+
+func dialTestRealtimeWithHeartbeatAndDependencies(t *testing.T, verifier *authjwt.Verifier, token string, hub *apprealtime.Hub, lookup testAssetLookup, heartbeatInterval, heartbeatTimeout time.Duration) (*websocket.Conn, context.Context) {
 	t.Helper()
-	server := httptest.NewServer(NewHandlerWithHubAndAssetLookup(context.Background(), verifier, hub, lookup))
+	server := httptest.NewServer(newHandlerWithHeartbeatPolicy(context.Background(), verifier, hub, lookup, heartbeatInterval, heartbeatTimeout))
 	t.Cleanup(server.Close)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	t.Cleanup(cancel)

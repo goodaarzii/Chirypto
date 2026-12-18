@@ -23,6 +23,8 @@ const (
 	maxAssetsPerConnection        = 100
 	maxSubscriptionsPerConnection = 100
 	assetValidationTimeout        = 5 * time.Second
+	websocketHeartbeatInterval    = 30 * time.Second
+	websocketHeartbeatTimeout     = 10 * time.Second
 	websocketWriteTimeout         = 5 * time.Second
 )
 
@@ -100,6 +102,10 @@ func NewHandlerWithHub(ctx context.Context, verifier *authjwt.Verifier, hub *app
 }
 
 func NewHandlerWithHubAndAssetLookup(ctx context.Context, verifier *authjwt.Verifier, hub *apprealtime.Hub, assetLookup AssetLookup) http.Handler {
+	return newHandlerWithHeartbeatPolicy(ctx, verifier, hub, assetLookup, websocketHeartbeatInterval, websocketHeartbeatTimeout)
+}
+
+func newHandlerWithHeartbeatPolicy(ctx context.Context, verifier *authjwt.Verifier, hub *apprealtime.Hub, assetLookup AssetLookup, heartbeatInterval, heartbeatTimeout time.Duration) http.Handler {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -142,7 +148,7 @@ func NewHandlerWithHubAndAssetLookup(ctx context.Context, verifier *authjwt.Veri
 		writerDone := make(chan struct{})
 		go func() {
 			defer close(writerDone)
-			writeMessages(writerContext, connection, client)
+			writeMessages(writerContext, connection, client, heartbeatInterval, heartbeatTimeout)
 		}()
 		defer func() {
 			cancelWriter()
@@ -282,7 +288,9 @@ func validateSubscriptionAssets(ctx context.Context, lookup AssetLookup, assetID
 	return "", ""
 }
 
-func writeMessages(ctx context.Context, connection *websocket.Conn, client *apprealtime.Client) {
+func writeMessages(ctx context.Context, connection *websocket.Conn, client *apprealtime.Client, heartbeatInterval, heartbeatTimeout time.Duration) {
+	heartbeatTicker := time.NewTicker(heartbeatInterval)
+	defer heartbeatTicker.Stop()
 	for {
 		select {
 		case <-client.Done():
@@ -301,6 +309,15 @@ func writeMessages(ctx context.Context, connection *websocket.Conn, client *appr
 			return
 		case <-client.Done():
 			continue
+		case <-heartbeatTicker.C:
+			heartbeatContext, cancel := context.WithTimeout(ctx, heartbeatTimeout)
+			err := connection.Ping(heartbeatContext)
+			cancel()
+			if err != nil {
+				client.Close()
+				_ = connection.CloseNow()
+				return
+			}
 		case delivery := <-client.Deliveries():
 			var err error
 			if delivery.Quote != nil {
