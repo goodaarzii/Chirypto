@@ -479,6 +479,7 @@ func TestRealtimeRequiresPublicJWTVerificationKeysInProduction(t *testing.T) {
 		"CHIRYPTO_ENVIRONMENT":            "production",
 		"CHIRYPTO_REALTIME_HTTP_ADDR":     "0.0.0.0:8082",
 		"CHIRYPTO_REALTIME_METRICS_ADDR":  "127.0.0.1:9092",
+		"CHIRYPTO_REDIS_URL":              "rediss://:secret@redis:6379/0",
 		"CHIRYPTO_NATS_URL":               "tls://nats:secret@nats:4222",
 		"CHIRYPTO_MARKETDATA_GRPC_TARGET": "marketdata:9090",
 	}
@@ -496,6 +497,7 @@ func TestRealtimeRequiresProductionMarketDataGRPCAndMTLS(t *testing.T) {
 		"CHIRYPTO_ENVIRONMENT":           "production",
 		"CHIRYPTO_REALTIME_HTTP_ADDR":    "0.0.0.0:8082",
 		"CHIRYPTO_REALTIME_METRICS_ADDR": "127.0.0.1:9092",
+		"CHIRYPTO_REDIS_URL":             "rediss://:secret@redis:6379/0",
 		"CHIRYPTO_NATS_URL":              "tls://nats:secret@nats:4222",
 	}
 	if _, err := loadFor(lookup(values), Realtime); err == nil || err.Error() != "CHIRYPTO_MARKETDATA_GRPC_TARGET must be set in production" {
@@ -568,7 +570,7 @@ func TestLoadForBuildsDevelopmentDependencyURLsFromLocalCredentials(t *testing.T
 	if err != nil {
 		t.Fatalf("load Realtime config: %v", err)
 	}
-	if realtime.DatabaseURL != "" || realtime.RedisURL != "" || realtime.NATSURL == "" {
+	if realtime.DatabaseURL != "" || realtime.RedisURL == "" || realtime.NATSURL == "" {
 		t.Errorf("unexpected Realtime dependencies: database=%t redis=%t nats=%t", realtime.DatabaseURL != "", realtime.RedisURL != "", realtime.NATSURL != "")
 	}
 }
@@ -646,6 +648,15 @@ func TestLoadForRequiresProductionDependencyAndGRPCSettings(t *testing.T) {
 	}
 	if got.GRPCAddress != "0.0.0.0:9090" {
 		t.Errorf("gRPC address = %q", got.GRPCAddress)
+	}
+
+	realtimeValues := map[string]string{
+		"CHIRYPTO_ENVIRONMENT":           "production",
+		"CHIRYPTO_REALTIME_HTTP_ADDR":    "0.0.0.0:8082",
+		"CHIRYPTO_REALTIME_METRICS_ADDR": "0.0.0.0:9092",
+	}
+	if _, err := loadFor(lookup(realtimeValues), Realtime); err == nil || err.Error() != "CHIRYPTO_REDIS_URL must be set in production" {
+		t.Fatalf("Realtime error = %v, want required Redis URL", err)
 	}
 }
 

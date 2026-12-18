@@ -371,7 +371,7 @@ func marketDataPollInterval(lookupEnv func(string) (string, bool)) (time.Duratio
 }
 
 func serviceRequiresRedis(service Service) bool {
-	return service == API || service == MarketData
+	return service == API || service == MarketData || service == Realtime
 }
 
 func serviceRequiresNATS(service Service) bool {

@@ -131,7 +131,7 @@
         "request_id": { "$ref": "#/$defs/Identifier" },
         "code": {
           "type": "string",
-          "enum": ["INVALID_MESSAGE", "UNAUTHENTICATED", "FORBIDDEN", "RATE_LIMITED", "INTERNAL_ERROR", "ASSET_NOT_FOUND", "MARKET_DATA_UNAVAILABLE"]
+          "enum": ["INVALID_MESSAGE", "UNAUTHENTICATED", "FORBIDDEN", "RATE_LIMITED", "INTERNAL_ERROR", "ASSET_NOT_FOUND", "MARKET_DATA_UNAVAILABLE", "RATE_LIMIT_UNAVAILABLE"]
         },
         "message": {
           "type": "string",

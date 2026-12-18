@@ -189,8 +189,8 @@ func TestRealtimeMetricsObserveAuthenticatedConnectionAndMessage(t *testing.T) {
 	assetID := uuid.NewString()
 	hub := apprealtime.NewHub()
 	assetLookup := testAssetLookup{existing: map[string]bool{assetID: true}}
-	server := httptest.NewServer(NewHandlerWithHubAndAssetLookupAndMetrics(
-		context.Background(), verifier, hub, assetLookup, metrics,
+	server := httptest.NewServer(NewHandlerWithHubAndAssetLookupAndMetricsAndUserAssetLimiter(
+		context.Background(), verifier, hub, assetLookup, metrics, newTestUserAssetLimiter(),
 	))
 	t.Cleanup(server.Close)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -346,6 +346,140 @@ func TestSubscribeAndUnsubscribe(t *testing.T) {
 	}
 }
 
+func TestUserAssetSubscriptionBudgetSpansConnections(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	userID := uuid.New()
+	token := signTestTokenForUser(t, privateKey, userID, issuedAt, issuedAt.Add(5*time.Minute))
+	hub := apprealtime.NewHub()
+	userAssetLimiter := newTestUserAssetLimiter()
+	server := httptest.NewServer(NewHandlerWithHubAndAssetLookupAndMetricsAndUserAssetLimiter(
+		context.Background(), verifier, hub, testAssetLookup{}, nil, userAssetLimiter,
+	))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	dial := func() *websocket.Conn {
+		connection, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer " + token}},
+		})
+		if err != nil {
+			t.Fatalf("dial realtime endpoint: %v", err)
+		}
+		t.Cleanup(func() { _ = connection.CloseNow() })
+		return connection
+	}
+
+	firstConnection := dial()
+	firstAssetIDs := make([]string, 60)
+	for index := range firstAssetIDs {
+		firstAssetIDs[index] = uuid.NewString()
+	}
+	writeRealtimeMessage(t, firstConnection, ctx, testClientMessage{
+		Type: "subscribe", RequestID: "first-user-budget", AssetIDs: firstAssetIDs, QuoteCurrency: "USD",
+	})
+	firstSubscription := readRealtimeMessage(t, firstConnection, ctx)
+	if firstSubscription.Type != "subscribed" {
+		t.Fatalf("first connection subscribe response = %+v, want subscribed", firstSubscription)
+	}
+	writeRealtimeMessage(t, firstConnection, ctx, testClientMessage{
+		Type: "subscribe", RequestID: "overlapping-user-budget", AssetIDs: firstAssetIDs, QuoteCurrency: "USD",
+	})
+	overlappingSubscription := readRealtimeMessage(t, firstConnection, ctx)
+	if overlappingSubscription.Type != "subscribed" {
+		t.Fatalf("overlapping subscribe response = %+v, want subscribed", overlappingSubscription)
+	}
+
+	secondConnection := dial()
+	secondAssetIDs := make([]string, 41)
+	for index := range secondAssetIDs {
+		secondAssetIDs[index] = uuid.NewString()
+	}
+	writeRealtimeMessage(t, secondConnection, ctx, testClientMessage{
+		Type: "subscribe", RequestID: "over-user-budget", AssetIDs: secondAssetIDs, QuoteCurrency: "USD",
+	})
+	if response := readRealtimeMessage(t, secondConnection, ctx); response.Type != "error" || response.Code != "RATE_LIMITED" {
+		t.Fatalf("over-budget subscribe response = %+v, want RATE_LIMITED", response)
+	}
+
+	writeRealtimeMessage(t, firstConnection, ctx, testClientMessage{
+		Type: "unsubscribe", RequestID: "release-first-overlap", SubscriptionID: firstSubscription.SubscriptionID,
+	})
+	if response := readRealtimeMessage(t, firstConnection, ctx); response.Type != "unsubscribed" {
+		t.Fatalf("first overlapping unsubscribe response = %+v, want unsubscribed", response)
+	}
+	writeRealtimeMessage(t, secondConnection, ctx, testClientMessage{
+		Type: "subscribe", RequestID: "still-over-user-budget", AssetIDs: secondAssetIDs, QuoteCurrency: "USD",
+	})
+	if response := readRealtimeMessage(t, secondConnection, ctx); response.Type != "error" || response.Code != "RATE_LIMITED" {
+		t.Fatalf("subscribe while overlapping asset remains = %+v, want RATE_LIMITED", response)
+	}
+	writeRealtimeMessage(t, firstConnection, ctx, testClientMessage{
+		Type: "unsubscribe", RequestID: "release-user-budget", SubscriptionID: overlappingSubscription.SubscriptionID,
+	})
+	if response := readRealtimeMessage(t, firstConnection, ctx); response.Type != "unsubscribed" {
+		t.Fatalf("last overlapping unsubscribe response = %+v, want unsubscribed", response)
+	}
+
+	writeRealtimeMessage(t, secondConnection, ctx, testClientMessage{
+		Type: "subscribe", RequestID: "within-user-budget", AssetIDs: secondAssetIDs, QuoteCurrency: "USD",
+	})
+	if response := readRealtimeMessage(t, secondConnection, ctx); response.Type != "subscribed" {
+		t.Fatalf("subscribe after release response = %+v, want subscribed", response)
+	}
+}
+
+func TestSubscriptionFailsClosedWhenUserAssetLimitIsUnavailable(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	limiter := newTestUserAssetLimiter()
+	limiter.setReserveError(errors.New("redis unavailable"))
+	connection, ctx := dialTestRealtimeWithUserAssetLimiter(t, verifier, token, limiter)
+	assetID := uuid.NewString()
+	request := testClientMessage{Type: "subscribe", RequestID: "limit-backend-down", AssetIDs: []string{assetID}, QuoteCurrency: "USD"}
+	writeRealtimeMessage(t, connection, ctx, request)
+	if response := readRealtimeMessage(t, connection, ctx); response.Type != "error" || response.Code != "RATE_LIMIT_UNAVAILABLE" {
+		t.Fatalf("subscribe with unavailable limiter = %+v, want RATE_LIMIT_UNAVAILABLE", response)
+	}
+	limiter.setReserveError(nil)
+	request.RequestID = "limit-backend-restored"
+	writeRealtimeMessage(t, connection, ctx, request)
+	if response := readRealtimeMessage(t, connection, ctx); response.Type != "subscribed" {
+		t.Fatalf("subscribe after limiter recovery = %+v, want subscribed", response)
+	}
+}
+
+func TestUnsubscribeCompletesWhenRedisReleaseFails(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	limiter := newTestUserAssetLimiter()
+	limiter.releaseAttempted = make(chan struct{})
+	connection, ctx := dialTestRealtimeWithUserAssetLimiter(t, verifier, token, limiter)
+	assetID := uuid.NewString()
+	writeRealtimeMessage(t, connection, ctx, testClientMessage{
+		Type: "subscribe", RequestID: "subscribe-before-release-error", AssetIDs: []string{assetID}, QuoteCurrency: "USD",
+	})
+	subscription := readRealtimeMessage(t, connection, ctx)
+	if subscription.Type != "subscribed" {
+		t.Fatalf("subscribe response = %+v, want subscribed", subscription)
+	}
+	limiter.setReleaseError(errors.New("redis unavailable"))
+	writeRealtimeMessage(t, connection, ctx, testClientMessage{
+		Type: "unsubscribe", RequestID: "unsubscribe-during-redis-outage", SubscriptionID: subscription.SubscriptionID,
+	})
+	if response := readRealtimeMessage(t, connection, ctx); response.Type != "unsubscribed" {
+		t.Fatalf("unsubscribe response = %+v, want unsubscribed", response)
+	}
+	select {
+	case <-limiter.releaseAttempted:
+	case <-ctx.Done():
+		t.Fatalf("Redis release was not attempted: %v", ctx.Err())
+	}
+	limiter.setReleaseError(nil)
+}
+
 func TestQuoteUpdateIsDeliveredToSubscribedWebSocket(t *testing.T) {
 	verifier, privateKey := newTestVerifier(t)
 	issuedAt := time.Now().UTC().Truncate(time.Second)
@@ -403,8 +537,8 @@ func TestSlowWebSocketClientClosesWithTryAgainLater(t *testing.T) {
 	}
 	t.Cleanup(resumeWriter)
 
-	server := httptest.NewServer(NewHandlerWithHubAndAssetLookupAndMetrics(
-		context.Background(), verifier, hub, testAssetLookup{}, metrics,
+	server := httptest.NewServer(NewHandlerWithHubAndAssetLookupAndMetricsAndUserAssetLimiter(
+		context.Background(), verifier, hub, testAssetLookup{}, metrics, newTestUserAssetLimiter(),
 	))
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -790,7 +924,9 @@ func TestGatewayShutdownRequiresReconnectAndResubscription(t *testing.T) {
 	startGateway := func() (context.CancelFunc, *apprealtime.Hub, *httptest.Server) {
 		gatewayContext, stopGateway := context.WithCancel(context.Background())
 		hub := apprealtime.NewHub()
-		server := httptest.NewServer(NewHandlerWithHubAndAssetLookup(gatewayContext, verifier, hub, testAssetLookup{}))
+		server := httptest.NewServer(NewHandlerWithHubAndAssetLookupAndMetricsAndUserAssetLimiter(
+			gatewayContext, verifier, hub, testAssetLookup{}, nil, newTestUserAssetLimiter(),
+		))
 		t.Cleanup(func() {
 			stopGateway()
 			server.Close()
@@ -874,7 +1010,9 @@ func dialTestRealtimeWithHeartbeat(t *testing.T, verifier *authjwt.Verifier, tok
 
 func dialTestRealtimeWithHeartbeatAndDependencies(t *testing.T, verifier *authjwt.Verifier, token string, hub *apprealtime.Hub, lookup testAssetLookup, heartbeatInterval, heartbeatTimeout time.Duration) (*websocket.Conn, context.Context) {
 	t.Helper()
-	server := httptest.NewServer(newHandlerWithHeartbeatPolicy(context.Background(), verifier, hub, lookup, heartbeatInterval, heartbeatTimeout))
+	server := httptest.NewServer(newHandlerWithDependencies(
+		context.Background(), verifier, hub, lookup, heartbeatInterval, heartbeatTimeout, nil, newTestUserAssetLimiter(),
+	))
 	t.Cleanup(server.Close)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	t.Cleanup(cancel)
@@ -887,6 +1025,24 @@ func dialTestRealtimeWithHeartbeatAndDependencies(t *testing.T, verifier *authjw
 	t.Cleanup(func() {
 		_ = connection.CloseNow()
 	})
+	return connection, ctx
+}
+
+func dialTestRealtimeWithUserAssetLimiter(t *testing.T, verifier *authjwt.Verifier, token string, limiter *testUserAssetLimiter) (*websocket.Conn, context.Context) {
+	t.Helper()
+	server := httptest.NewServer(NewHandlerWithHubAndAssetLookupAndMetricsAndUserAssetLimiter(
+		context.Background(), verifier, apprealtime.NewHub(), testAssetLookup{}, nil, limiter,
+	))
+	t.Cleanup(server.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	t.Cleanup(cancel)
+	connection, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + token}},
+	})
+	if err != nil {
+		t.Fatalf("dial realtime endpoint: %v", err)
+	}
+	t.Cleanup(func() { _ = connection.CloseNow() })
 	return connection, ctx
 }
 
@@ -916,6 +1072,110 @@ func (m *blockingQuoteMetrics) RecordQuoteDelivery(outcome string) {
 type testAssetLookup struct {
 	existing map[string]bool
 	err      error
+}
+
+type testUserAssetLimiter struct {
+	mu               sync.Mutex
+	assets           map[uuid.UUID]map[uuid.UUID]map[string]struct{}
+	reserveErr       error
+	releaseErr       error
+	releaseAttempted chan struct{}
+	releaseOnce      sync.Once
+}
+
+func newTestUserAssetLimiter() *testUserAssetLimiter {
+	return &testUserAssetLimiter{assets: make(map[uuid.UUID]map[uuid.UUID]map[string]struct{})}
+}
+
+func (l *testUserAssetLimiter) Reserve(ctx context.Context, userID, connectionID uuid.UUID, assetIDs []string, limit int, _ time.Time) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.reserveErr != nil {
+		return false, l.reserveErr
+	}
+	userAssets := l.assets[userID]
+	connectionAssets := userAssets[connectionID]
+	activeCount := 0
+	for _, assets := range userAssets {
+		activeCount += len(assets)
+	}
+	newAssetCount := 0
+	for _, assetID := range assetIDs {
+		if _, exists := connectionAssets[assetID]; !exists {
+			newAssetCount++
+		}
+	}
+	if activeCount+newAssetCount > limit {
+		return false, nil
+	}
+	if userAssets == nil {
+		userAssets = make(map[uuid.UUID]map[string]struct{})
+		l.assets[userID] = userAssets
+	}
+	if connectionAssets == nil {
+		connectionAssets = make(map[string]struct{})
+		userAssets[connectionID] = connectionAssets
+	}
+	for _, assetID := range assetIDs {
+		connectionAssets[assetID] = struct{}{}
+	}
+	return true, nil
+}
+
+func (l *testUserAssetLimiter) Release(ctx context.Context, userID, connectionID uuid.UUID, assetIDs []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.releaseAttempted != nil {
+		l.releaseOnce.Do(func() { close(l.releaseAttempted) })
+	}
+	if l.releaseErr != nil {
+		return l.releaseErr
+	}
+	connectionAssets := l.assets[userID][connectionID]
+	for _, assetID := range assetIDs {
+		delete(connectionAssets, assetID)
+	}
+	if len(connectionAssets) == 0 {
+		delete(l.assets[userID], connectionID)
+	}
+	if len(l.assets[userID]) == 0 {
+		delete(l.assets, userID)
+	}
+	return nil
+}
+
+func (l *testUserAssetLimiter) ReleaseConnection(ctx context.Context, userID, connectionID uuid.UUID) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.releaseErr != nil {
+		return l.releaseErr
+	}
+	delete(l.assets[userID], connectionID)
+	if len(l.assets[userID]) == 0 {
+		delete(l.assets, userID)
+	}
+	return nil
+}
+
+func (l *testUserAssetLimiter) setReserveError(err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.reserveErr = err
+}
+
+func (l *testUserAssetLimiter) setReleaseError(err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.releaseErr = err
 }
 
 func (l testAssetLookup) AssetExists(_ context.Context, assetID string) (bool, error) {
@@ -1006,12 +1266,16 @@ func newTestVerifier(t *testing.T) (*authjwt.Verifier, ed25519.PrivateKey) {
 }
 
 func signTestToken(t *testing.T, privateKey ed25519.PrivateKey, issuedAt, expiresAt time.Time) string {
+	return signTestTokenForUser(t, privateKey, uuid.New(), issuedAt, expiresAt)
+}
+
+func signTestTokenForUser(t *testing.T, privateKey ed25519.PrivateKey, userID uuid.UUID, issuedAt, expiresAt time.Time) string {
 	t.Helper()
 	token := jwt.NewWithClaims(jwt.SigningMethodEdDSA, testClaims{
 		SessionID: uuid.NewString(),
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    "chirypto-api",
-			Subject:   uuid.NewString(),
+			Subject:   userID.String(),
 			Audience:  jwt.ClaimStrings{"chirypto-client"},
 			IssuedAt:  jwt.NewNumericDate(issuedAt),
 			ExpiresAt: jwt.NewNumericDate(expiresAt),

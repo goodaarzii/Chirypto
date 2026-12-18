@@ -73,6 +73,7 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 	var marketPollLeader *marketleader.Leader
 	var natsClient *messaging.Client
 	var realtimeMarketDataClient *marketgrpc.Client
+	var realtimeUserAssetLimiter transportrealtime.UserAssetLimiter
 	var realtimeHub *apprealtime.Hub
 	var rateLimiter httpapi.RateLimiter
 	if service == config.Realtime {
@@ -166,8 +167,10 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 			rateLimiter = client
 		} else if service == config.MarketData {
 			marketReadCache = client
+		} else if service == config.Realtime {
+			realtimeUserAssetLimiter = client
 		}
-	} else if service == config.API || service == config.MarketData {
+	} else if service == config.API || service == config.MarketData || service == config.Realtime {
 		checks = append(checks, unconfiguredDependencyCheck("redis"))
 	}
 	if service == config.MarketData && marketOutboxRepository != nil {
@@ -274,7 +277,9 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 				return fmt.Errorf("initialize realtime JWT verifier: %w", err)
 			}
 		}
-		router.Handle("GET /ws", transportrealtime.NewHandlerWithHubAndAssetLookupAndMetrics(ctx, verifier, realtimeHub, realtimeMarketDataClient, realtimeMetrics))
+		router.Handle("GET /ws", transportrealtime.NewHandlerWithHubAndAssetLookupAndMetricsAndUserAssetLimiter(
+			ctx, verifier, realtimeHub, realtimeMarketDataClient, realtimeMetrics, realtimeUserAssetLimiter,
+		))
 	}
 	handler := otelhttp.NewHandler(httpmiddleware.Middleware(logger, router), "http.server")
 	serveHTTP := httpserver.Run

@@ -58,7 +58,9 @@ func TestLiveNATSQuoteReachesSubscribedWebSocket(t *testing.T) {
 		}
 	})
 
-	server := httptest.NewServer(NewHandlerWithHubAndAssetLookup(ctx, verifier, hub, testAssetLookup{}))
+	server := httptest.NewServer(NewHandlerWithHubAndAssetLookupAndMetricsAndUserAssetLimiter(
+		ctx, verifier, hub, testAssetLookup{}, nil, newTestUserAssetLimiter(),
+	))
 	t.Cleanup(server.Close)
 	connection, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), &websocket.DialOptions{
 		HTTPHeader: http.Header{"Authorization": {"Bearer " + token}},

@@ -18,4 +18,4 @@ The Realtime Gateway needs operational visibility into authenticated connection 
 
 - Operators can monitor connection and delivery volume without putting a scrape endpoint on the public WebSocket listener.
 - Metrics reset on process restart and do not replace structured logs, distributed tracing, or durable delivery state.
-- Browser Origin/authentication policy and global rate limits remain separate Phase 9 work; lifecycle log correlation does not add per-message tracing spans.
+- The per-user active asset budget is documented in [ADR 0022](0022-realtime-per-user-subscription-budget.md); broader connection/message rate limits and browser Origin/authentication policy remain separate Phase 9 work. Lifecycle log correlation does not add per-message tracing spans.

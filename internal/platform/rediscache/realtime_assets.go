@@ -1,0 +1,198 @@
+package rediscache
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+const (
+	maxRealtimeUserAssets = 100
+	maxRealtimeAssetLease = 17 * time.Minute
+)
+
+const reserveRealtimeAssetsScript = `
+local nowParts = redis.call('TIME')
+local now = tonumber(nowParts[1]) * 1000 + math.floor(tonumber(nowParts[2]) / 1000)
+local leaseExpiresAt = tonumber(ARGV[1])
+if not leaseExpiresAt or leaseExpiresAt <= now then
+  return -1
+end
+
+local connectionPrefix = ARGV[2] .. '|'
+local limit = tonumber(ARGV[3])
+local fields = redis.call('HGETALL', KEYS[1])
+local activeCount = 0
+local maxExpiry = 0
+for index = 1, #fields, 2 do
+  local expiry = tonumber(fields[index + 1])
+  if not expiry or expiry <= now then
+    redis.call('HDEL', KEYS[1], fields[index])
+  else
+    activeCount = activeCount + 1
+    if expiry > maxExpiry then
+      maxExpiry = expiry
+    end
+  end
+end
+
+local additions = 0
+for index = 4, #ARGV do
+  local field = connectionPrefix .. ARGV[index]
+  if redis.call('HEXISTS', KEYS[1], field) == 0 then
+    additions = additions + 1
+  end
+end
+if activeCount + additions > limit then
+  if maxExpiry > now then
+    redis.call('PEXPIRE', KEYS[1], maxExpiry - now)
+  else
+    redis.call('DEL', KEYS[1])
+  end
+  return 0
+end
+
+for index = 4, #ARGV do
+  local field = connectionPrefix .. ARGV[index]
+  redis.call('HSET', KEYS[1], field, leaseExpiresAt)
+end
+if leaseExpiresAt > maxExpiry then
+  maxExpiry = leaseExpiresAt
+end
+redis.call('PEXPIRE', KEYS[1], maxExpiry - now)
+return 1
+`
+
+const releaseRealtimeAssetsScript = `
+local nowParts = redis.call('TIME')
+local now = tonumber(nowParts[1]) * 1000 + math.floor(tonumber(nowParts[2]) / 1000)
+local connectionPrefix = ARGV[1] .. '|'
+local releaseAll = ARGV[2] == '1'
+local selected = {}
+for index = 3, #ARGV do
+  selected[connectionPrefix .. ARGV[index]] = true
+end
+
+local fields = redis.call('HGETALL', KEYS[1])
+local activeCount = 0
+local maxExpiry = 0
+local released = 0
+for index = 1, #fields, 2 do
+  local field = fields[index]
+  local expiry = tonumber(fields[index + 1])
+  if not expiry or expiry <= now then
+    redis.call('HDEL', KEYS[1], field)
+  elseif string.sub(field, 1, #connectionPrefix) == connectionPrefix and
+      (releaseAll or selected[field]) then
+    redis.call('HDEL', KEYS[1], field)
+    released = released + 1
+  else
+    activeCount = activeCount + 1
+    if expiry > maxExpiry then
+      maxExpiry = expiry
+    end
+  end
+end
+if activeCount == 0 then
+  redis.call('DEL', KEYS[1])
+else
+  redis.call('PEXPIRE', KEYS[1], maxExpiry - now)
+end
+return released
+`
+
+func (c *Client) Reserve(ctx context.Context, userID, connectionID uuid.UUID, assetIDs []string, limit int, leaseExpiresAt time.Time) (bool, error) {
+	if c == nil || c.client == nil || ctx == nil || userID == uuid.Nil || connectionID == uuid.Nil ||
+		len(assetIDs) == 0 || len(assetIDs) > maxRealtimeUserAssets || limit < 1 || limit > maxRealtimeUserAssets {
+		return false, errors.New("invalid realtime asset reservation")
+	}
+	assetIDs, err := canonicalAssetIDs(assetIDs)
+	if err != nil {
+		return false, err
+	}
+	now := time.Now().UTC()
+	if !leaseExpiresAt.After(now) || leaseExpiresAt.After(now.Add(maxRealtimeAssetLease)) {
+		return false, errors.New("invalid realtime asset reservation lease")
+	}
+	arguments := make([]any, 0, len(assetIDs)+3)
+	arguments = append(arguments, leaseExpiresAt.UTC().UnixMilli(), connectionID.String(), limit)
+	for _, assetID := range assetIDs {
+		arguments = append(arguments, assetID)
+	}
+	result, err := c.client.Eval(ctx, reserveRealtimeAssetsScript, []string{realtimeUserAssetsKey(userID)}, arguments...).Int64()
+	if err != nil {
+		return false, errors.New("Redis realtime asset reservation failed")
+	}
+	switch result {
+	case 0:
+		return false, nil
+	case 1:
+		return true, nil
+	default:
+		return false, errors.New("Redis realtime asset reservation lease expired")
+	}
+}
+
+func (c *Client) Release(ctx context.Context, userID, connectionID uuid.UUID, assetIDs []string) error {
+	if c == nil || c.client == nil || ctx == nil || userID == uuid.Nil || connectionID == uuid.Nil ||
+		len(assetIDs) > maxRealtimeUserAssets {
+		return errors.New("invalid realtime asset release")
+	}
+	if len(assetIDs) == 0 {
+		return nil
+	}
+	assetIDs, err := canonicalAssetIDs(assetIDs)
+	if err != nil {
+		return err
+	}
+	if err := c.release(ctx, userID, connectionID, false, assetIDs); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (c *Client) ReleaseConnection(ctx context.Context, userID, connectionID uuid.UUID) error {
+	if c == nil || c.client == nil || ctx == nil || userID == uuid.Nil || connectionID == uuid.Nil {
+		return errors.New("invalid realtime connection asset release")
+	}
+	return c.release(ctx, userID, connectionID, true, nil)
+}
+
+func (c *Client) release(ctx context.Context, userID, connectionID uuid.UUID, all bool, assetIDs []string) error {
+	releaseAll := "0"
+	if all {
+		releaseAll = "1"
+	}
+	arguments := make([]any, 0, len(assetIDs)+2)
+	arguments = append(arguments, connectionID.String(), releaseAll)
+	for _, assetID := range assetIDs {
+		arguments = append(arguments, assetID)
+	}
+	if _, err := c.client.Eval(ctx, releaseRealtimeAssetsScript, []string{realtimeUserAssetsKey(userID)}, arguments...).Int64(); err != nil {
+		return errors.New("Redis realtime asset release failed")
+	}
+	return nil
+}
+
+func canonicalAssetIDs(assetIDs []string) ([]string, error) {
+	canonical := make([]string, len(assetIDs))
+	seen := make(map[string]struct{}, len(assetIDs))
+	for index, assetID := range assetIDs {
+		parsed, err := uuid.Parse(assetID)
+		if err != nil || parsed == uuid.Nil || parsed.String() != assetID {
+			return nil, errors.New("invalid realtime asset identifier")
+		}
+		if _, exists := seen[assetID]; exists {
+			return nil, errors.New("duplicate realtime asset identifier")
+		}
+		seen[assetID] = struct{}{}
+		canonical[index] = assetID
+	}
+	return canonical, nil
+}
+
+func realtimeUserAssetsKey(userID uuid.UUID) string {
+	return "chirypto:realtime:user-assets:v1:" + userID.String()
+}

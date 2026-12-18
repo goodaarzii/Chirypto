@@ -19,14 +19,18 @@ import (
 )
 
 const (
-	maxClientMessageBytes         = 64 << 10
-	maxRequestIDLength            = 128
-	maxAssetsPerConnection        = 100
-	maxSubscriptionsPerConnection = 100
-	assetValidationTimeout        = 5 * time.Second
-	websocketHeartbeatInterval    = 30 * time.Second
-	websocketHeartbeatTimeout     = 10 * time.Second
-	websocketWriteTimeout         = 5 * time.Second
+	maxClientMessageBytes          = 64 << 10
+	maxRequestIDLength             = 128
+	maxAssetsPerConnection         = 100
+	maxAssetsPerUser               = 100
+	maxSubscriptionsPerConnection  = 100
+	assetValidationTimeout         = 5 * time.Second
+	assetReservationTimeout        = 3 * time.Second
+	assetReservationCleanupTimeout = 2 * time.Second
+	assetReservationLeaseGrace     = time.Minute
+	websocketHeartbeatInterval     = 30 * time.Second
+	websocketHeartbeatTimeout      = 10 * time.Second
+	websocketWriteTimeout          = 5 * time.Second
 )
 
 type pingMessage struct {
@@ -94,6 +98,12 @@ type AssetLookup interface {
 	AssetExists(context.Context, string) (bool, error)
 }
 
+type UserAssetLimiter interface {
+	Reserve(context.Context, uuid.UUID, uuid.UUID, []string, int, time.Time) (bool, error)
+	Release(context.Context, uuid.UUID, uuid.UUID, []string) error
+	ReleaseConnection(context.Context, uuid.UUID, uuid.UUID) error
+}
+
 type MetricsObserver interface {
 	RecordHandshake(string)
 	ConnectionOpened()
@@ -118,11 +128,19 @@ func NewHandlerWithHubAndAssetLookupAndMetrics(ctx context.Context, verifier *au
 	return newHandlerWithMetricsAndHeartbeatPolicy(ctx, verifier, hub, assetLookup, websocketHeartbeatInterval, websocketHeartbeatTimeout, metrics)
 }
 
+func NewHandlerWithHubAndAssetLookupAndMetricsAndUserAssetLimiter(ctx context.Context, verifier *authjwt.Verifier, hub *apprealtime.Hub, assetLookup AssetLookup, metrics MetricsObserver, userAssetLimiter UserAssetLimiter) http.Handler {
+	return newHandlerWithDependencies(ctx, verifier, hub, assetLookup, websocketHeartbeatInterval, websocketHeartbeatTimeout, metrics, userAssetLimiter)
+}
+
 func newHandlerWithHeartbeatPolicy(ctx context.Context, verifier *authjwt.Verifier, hub *apprealtime.Hub, assetLookup AssetLookup, heartbeatInterval, heartbeatTimeout time.Duration) http.Handler {
 	return newHandlerWithMetricsAndHeartbeatPolicy(ctx, verifier, hub, assetLookup, heartbeatInterval, heartbeatTimeout, nil)
 }
 
 func newHandlerWithMetricsAndHeartbeatPolicy(ctx context.Context, verifier *authjwt.Verifier, hub *apprealtime.Hub, assetLookup AssetLookup, heartbeatInterval, heartbeatTimeout time.Duration, metrics MetricsObserver) http.Handler {
+	return newHandlerWithDependencies(ctx, verifier, hub, assetLookup, heartbeatInterval, heartbeatTimeout, metrics, nil)
+}
+
+func newHandlerWithDependencies(ctx context.Context, verifier *authjwt.Verifier, hub *apprealtime.Hub, assetLookup AssetLookup, heartbeatInterval, heartbeatTimeout time.Duration, metrics MetricsObserver, userAssetLimiter UserAssetLimiter) http.Handler {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -183,12 +201,14 @@ func newHandlerWithMetricsAndHeartbeatPolicy(ctx context.Context, verifier *auth
 		connection.SetReadLimit(maxClientMessageBytes)
 		connectionContext, cancel := context.WithDeadline(ctx, verified.ExpiresAt)
 		defer cancel()
+		connectionID := uuid.New()
 		client := hub.Register()
 		if metrics != nil {
 			metrics.ConnectionOpened()
 		}
 		writerContext, cancelWriter := context.WithCancel(connectionContext)
 		writerDone := make(chan struct{})
+		reservationsAttempted := false
 		go func() {
 			defer close(writerDone)
 			writeMessages(writerContext, connection, client, heartbeatInterval, heartbeatTimeout, metrics)
@@ -198,6 +218,13 @@ func newHandlerWithMetricsAndHeartbeatPolicy(ctx context.Context, verifier *auth
 			client.Close()
 			<-writerDone
 			_ = connection.CloseNow()
+			if userAssetLimiter != nil && reservationsAttempted {
+				cleanupContext, cancelCleanup := context.WithTimeout(context.Background(), assetReservationCleanupTimeout)
+				if err := userAssetLimiter.ReleaseConnection(cleanupContext, verified.UserID, connectionID); err != nil {
+					connectionLogger.WarnContext(connectionContext, "release realtime user asset reservations failed", "error", err)
+				}
+				cancelCleanup()
+			}
 			if metrics != nil {
 				metrics.ConnectionClosed()
 			}
@@ -274,6 +301,43 @@ func newHandlerWithMetricsAndHeartbeatPolicy(ctx context.Context, verifier *auth
 					}
 					continue
 				}
+				assetsToReserve := subscriptions.newAssets(response.AssetIDs)
+				if len(assetsToReserve) > 0 {
+					if userAssetLimiter == nil {
+						if !queueMessage(client, errorMessage{
+							Type: "error", RequestID: request.RequestID, Code: "RATE_LIMIT_UNAVAILABLE",
+							Message: "subscription limit is temporarily unavailable",
+						}) {
+							return
+						}
+						continue
+					}
+					reservationsAttempted = true
+					reservationContext, cancelReservation := context.WithTimeout(connectionContext, assetReservationTimeout)
+					allowed, reserveErr := userAssetLimiter.Reserve(
+						reservationContext, verified.UserID, connectionID, assetsToReserve,
+						maxAssetsPerUser, verified.ExpiresAt.Add(assetReservationLeaseGrace),
+					)
+					cancelReservation()
+					if reserveErr != nil {
+						if !queueMessage(client, errorMessage{
+							Type: "error", RequestID: request.RequestID, Code: "RATE_LIMIT_UNAVAILABLE",
+							Message: "subscription limit is temporarily unavailable",
+						}) {
+							return
+						}
+						continue
+					}
+					if !allowed {
+						if !queueMessage(client, errorMessage{
+							Type: "error", RequestID: request.RequestID, Code: "RATE_LIMITED",
+							Message: "user subscription limit exceeded",
+						}) {
+							return
+						}
+						continue
+					}
+				}
 				responsePayload, err := json.Marshal(response)
 				if err != nil || !client.SubscribeAndSend(response.SubscriptionID, response.AssetIDs, response.QuoteCurrency, responsePayload) {
 					return
@@ -289,7 +353,7 @@ func newHandlerWithMetricsAndHeartbeatPolicy(ctx context.Context, verifier *auth
 					}
 					continue
 				}
-				response, code, message := subscriptions.unsubscribe(request)
+				response, code, message := subscriptions.prepareUnsubscribe(request)
 				if code != "" {
 					requestID := request.RequestID
 					if !validRequestID(requestID) {
@@ -302,9 +366,18 @@ func newHandlerWithMetricsAndHeartbeatPolicy(ctx context.Context, verifier *auth
 					}
 					continue
 				}
+				assetsToRelease := subscriptions.assetsToRelease(response.SubscriptionID)
 				responsePayload, err := json.Marshal(response)
 				if err != nil || !client.UnsubscribeAndSend(response.SubscriptionID, responsePayload) {
 					return
+				}
+				subscriptions.commitUnsubscribe(response)
+				if userAssetLimiter != nil && len(assetsToRelease) > 0 {
+					releaseContext, cancelRelease := context.WithTimeout(connectionContext, assetReservationTimeout)
+					if err := userAssetLimiter.Release(releaseContext, verified.UserID, connectionID, assetsToRelease); err != nil {
+						connectionLogger.WarnContext(connectionContext, "release realtime user asset reservations failed", "error", err)
+					}
+					cancelRelease()
 				}
 			default:
 				_ = connection.Close(websocket.StatusPolicyViolation, "invalid or unsupported message")
@@ -495,14 +568,30 @@ func (s *subscriptionState) commitSubscribe(response subscribedMessage) {
 }
 
 func (s *subscriptionState) unsubscribe(request unsubscribeMessage) (unsubscribedMessage, string, string) {
+	response, code, message := s.prepareUnsubscribe(request)
+	if code == "" {
+		s.commitUnsubscribe(response)
+	}
+	return response, code, message
+}
+
+func (s *subscriptionState) prepareUnsubscribe(request unsubscribeMessage) (unsubscribedMessage, string, string) {
 	if request.Type != "unsubscribe" || !validRequestID(request.RequestID) || !validRequestID(request.SubscriptionID) {
 		return unsubscribedMessage{}, "INVALID_MESSAGE", "invalid unsubscribe request"
 	}
-	assetIDs, ok := s.subscriptions[request.SubscriptionID]
-	if !ok {
+	if _, ok := s.subscriptions[request.SubscriptionID]; !ok {
 		return unsubscribedMessage{}, "INVALID_MESSAGE", "subscription was not found"
 	}
-	delete(s.subscriptions, request.SubscriptionID)
+	return unsubscribedMessage{
+		Type:           "unsubscribed",
+		RequestID:      request.RequestID,
+		SubscriptionID: request.SubscriptionID,
+	}, "", ""
+}
+
+func (s *subscriptionState) commitUnsubscribe(response unsubscribedMessage) {
+	assetIDs := s.subscriptions[response.SubscriptionID]
+	delete(s.subscriptions, response.SubscriptionID)
 	for _, assetID := range assetIDs {
 		if s.assetCounts[assetID] <= 1 {
 			delete(s.assetCounts, assetID)
@@ -510,11 +599,27 @@ func (s *subscriptionState) unsubscribe(request unsubscribeMessage) (unsubscribe
 			s.assetCounts[assetID]--
 		}
 	}
-	return unsubscribedMessage{
-		Type:           "unsubscribed",
-		RequestID:      request.RequestID,
-		SubscriptionID: request.SubscriptionID,
-	}, "", ""
+}
+
+func (s *subscriptionState) newAssets(assetIDs []string) []string {
+	newAssets := make([]string, 0, len(assetIDs))
+	for _, assetID := range assetIDs {
+		if s.assetCounts[assetID] == 0 {
+			newAssets = append(newAssets, assetID)
+		}
+	}
+	return newAssets
+}
+
+func (s *subscriptionState) assetsToRelease(subscriptionID string) []string {
+	assetIDs := s.subscriptions[subscriptionID]
+	assetsToRelease := make([]string, 0, len(assetIDs))
+	for _, assetID := range assetIDs {
+		if s.assetCounts[assetID] <= 1 {
+			assetsToRelease = append(assetsToRelease, assetID)
+		}
+	}
+	return assetsToRelease
 }
 
 func writeMessage(ctx context.Context, connection *websocket.Conn, message any) error {

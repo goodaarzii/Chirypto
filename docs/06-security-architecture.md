@@ -80,7 +80,7 @@ Use Android Keystore-backed secure storage and iOS Keychain through an approved 
 - HTTPS only outside local development.
 - Rate-limit by IP, user, route and sensitive operation as appropriate.
 - Apply body-size limits and strict content-type checks.
-- Bound pagination, query ranges, asset subscriptions and response sizes.
+- Bound pagination, query ranges, asset subscriptions per connection and per authenticated WebSocket user, and response sizes.
 - Set request/read/write/idle timeouts.
 - Validate path/query/body values.
 - Use CORS allowlists for browser clients; never wildcard credentialed origins.
@@ -123,7 +123,7 @@ The initial product does not fetch arbitrary user-supplied URLs. Keep it that wa
 - API cannot write Market Data tables.
 - Market Data cannot read user credentials.
 - Alert Worker accesses only its owned database and broker subjects required for evaluation.
-- Redis uses authentication/ACLs and private networking.
+- Redis uses authentication/ACLs and private networking; Realtime uses it only for bounded, expiring user subscription reservations and fails closed when it cannot reserve additional assets.
 - NATS has authentication, authorization, TLS and subject-level permissions.
 - NATS clients do not use administrator credentials.
 - PostgreSQL, Redis and NATS are not public internet services.
@@ -156,7 +156,7 @@ The initial product does not fetch arbitrary user-supplied URLs. Keep it that wa
 
 ## 12. Security test cases
 
-Required negative cases include: missing/expired/invalid token; refresh-token replay; access to another user's resource; role escalation by changing request payload; request body too large; malformed JSON/invalid decimal/extreme time range; rate-limit bypass attempts; WebSocket Origin not allowed; too many subscriptions or oversized WebSocket messages; provider redirect to private IP; database account lacks another service's table permissions; NATS identity cannot publish/subscribe outside allowed subjects; container runs as non-root and cannot write to root filesystem; pod cannot reach disallowed namespace/service.
+Required negative cases include: missing/expired/invalid token; refresh-token replay; access to another user's resource; role escalation by changing request payload; request body too large; malformed JSON/invalid decimal/extreme time range; rate-limit bypass attempts; WebSocket per-user budget bypass across connections/replicas; Redis outage during reservation; WebSocket Origin not allowed; too many subscriptions or oversized WebSocket messages; provider redirect to private IP; database account lacks another service's table permissions; NATS identity cannot publish/subscribe outside allowed subjects; container runs as non-root and cannot write to root filesystem; pod cannot reach disallowed namespace/service.
 
 ## 13. Security review cadence
 
