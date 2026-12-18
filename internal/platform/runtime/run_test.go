@@ -265,6 +265,84 @@ func TestMarketDataRuntimeServesMetricsEndpoint(t *testing.T) {
 	}
 }
 
+func TestMarketDataRuntimeStartsWhenDatabaseIsUnavailable(t *testing.T) {
+	httpAddress := reserveAddress(t)
+	metricsAddress := reserveAddress(t)
+	grpcAddress := reserveAddress(t)
+	t.Setenv("CHIRYPTO_ENVIRONMENT", "test")
+	t.Setenv("CHIRYPTO_MARKETDATA_HTTP_ADDR", httpAddress)
+	t.Setenv("CHIRYPTO_MARKETDATA_METRICS_ADDR", metricsAddress)
+	t.Setenv("CHIRYPTO_MARKETDATA_GRPC_ADDR", grpcAddress)
+	t.Setenv("CHIRYPTO_MARKETDATA_DATABASE_URL", "postgres://market:secret@127.0.0.1:1/market?sslmode=disable")
+	t.Setenv("CHIRYPTO_MARKETDATA_POLL_ENABLED", "false")
+	t.Setenv("CHIRYPTO_REDIS_URL", "")
+	t.Setenv("CHIRYPTO_NATS_URL", "")
+	t.Setenv("CHIRYPTO_MARKET_DB_PASSWORD", "")
+	t.Setenv("CHIRYPTO_REDIS_PASSWORD", "")
+	t.Setenv("CHIRYPTO_NATS_USER", "")
+	t.Setenv("CHIRYPTO_NATS_PASSWORD", "")
+	t.Setenv("CHIRYPTO_LOG_LEVEL", "error")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runResult := make(chan error, 1)
+	go func() {
+		runResult <- Run(ctx, config.MarketData)
+	}()
+	client := &http.Client{Timeout: 3 * time.Second}
+	defer client.CloseIdleConnections()
+	liveURL := "http://" + httpAddress + "/health/live"
+	var response *http.Response
+	var requestErr error
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		response, requestErr = client.Get(liveURL)
+		if requestErr == nil {
+			break
+		}
+		select {
+		case runErr := <-runResult:
+			t.Fatalf("Market Data runtime stopped before serving health: %v", runErr)
+		default:
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if response == nil {
+		t.Fatalf("Market Data runtime did not start with PostgreSQL unavailable: %v", requestErr)
+	}
+	if response.StatusCode != http.StatusOK {
+		t.Errorf("liveness status = %d, want %d", response.StatusCode, http.StatusOK)
+	}
+	if err := response.Body.Close(); err != nil {
+		t.Errorf("close liveness response: %v", err)
+	}
+
+	readyResponse, err := client.Get("http://" + httpAddress + "/health/ready")
+	if err != nil {
+		t.Fatalf("request readiness with PostgreSQL unavailable: %v", err)
+	}
+	readyBody, readErr := io.ReadAll(readyResponse.Body)
+	if readErr != nil {
+		t.Errorf("read readiness response: %v", readErr)
+	}
+	if err := readyResponse.Body.Close(); err != nil {
+		t.Errorf("close readiness response: %v", err)
+	}
+	if readyResponse.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(readyBody), `"status":"not_ready"`) {
+		t.Errorf("readiness response = %d %s, want unavailable and not_ready", readyResponse.StatusCode, readyBody)
+	}
+
+	cancel()
+	select {
+	case err := <-runResult:
+		if err != nil {
+			t.Fatalf("Market Data runtime shutdown: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Market Data runtime did not stop after cancellation")
+	}
+}
+
 func reserveAddress(t *testing.T) string {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
