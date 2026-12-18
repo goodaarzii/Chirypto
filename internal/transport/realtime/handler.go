@@ -1,15 +1,35 @@
 package realtime
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 
 	"github.com/goodaarzii/Chirypto/internal/platform/authjwt"
 )
+
+const (
+	maxClientMessageBytes = 64 << 10
+	maxRequestIDLength    = 128
+	websocketWriteTimeout = 5 * time.Second
+)
+
+type pingMessage struct {
+	Type      string `json:"type"`
+	RequestID string `json:"request_id"`
+}
+
+type pongMessage struct {
+	Type      string `json:"type"`
+	RequestID string `json:"request_id"`
+}
 
 func NewHandler(ctx context.Context, verifier *authjwt.Verifier) http.Handler {
 	if ctx == nil {
@@ -46,15 +66,50 @@ func NewHandler(ctx context.Context, verifier *authjwt.Verifier) http.Handler {
 			return
 		}
 
+		connection.SetReadLimit(maxClientMessageBytes)
 		connectionContext, cancel := context.WithDeadline(ctx, verified.ExpiresAt)
 		defer cancel()
-		if _, _, err := connection.Read(connectionContext); err != nil {
-			return
-		}
-		if err := connection.Close(websocket.StatusPolicyViolation, "message handling is not enabled"); err != nil {
-			return
+		for {
+			messageType, payload, err := connection.Read(connectionContext)
+			if err != nil {
+				return
+			}
+			requestID, ok := decodePing(payload)
+			if messageType != websocket.MessageText || !ok {
+				_ = connection.Close(websocket.StatusPolicyViolation, "invalid or unsupported message")
+				return
+			}
+
+			response, err := json.Marshal(pongMessage{Type: "pong", RequestID: requestID})
+			if err != nil {
+				_ = connection.Close(websocket.StatusInternalError, "failed to encode response")
+				return
+			}
+			writeContext, cancelWrite := context.WithTimeout(connectionContext, websocketWriteTimeout)
+			err = connection.Write(writeContext, websocket.MessageText, response)
+			cancelWrite()
+			if err != nil {
+				return
+			}
 		}
 	})
+}
+
+func decodePing(payload []byte) (string, bool) {
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	decoder.DisallowUnknownFields()
+	var message pingMessage
+	if err := decoder.Decode(&message); err != nil {
+		return "", false
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return "", false
+	}
+	if message.Type != "ping" || utf8.RuneCountInString(message.RequestID) < 1 ||
+		utf8.RuneCountInString(message.RequestID) > maxRequestIDLength {
+		return "", false
+	}
+	return message.RequestID, true
 }
 
 func bearerToken(r *http.Request) (string, bool) {

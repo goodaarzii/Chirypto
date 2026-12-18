@@ -95,27 +95,67 @@ func TestHandshakeUnavailableWithoutVerifier(t *testing.T) {
 	}
 }
 
-func TestHandshakeRejectsMessagesUntilProtocolSupportIsImplemented(t *testing.T) {
+func TestPingReturnsPong(t *testing.T) {
 	verifier, privateKey := newTestVerifier(t)
 	issuedAt := time.Now().UTC().Truncate(time.Second)
 	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
-	server := httptest.NewServer(NewHandler(context.Background(), verifier))
-	defer server.Close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	connection, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), &websocket.DialOptions{
-		HTTPHeader: http.Header{"Authorization": {"Bearer " + token}},
-	})
-	if err != nil {
-		t.Fatalf("dial realtime endpoint: %v", err)
+	connection, ctx := dialTestRealtime(t, verifier, token)
+	if err := connection.Write(ctx, websocket.MessageText, []byte(`{"type":"ping","request_id":"ping-1"}`)); err != nil {
+		t.Fatalf("write ping: %v", err)
 	}
-	defer connection.CloseNow()
-	if err := connection.Write(ctx, websocket.MessageText, []byte(`{"type":"ping"}`)); err != nil {
-		t.Fatalf("write unsupported message: %v", err)
+	messageType, payload, err := connection.Read(ctx)
+	if err != nil {
+		t.Fatalf("read pong: %v", err)
+	}
+	if messageType != websocket.MessageText || string(payload) != `{"type":"pong","request_id":"ping-1"}` {
+		t.Fatalf("pong = (%v, %s), want matching text pong", messageType, payload)
+	}
+
+	if err := connection.Write(ctx, websocket.MessageText, []byte(`{"type":"subscribe","request_id":"sub-1","asset_ids":["asset-1"],"quote_currency":"USD"}`)); err != nil {
+		t.Fatalf("write unsupported subscribe message: %v", err)
 	}
 	if _, _, err := connection.Read(ctx); websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
-		t.Fatalf("close status = %v, want policy violation (error %v)", websocket.CloseStatus(err), err)
+		t.Fatalf("close status = %v, want policy violation for unsupported subscribe (error %v)", websocket.CloseStatus(err), err)
+	}
+}
+
+func TestPingRejectsMalformedRequests(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	tests := []struct {
+		name    string
+		payload string
+	}{
+		{name: "missing request ID", payload: `{"type":"ping"}`},
+		{name: "empty request ID", payload: `{"type":"ping","request_id":""}`},
+		{name: "unknown field", payload: `{"type":"ping","request_id":"ping-1","extra":true}`},
+		{name: "trailing JSON", payload: `{"type":"ping","request_id":"ping-1"}{}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			connection, ctx := dialTestRealtime(t, verifier, token)
+			if err := connection.Write(ctx, websocket.MessageText, []byte(tt.payload)); err != nil {
+				t.Fatalf("write malformed ping: %v", err)
+			}
+			if _, _, err := connection.Read(ctx); websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+				t.Fatalf("close status = %v, want policy violation (error %v)", websocket.CloseStatus(err), err)
+			}
+		})
+	}
+}
+
+func TestWebSocketRejectsOversizedMessage(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	connection, ctx := dialTestRealtime(t, verifier, token)
+	payload := `{"type":"ping","request_id":"` + strings.Repeat("x", maxClientMessageBytes) + `"}`
+	if err := connection.Write(ctx, websocket.MessageText, []byte(payload)); err != nil {
+		t.Fatalf("write oversized message: %v", err)
+	}
+	if _, _, err := connection.Read(ctx); websocket.CloseStatus(err) != websocket.StatusMessageTooBig {
+		t.Fatalf("close status = %v, want message too big (error %v)", websocket.CloseStatus(err), err)
 	}
 }
 
@@ -150,6 +190,24 @@ func TestHandshakeClosesConnectionAtTokenExpiry(t *testing.T) {
 	if elapsed < 500*time.Millisecond || elapsed > 4*time.Second {
 		t.Fatalf("connection lifetime after handshake = %s, expected closure at token expiry", elapsed)
 	}
+}
+
+func dialTestRealtime(t *testing.T, verifier *authjwt.Verifier, token string) (*websocket.Conn, context.Context) {
+	t.Helper()
+	server := httptest.NewServer(NewHandler(context.Background(), verifier))
+	t.Cleanup(server.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	t.Cleanup(cancel)
+	connection, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + token}},
+	})
+	if err != nil {
+		t.Fatalf("dial realtime endpoint: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = connection.CloseNow()
+	})
+	return connection, ctx
 }
 
 func newTestVerifier(t *testing.T) (*authjwt.Verifier, ed25519.PrivateKey) {
