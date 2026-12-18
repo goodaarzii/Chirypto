@@ -104,7 +104,7 @@ func TestLoadForUsesDistinctServiceAddresses(t *testing.T) {
 			if got.HTTPAddress != tt.want {
 				t.Errorf("HTTP address = %q, want %q", got.HTTPAddress, tt.want)
 			}
-			if tt.service == API && got.MarketDataGRPCAddress != "127.0.0.1:9090" {
+			if (tt.service == API || tt.service == Realtime) && got.MarketDataGRPCAddress != "127.0.0.1:9090" {
 				t.Errorf("Market Data gRPC address = %q, want default 127.0.0.1:9090", got.MarketDataGRPCAddress)
 			}
 			if tt.service == API && !got.MarketDataPublicDisplayEnabled {
@@ -299,6 +299,12 @@ func TestLoadForRejectsPartialGRPCMutualTLSConfiguration(t *testing.T) {
 	if _, err := loadFor(lookup(values), MarketData); err == nil || err.Error() != "gRPC mutual TLS certificate, key, and CA file paths must be configured together" {
 		t.Fatalf("Market Data partial TLS configuration error = %v", err)
 	}
+	values = map[string]string{
+		"CHIRYPTO_REALTIME_GRPC_CLIENT_CERT_FILE": "certs/realtime-client.pem",
+	}
+	if _, err := loadFor(lookup(values), Realtime); err == nil || err.Error() != "gRPC mutual TLS certificate, key, and CA file paths must be configured together" {
+		t.Fatalf("Realtime error = %v, want partial gRPC configuration error", err)
+	}
 }
 
 func TestMarketDataPublicDisplayGateDefaultsAndValidation(t *testing.T) {
@@ -406,6 +412,23 @@ func TestRealtimeLoadsOnlyPublicJWTVerificationKeys(t *testing.T) {
 	}
 }
 
+func TestRealtimeLoadsDedicatedMarketDataGRPCClientCredentials(t *testing.T) {
+	values := testRealtimeGRPCClientTLSConfiguration()
+	values["CHIRYPTO_MARKETDATA_GRPC_TARGET"] = "marketdata.internal:9090"
+	got, err := loadFor(lookup(values), Realtime)
+	if err != nil {
+		t.Fatalf("load Realtime config: %v", err)
+	}
+	if got.MarketDataGRPCAddress != "marketdata.internal:9090" {
+		t.Fatalf("Market Data gRPC target = %q", got.MarketDataGRPCAddress)
+	}
+	if got.MarketDataGRPCClientTLS.RootCAFile != "certs/marketdata-ca.pem" ||
+		got.MarketDataGRPCClientTLS.CertificateFile != "certs/realtime-client.pem" ||
+		got.MarketDataGRPCClientTLS.PrivateKeyFile != "certs/realtime-client-key.pem" {
+		t.Fatalf("Realtime gRPC client TLS config = %+v", got.MarketDataGRPCClientTLS)
+	}
+}
+
 func TestRealtimeRejectsJWTSigningKey(t *testing.T) {
 	_, err := loadFor(lookup(map[string]string{
 		"CHIRYPTO_AUTH_JWT_SIGNING_KEY": "private-key-material",
@@ -417,13 +440,36 @@ func TestRealtimeRejectsJWTSigningKey(t *testing.T) {
 
 func TestRealtimeRequiresPublicJWTVerificationKeysInProduction(t *testing.T) {
 	values := map[string]string{
-		"CHIRYPTO_ENVIRONMENT":        "production",
-		"CHIRYPTO_REALTIME_HTTP_ADDR": "0.0.0.0:8082",
-		"CHIRYPTO_NATS_URL":           "tls://nats:secret@nats:4222",
+		"CHIRYPTO_ENVIRONMENT":            "production",
+		"CHIRYPTO_REALTIME_HTTP_ADDR":     "0.0.0.0:8082",
+		"CHIRYPTO_NATS_URL":               "tls://nats:secret@nats:4222",
+		"CHIRYPTO_MARKETDATA_GRPC_TARGET": "marketdata:9090",
+	}
+	for key, value := range testRealtimeGRPCClientTLSConfiguration() {
+		values[key] = value
 	}
 	_, err := loadFor(lookup(values), Realtime)
 	if err == nil || err.Error() != "CHIRYPTO_AUTH_JWT_PUBLIC_KEYS must be set in production" {
 		t.Fatalf("error = %v, want required production public-key ring", err)
+	}
+}
+
+func TestRealtimeRequiresProductionMarketDataGRPCAndMTLS(t *testing.T) {
+	values := map[string]string{
+		"CHIRYPTO_ENVIRONMENT":        "production",
+		"CHIRYPTO_REALTIME_HTTP_ADDR": "0.0.0.0:8082",
+		"CHIRYPTO_NATS_URL":           "tls://nats:secret@nats:4222",
+	}
+	if _, err := loadFor(lookup(values), Realtime); err == nil || err.Error() != "CHIRYPTO_MARKETDATA_GRPC_TARGET must be set in production" {
+		t.Fatalf("missing target error = %v, want required Market Data gRPC target", err)
+	}
+	values["CHIRYPTO_MARKETDATA_GRPC_TARGET"] = "marketdata:9090"
+	if _, err := loadFor(lookup(values), Realtime); err == nil || err.Error() != "CHIRYPTO_MARKETDATA_GRPC_CA_FILE must be set in production" {
+		t.Fatalf("missing CA error = %v, want required Market Data CA", err)
+	}
+	values["CHIRYPTO_MARKETDATA_GRPC_CA_FILE"] = "certs/marketdata-ca.pem"
+	if _, err := loadFor(lookup(values), Realtime); err == nil || err.Error() != "CHIRYPTO_REALTIME_GRPC_CLIENT_CERT_FILE must be set in production" {
+		t.Fatalf("missing Realtime certificate error = %v, want dedicated client certificate", err)
 	}
 }
 
@@ -570,6 +616,14 @@ func testGRPCClientTLSConfiguration() map[string]string {
 		"CHIRYPTO_MARKETDATA_GRPC_CA_FILE":   "certs/marketdata-ca.pem",
 		"CHIRYPTO_API_GRPC_CLIENT_CERT_FILE": "certs/api-client.pem",
 		"CHIRYPTO_API_GRPC_CLIENT_KEY_FILE":  "certs/api-client-key.pem",
+	}
+}
+
+func testRealtimeGRPCClientTLSConfiguration() map[string]string {
+	return map[string]string{
+		"CHIRYPTO_MARKETDATA_GRPC_CA_FILE":        "certs/marketdata-ca.pem",
+		"CHIRYPTO_REALTIME_GRPC_CLIENT_CERT_FILE": "certs/realtime-client.pem",
+		"CHIRYPTO_REALTIME_GRPC_CLIENT_KEY_FILE":  "certs/realtime-client-key.pem",
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -189,6 +190,66 @@ func TestQuoteUpdateIsDeliveredToSubscribedWebSocket(t *testing.T) {
 		update.ReceivedAt != quote.ReceivedAt.Format(time.RFC3339Nano) ||
 		update.ProcessedAt != quote.ProcessedAt.Format(time.RFC3339Nano) {
 		t.Fatalf("quote update = %+v, want source quote fields and stale flag", update)
+	}
+}
+
+func TestSubscribeRejectsUnregisteredAssetBeforeCommittingAnyState(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	knownAssetID := uuid.NewString()
+	unknownAssetID := uuid.NewString()
+	hub := apprealtime.NewHub()
+	lookup := testAssetLookup{existing: map[string]bool{knownAssetID: true}}
+	connection, ctx := dialTestRealtimeWithHubAndAssetLookup(t, verifier, token, hub, lookup)
+
+	writeRealtimeMessage(t, connection, ctx, testClientMessage{
+		Type: "subscribe", RequestID: "subscribe-mixed-assets",
+		AssetIDs: []string{knownAssetID, unknownAssetID}, QuoteCurrency: "USD",
+	})
+	if response := readRealtimeMessage(t, connection, ctx); response.Type != "error" ||
+		response.Code != "ASSET_NOT_FOUND" || response.RequestID != "subscribe-mixed-assets" {
+		t.Fatalf("unknown-asset response = %+v, want ASSET_NOT_FOUND", response)
+	}
+
+	processedAt := time.Now().UTC().Truncate(time.Second)
+	if err := hub.Publish(apprealtime.QuoteUpdate{
+		EventID: uuid.NewString(), AssetID: knownAssetID, QuoteCurrency: "USD", Price: "1",
+		ProviderID: "coinlore", EventTime: processedAt, ReceivedAt: processedAt, ProcessedAt: processedAt, Freshness: "fresh",
+	}); err != nil {
+		t.Fatalf("publish quote after rejected subscription: %v", err)
+	}
+	writeRealtimeMessage(t, connection, ctx, testClientMessage{Type: "ping", RequestID: "ping-after-rejection"})
+	if response := readRealtimeMessage(t, connection, ctx); response.Type != "pong" || response.RequestID != "ping-after-rejection" {
+		t.Fatalf("message after rejected subscription = %+v, want pong and no quote delivery", response)
+	}
+
+	writeRealtimeMessage(t, connection, ctx, testClientMessage{
+		Type: "subscribe", RequestID: "subscribe-known-asset",
+		AssetIDs: []string{knownAssetID}, QuoteCurrency: "USD",
+	})
+	if response := readRealtimeMessage(t, connection, ctx); response.Type != "subscribed" {
+		t.Fatalf("known-asset response = %+v, want subscribed", response)
+	}
+}
+
+func TestSubscribeFailsSafelyWhenMarketDataIsUnavailable(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	connection, ctx := dialTestRealtimeWithAssetLookup(t, verifier, token, testAssetLookup{err: errors.New("private dependency detail")})
+
+	writeRealtimeMessage(t, connection, ctx, testClientMessage{
+		Type: "subscribe", RequestID: "subscribe-unavailable",
+		AssetIDs: []string{uuid.NewString()}, QuoteCurrency: "USD",
+	})
+	if response := readRealtimeMessage(t, connection, ctx); response.Type != "error" ||
+		response.Code != "MARKET_DATA_UNAVAILABLE" || strings.Contains(response.Message, "private dependency detail") {
+		t.Fatalf("dependency-failure response = %+v, want safe MARKET_DATA_UNAVAILABLE error", response)
+	}
+	writeRealtimeMessage(t, connection, ctx, testClientMessage{Type: "ping", RequestID: "ping-after-failure"})
+	if response := readRealtimeMessage(t, connection, ctx); response.Type != "pong" {
+		t.Fatalf("message after dependency failure = %+v, want pong", response)
 	}
 }
 
@@ -423,8 +484,16 @@ func dialTestRealtime(t *testing.T, verifier *authjwt.Verifier, token string) (*
 }
 
 func dialTestRealtimeWithHub(t *testing.T, verifier *authjwt.Verifier, token string, hub *apprealtime.Hub) (*websocket.Conn, context.Context) {
+	return dialTestRealtimeWithHubAndAssetLookup(t, verifier, token, hub, testAssetLookup{})
+}
+
+func dialTestRealtimeWithAssetLookup(t *testing.T, verifier *authjwt.Verifier, token string, lookup testAssetLookup) (*websocket.Conn, context.Context) {
+	return dialTestRealtimeWithHubAndAssetLookup(t, verifier, token, apprealtime.NewHub(), lookup)
+}
+
+func dialTestRealtimeWithHubAndAssetLookup(t *testing.T, verifier *authjwt.Verifier, token string, hub *apprealtime.Hub, lookup testAssetLookup) (*websocket.Conn, context.Context) {
 	t.Helper()
-	server := httptest.NewServer(NewHandlerWithHub(context.Background(), verifier, hub))
+	server := httptest.NewServer(NewHandlerWithHubAndAssetLookup(context.Background(), verifier, hub, lookup))
 	t.Cleanup(server.Close)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	t.Cleanup(cancel)
@@ -438,6 +507,21 @@ func dialTestRealtimeWithHub(t *testing.T, verifier *authjwt.Verifier, token str
 		_ = connection.CloseNow()
 	})
 	return connection, ctx
+}
+
+type testAssetLookup struct {
+	existing map[string]bool
+	err      error
+}
+
+func (l testAssetLookup) AssetExists(_ context.Context, assetID string) (bool, error) {
+	if l.err != nil {
+		return false, l.err
+	}
+	if l.existing == nil {
+		return true, nil
+	}
+	return l.existing[assetID], nil
 }
 
 func writeRealtimeMessage(t *testing.T, connection *websocket.Conn, ctx context.Context, message testClientMessage) {
@@ -494,6 +578,7 @@ type testServerMessage struct {
 	AssetIDs       []string `json:"asset_ids"`
 	QuoteCurrency  string   `json:"quote_currency"`
 	Code           string   `json:"code"`
+	Message        string   `json:"message"`
 	AssetID        string   `json:"asset_id"`
 	Price          string   `json:"price"`
 	ProviderID     string   `json:"provider_id"`

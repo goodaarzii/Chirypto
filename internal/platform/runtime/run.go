@@ -70,6 +70,7 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 	var marketOutboxRepository *marketrepo.Repository
 	var marketPollLeader *marketleader.Leader
 	var natsClient *messaging.Client
+	var realtimeMarketDataClient *marketgrpc.Client
 	var realtimeHub *apprealtime.Hub
 	var rateLimiter httpapi.RateLimiter
 	if service == config.Realtime {
@@ -186,6 +187,14 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 		}
 		closers = append(closers, unsubscribe)
 	}
+	if service == config.Realtime {
+		realtimeMarketDataClient, err = marketgrpc.NewClient(cfg.MarketDataGRPCAddress, cfg.Environment, cfg.MarketDataGRPCClientTLS)
+		if err != nil {
+			return fmt.Errorf("initialize Realtime Market Data gRPC client: %w", err)
+		}
+		closers = append(closers, realtimeMarketDataClient.Close)
+		checks = append(checks, health.Check{Name: "marketdata", Run: realtimeMarketDataClient.Check})
+	}
 
 	router := http.NewServeMux()
 	router.Handle("/health/", health.NewHandler(logger, checks...))
@@ -249,7 +258,7 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 				return fmt.Errorf("initialize realtime JWT verifier: %w", err)
 			}
 		}
-		router.Handle("GET /ws", transportrealtime.NewHandlerWithHub(ctx, verifier, realtimeHub))
+		router.Handle("GET /ws", transportrealtime.NewHandlerWithHubAndAssetLookup(ctx, verifier, realtimeHub, realtimeMarketDataClient))
 	}
 	handler := otelhttp.NewHandler(httpmiddleware.Middleware(logger, router), "http.server")
 	serveHTTP := httpserver.Run

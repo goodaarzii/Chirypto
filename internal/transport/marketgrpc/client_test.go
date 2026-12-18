@@ -10,9 +10,12 @@ import (
 
 	marketdatav1 "github.com/goodaarzii/Chirypto/api/proto/marketdata/v1"
 	"github.com/goodaarzii/Chirypto/internal/platform/config"
+	"github.com/google/uuid"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -70,6 +73,30 @@ func TestClientRoundTripsExactQuoteMetadata(t *testing.T) {
 	}
 }
 
+func TestClientAssetExistsMapsNotFoundAndDependencyErrors(t *testing.T) {
+	assetID := "e7ae6a94-1b9f-45a3-b2a2-4513aa092c56"
+	tests := []struct {
+		name       string
+		server     assetLookupServer
+		wantExists bool
+		wantErr    error
+	}{
+		{name: "found", server: assetLookupServer{assetID: assetID}, wantExists: true},
+		{name: "not found", server: assetLookupServer{code: codes.NotFound}},
+		{name: "unavailable", server: assetLookupServer{code: codes.Unavailable}, wantErr: ErrUnavailable},
+		{name: "invalid response", server: assetLookupServer{assetID: uuid.NewString()}, wantErr: ErrUnavailable},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			client := newInProcessClient(t, &test.server)
+			got, err := client.AssetExists(context.Background(), assetID)
+			if got != test.wantExists || !errors.Is(err, test.wantErr) {
+				t.Fatalf("AssetExists() = %v, %v; want %v, %v", got, err, test.wantExists, test.wantErr)
+			}
+		})
+	}
+}
+
 func TestClientUsesBoundedDeadlineAndMapsFailures(t *testing.T) {
 	client := newInProcessClient(t, &deadlineServer{})
 	client.deadline = 25 * time.Millisecond
@@ -81,6 +108,16 @@ func TestClientUsesBoundedDeadlineAndMapsFailures(t *testing.T) {
 	}
 	if time.Since(started) > time.Second {
 		t.Fatalf("bounded query took %s, want less than 1s", time.Since(started))
+	}
+}
+
+func TestClientHealthCheckRequiresServingStatus(t *testing.T) {
+	client := newInProcessClient(t, &roundTripServer{})
+	if err := client.Check(context.Background()); err != nil {
+		t.Fatalf("Check(): %v, want serving health status", err)
+	}
+	if err := (&Client{}).Check(context.Background()); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("uninitialized Check() error = %v, want unavailable", err)
 	}
 }
 
@@ -149,6 +186,19 @@ func (s *roundTripServer) GetQuote(ctx context.Context, _ *marketdatav1.GetQuote
 	return &marketdatav1.GetQuoteResponse{Quote: s.quote, IsStaleCache: s.isStaleCache}, nil
 }
 
+type assetLookupServer struct {
+	marketdatav1.UnimplementedMarketDataServiceServer
+	assetID string
+	code    codes.Code
+}
+
+func (s *assetLookupServer) GetAsset(_ context.Context, _ *marketdatav1.GetAssetRequest) (*marketdatav1.GetAssetResponse, error) {
+	if s.code != codes.OK {
+		return nil, status.Error(s.code, "internal asset lookup detail")
+	}
+	return &marketdatav1.GetAssetResponse{Asset: &marketdatav1.Asset{Id: s.assetID}}, nil
+}
+
 type deadlineServer struct {
 	marketdatav1.UnimplementedMarketDataServiceServer
 }
@@ -163,6 +213,9 @@ func newInProcessClient(t *testing.T, implementation marketdatav1.MarketDataServ
 	listener := bufconn.Listen(1024 * 1024)
 	server := grpc.NewServer()
 	marketdatav1.RegisterMarketDataServiceServer(server, implementation)
+	healthServer := health.NewServer()
+	healthpb.RegisterHealthServer(server, healthServer)
+	healthServer.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
 	go func() {
 		_ = server.Serve(listener)
 	}()

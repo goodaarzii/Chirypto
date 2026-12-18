@@ -31,7 +31,7 @@ Threat actors include unauthenticated internet clients, authenticated malicious 
 
 Trust boundaries:
 1. Untrusted client to public edge.
-2. Public API to internal gRPC.
+2. Public API and Realtime Gateway to internal Market Data gRPC.
 3. Workload to PostgreSQL/Redis/NATS.
 4. Market Data to external provider.
 5. Alert Worker to push provider.
@@ -110,6 +110,7 @@ The initial product does not fetch arbitrary user-supplied URLs. Keep it that wa
 - Production secrets are injected through a dedicated secret-management mechanism.
 - Rotate credentials and define ownership.
 - Encrypt traffic with TLS.
+- Require mutual TLS for production internal Market Data gRPC clients; issue distinct API and Realtime client certificates and keep private keys in environment-specific secret management.
 - Encrypt backups and managed storage at rest using platform capabilities.
 - Hash refresh tokens and API keys with a suitable one-way construction; use constant-time comparisons where appropriate.
 - Use HMAC-SHA-256 for refresh-token successor derivation only as recorded in ADR 0002; use a separate key per cryptographic purpose. Webhook signature verification still requires separate approval.

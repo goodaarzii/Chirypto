@@ -145,19 +145,21 @@ func loadFor(lookupEnv func(string) (string, bool), service Service) (Config, er
 			return Config{}, err
 		}
 	}
-	if service == API {
+	if service == API || service == Realtime {
 		grpcAddress, err := marketDataGRPCTarget(lookupEnv, cfg.Environment)
 		if err != nil {
 			return Config{}, err
 		}
 		cfg.MarketDataGRPCAddress = grpcAddress
-		cfg.MarketDataGRPCClientTLS, err = marketDataGRPCClientTLSConfig(lookupEnv, cfg.Environment)
+		cfg.MarketDataGRPCClientTLS, err = marketDataGRPCClientTLSConfig(lookupEnv, cfg.Environment, service)
 		if err != nil {
 			return Config{}, err
 		}
-		cfg.MarketDataPublicDisplayEnabled, err = marketDataPublicDisplayEnabled(lookupEnv, cfg.Environment)
-		if err != nil {
-			return Config{}, err
+		if service == API {
+			cfg.MarketDataPublicDisplayEnabled, err = marketDataPublicDisplayEnabled(lookupEnv, cfg.Environment)
+			if err != nil {
+				return Config{}, err
+			}
 		}
 	}
 	if service == MarketData {
@@ -546,11 +548,23 @@ func configuredGRPCAddress(lookupEnv func(string) (string, bool), environment En
 	return address, nil
 }
 
-func marketDataGRPCClientTLSConfig(lookupEnv func(string) (string, bool), environment Environment) (GRPCClientTLSConfig, error) {
+func marketDataGRPCClientTLSConfig(lookupEnv func(string) (string, bool), environment Environment, service Service) (GRPCClientTLSConfig, error) {
+	clientCertificateEnv := ""
+	clientKeyEnv := ""
+	switch service {
+	case API:
+		clientCertificateEnv = "CHIRYPTO_API_GRPC_CLIENT_CERT_FILE"
+		clientKeyEnv = "CHIRYPTO_API_GRPC_CLIENT_KEY_FILE"
+	case Realtime:
+		clientCertificateEnv = "CHIRYPTO_REALTIME_GRPC_CLIENT_CERT_FILE"
+		clientKeyEnv = "CHIRYPTO_REALTIME_GRPC_CLIENT_KEY_FILE"
+	default:
+		return GRPCClientTLSConfig{}, errors.New("Market Data gRPC client service is invalid")
+	}
 	envNames := []string{
 		"CHIRYPTO_MARKETDATA_GRPC_CA_FILE",
-		"CHIRYPTO_API_GRPC_CLIENT_CERT_FILE",
-		"CHIRYPTO_API_GRPC_CLIENT_KEY_FILE",
+		clientCertificateEnv,
+		clientKeyEnv,
 	}
 	files, err := configuredGRPCTLSFiles(lookupEnv, environment, envNames)
 	if err != nil {

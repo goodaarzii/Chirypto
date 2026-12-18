@@ -42,6 +42,7 @@ flowchart TB
     API --> PGApp
     API --> Redis
     API --> Query
+    RT --> Query
     Collector --> Providers
     Collector --> PGMarket
     Collector --> NATS
@@ -78,7 +79,7 @@ The query and collector roles may be separate Kubernetes Deployments built from 
 
 **Owns:** no durable business database. Connection state is process-local; optional shared rate counters may use Redis.
 
-**Responsibilities:** WSS handshake and authentication; subscription validation and per-connection limits; quote update fan-out; heartbeat, idle timeout, write deadline and slow-client handling; bounded outbound buffers; connection metrics; graceful shutdown and reconnect semantics.
+**Responsibilities:** WSS handshake and authentication; canonical asset validation through the internal Market Data query API; subscription and per-connection limits; quote update fan-out; heartbeat, idle timeout, write deadline and slow-client handling; bounded outbound buffers; connection metrics; graceful shutdown and reconnect semantics.
 
 Realtime is a delivery layer, not a source of truth. If a client misses an event, it fetches the latest snapshot through REST.
 
@@ -97,6 +98,7 @@ The API owns authoritative alert configuration. The worker maintains an event-dr
 | Mobile/web | Public API | HTTPS REST | User data and market read façade |
 | Mobile/web | Realtime Gateway | WSS | Normal quote updates |
 | Public API | Market Data | Internal gRPC | Market overview, asset quote, candles |
+| Realtime Gateway | Market Data | Internal gRPC | Canonical asset validation for subscriptions |
 | Public API | NATS JetStream | Event publish via outbox relay | Alert rule lifecycle |
 | Market Data | NATS JetStream | Event publish via outbox relay | Normalized market observations |
 | Realtime Gateway | NATS | Independent consumer per gateway replica | Broadcast market updates |

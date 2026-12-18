@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 )
 
@@ -73,6 +74,25 @@ func (c *Client) Close() error {
 	return c.connection.Close()
 }
 
+func (c *Client) Check(ctx context.Context) error {
+	if ctx == nil {
+		return ErrInvalidRequest
+	}
+	if c == nil || c.connection == nil {
+		return ErrUnavailable
+	}
+	callCtx, cancel := context.WithTimeout(ctx, c.deadline)
+	defer cancel()
+	response, err := healthpb.NewHealthClient(c.connection).Check(callCtx, &healthpb.HealthCheckRequest{})
+	if err != nil {
+		return mapRPCError(callCtx, err)
+	}
+	if response.GetStatus() != healthpb.HealthCheckResponse_SERVING {
+		return ErrUnavailable
+	}
+	return nil
+}
+
 func (c *Client) GetOverview(ctx context.Context, request *marketdatav1.GetOverviewRequest) (*marketdatav1.GetOverviewResponse, error) {
 	return invoke(c, ctx, func(callCtx context.Context) (*marketdatav1.GetOverviewResponse, error) {
 		return c.service.GetOverview(callCtx, request)
@@ -89,6 +109,20 @@ func (c *Client) GetAsset(ctx context.Context, request *marketdatav1.GetAssetReq
 	return invoke(c, ctx, func(callCtx context.Context) (*marketdatav1.GetAssetResponse, error) {
 		return c.service.GetAsset(callCtx, request)
 	})
+}
+
+func (c *Client) AssetExists(ctx context.Context, assetID string) (bool, error) {
+	response, err := c.GetAsset(ctx, &marketdatav1.GetAssetRequest{AssetId: assetID})
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if response == nil || response.GetAsset() == nil || response.GetAsset().GetId() != assetID {
+		return false, ErrUnavailable
+	}
+	return true, nil
 }
 
 func (c *Client) GetQuote(ctx context.Context, request *marketdatav1.GetQuoteRequest) (*marketdatav1.GetQuoteResponse, error) {

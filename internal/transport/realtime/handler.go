@@ -22,6 +22,7 @@ const (
 	maxRequestIDLength            = 128
 	maxAssetsPerConnection        = 100
 	maxSubscriptionsPerConnection = 100
+	assetValidationTimeout        = 5 * time.Second
 	websocketWriteTimeout         = 5 * time.Second
 )
 
@@ -86,11 +87,19 @@ type subscriptionState struct {
 	assetCounts   map[string]int
 }
 
+type AssetLookup interface {
+	AssetExists(context.Context, string) (bool, error)
+}
+
 func NewHandler(ctx context.Context, verifier *authjwt.Verifier) http.Handler {
 	return NewHandlerWithHub(ctx, verifier, apprealtime.NewHub())
 }
 
 func NewHandlerWithHub(ctx context.Context, verifier *authjwt.Verifier, hub *apprealtime.Hub) http.Handler {
+	return NewHandlerWithHubAndAssetLookup(ctx, verifier, hub, nil)
+}
+
+func NewHandlerWithHubAndAssetLookup(ctx context.Context, verifier *authjwt.Verifier, hub *apprealtime.Hub, assetLookup AssetLookup) http.Handler {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -181,8 +190,20 @@ func NewHandlerWithHub(ctx context.Context, verifier *authjwt.Verifier, hub *app
 					}
 					continue
 				}
-				response, code, message := subscriptions.subscribe(request)
+				response, code, message := subscriptions.prepareSubscribe(request)
 				if code != "" {
+					requestID := request.RequestID
+					if !validRequestID(requestID) {
+						requestID = ""
+					}
+					if !queueMessage(client, errorMessage{
+						Type: "error", RequestID: requestID, Code: code, Message: message,
+					}) {
+						return
+					}
+					continue
+				}
+				if code, message := validateSubscriptionAssets(connectionContext, assetLookup, response.AssetIDs); code != "" {
 					requestID := request.RequestID
 					if !validRequestID(requestID) {
 						requestID = ""
@@ -198,6 +219,7 @@ func NewHandlerWithHub(ctx context.Context, verifier *authjwt.Verifier, hub *app
 				if err != nil || !client.SubscribeAndSend(response.SubscriptionID, response.AssetIDs, response.QuoteCurrency, responsePayload) {
 					return
 				}
+				subscriptions.commitSubscribe(response)
 			case "unsubscribe":
 				var request unsubscribeMessage
 				if !decodeMessage(payload, &request) {
@@ -240,6 +262,24 @@ func queueMessage(client *apprealtime.Client, message any) bool {
 		return false
 	}
 	return client.Send(payload)
+}
+
+func validateSubscriptionAssets(ctx context.Context, lookup AssetLookup, assetIDs []string) (string, string) {
+	if lookup == nil {
+		return "MARKET_DATA_UNAVAILABLE", "asset catalog is temporarily unavailable"
+	}
+	validationContext, cancel := context.WithTimeout(ctx, assetValidationTimeout)
+	defer cancel()
+	for _, assetID := range assetIDs {
+		exists, err := lookup.AssetExists(validationContext, assetID)
+		if err != nil {
+			return "MARKET_DATA_UNAVAILABLE", "asset catalog is temporarily unavailable"
+		}
+		if !exists {
+			return "ASSET_NOT_FOUND", "one or more assets are not registered"
+		}
+	}
+	return "", ""
 }
 
 func writeMessages(ctx context.Context, connection *websocket.Conn, client *apprealtime.Client) {
@@ -319,6 +359,14 @@ func validRequestID(requestID string) bool {
 }
 
 func (s *subscriptionState) subscribe(request subscribeMessage) (subscribedMessage, string, string) {
+	response, code, message := s.prepareSubscribe(request)
+	if code == "" {
+		s.commitSubscribe(response)
+	}
+	return response, code, message
+}
+
+func (s *subscriptionState) prepareSubscribe(request subscribeMessage) (subscribedMessage, string, string) {
 	if request.Type != "subscribe" || !validRequestID(request.RequestID) || len(request.AssetIDs) == 0 ||
 		len(request.AssetIDs) > maxAssetsPerConnection || request.QuoteCurrency != "USD" {
 		return subscribedMessage{}, "INVALID_MESSAGE", "invalid subscription request"
@@ -353,10 +401,6 @@ func (s *subscriptionState) subscribe(request subscribeMessage) (subscribedMessa
 	if _, exists := s.subscriptions[subscriptionID]; exists {
 		return subscribedMessage{}, "INTERNAL_ERROR", "subscription could not be created"
 	}
-	s.subscriptions[subscriptionID] = append([]string(nil), request.AssetIDs...)
-	for _, assetID := range request.AssetIDs {
-		s.assetCounts[assetID]++
-	}
 	return subscribedMessage{
 		Type:           "subscribed",
 		RequestID:      request.RequestID,
@@ -364,6 +408,13 @@ func (s *subscriptionState) subscribe(request subscribeMessage) (subscribedMessa
 		AssetIDs:       append([]string(nil), request.AssetIDs...),
 		QuoteCurrency:  request.QuoteCurrency,
 	}, "", ""
+}
+
+func (s *subscriptionState) commitSubscribe(response subscribedMessage) {
+	s.subscriptions[response.SubscriptionID] = append([]string(nil), response.AssetIDs...)
+	for _, assetID := range response.AssetIDs {
+		s.assetCounts[assetID]++
+	}
 }
 
 func (s *subscriptionState) unsubscribe(request unsubscribeMessage) (unsubscribedMessage, string, string) {
