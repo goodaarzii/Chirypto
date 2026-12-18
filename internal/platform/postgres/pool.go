@@ -27,6 +27,14 @@ func DefaultSettings() Settings {
 }
 
 func NewPool(ctx context.Context, connectionURL string, settings Settings) (*pgxpool.Pool, error) {
+	return newPool(ctx, connectionURL, settings, true)
+}
+
+func NewPoolWithoutPing(ctx context.Context, connectionURL string, settings Settings) (*pgxpool.Pool, error) {
+	return newPool(ctx, connectionURL, settings, false)
+}
+
+func newPool(ctx context.Context, connectionURL string, settings Settings, pingOnStart bool) (*pgxpool.Pool, error) {
 	if err := validateSettings(settings); err != nil {
 		return nil, err
 	}
@@ -43,6 +51,9 @@ func NewPool(ctx context.Context, connectionURL string, settings Settings) (*pgx
 	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
 	if err != nil {
 		return nil, errors.New("could not initialize PostgreSQL connection pool")
+	}
+	if !pingOnStart {
+		return pool, nil
 	}
 	connectCtx, cancel := context.WithTimeout(ctx, settings.ConnectTimeout)
 	defer cancel()

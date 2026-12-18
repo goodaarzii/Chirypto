@@ -38,3 +38,19 @@ func TestNewPoolConnectionFailureIsBoundedAndRedacted(t *testing.T) {
 		t.Fatalf("connection failure exceeded the expected bound: %s", time.Since(started))
 	}
 }
+
+func TestNewPoolWithoutPingAllowsStartupWhenDatabaseIsUnavailable(t *testing.T) {
+	settings := DefaultSettings()
+	settings.ConnectTimeout = 100 * time.Millisecond
+
+	pool, err := NewPoolWithoutPing(context.Background(), "postgres://user:secret@127.0.0.1:1/db?sslmode=disable", settings)
+	if err != nil {
+		t.Fatalf("construct PostgreSQL pool without startup ping: %v", err)
+	}
+	defer pool.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := pool.Ping(ctx); err == nil {
+		t.Fatal("pool unexpectedly connected to an unavailable PostgreSQL server")
+	}
+}

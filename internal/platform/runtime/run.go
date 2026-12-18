@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"google.golang.org/grpc"
 
@@ -91,7 +92,12 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 	}
 
 	if cfg.DatabaseURL != "" {
-		pool, err := postgres.NewPool(ctx, cfg.DatabaseURL, postgres.DefaultSettings())
+		var pool *pgxpool.Pool
+		if service == config.MarketData {
+			pool, err = postgres.NewPoolWithoutPing(ctx, cfg.DatabaseURL, postgres.DefaultSettings())
+		} else {
+			pool, err = postgres.NewPool(ctx, cfg.DatabaseURL, postgres.DefaultSettings())
+		}
 		if err != nil {
 			return fmt.Errorf("initialize PostgreSQL dependency: %w", err)
 		}
