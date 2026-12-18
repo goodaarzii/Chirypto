@@ -387,6 +387,42 @@ func TestQuoteUpdateIsDeliveredToSubscribedWebSocket(t *testing.T) {
 	}
 }
 
+func TestDuplicateQuoteEventIsSuppressedBeforeWebSocketDelivery(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	hub := apprealtime.NewHub()
+	connection, ctx := dialTestRealtimeWithHub(t, verifier, token, hub)
+	assetID := uuid.NewString()
+	writeRealtimeMessage(t, connection, ctx, testClientMessage{
+		Type: "subscribe", RequestID: "subscribe-duplicate", AssetIDs: []string{assetID}, QuoteCurrency: "USD",
+	})
+	if response := readRealtimeMessage(t, connection, ctx); response.Type != "subscribed" {
+		t.Fatalf("subscribe response = %+v, want subscribed", response)
+	}
+
+	processedAt := time.Now().UTC().Truncate(time.Second)
+	quote := apprealtime.QuoteUpdate{
+		EventID: uuid.NewString(), AssetID: assetID, QuoteCurrency: "USD", Price: "123.45",
+		ProviderID: "test", EventTime: processedAt, ReceivedAt: processedAt, ProcessedAt: processedAt, Freshness: "fresh",
+	}
+	if err := hub.Publish(quote); err != nil {
+		t.Fatalf("publish quote: %v", err)
+	}
+	if err := hub.Publish(quote); err != nil {
+		t.Fatalf("publish duplicate quote: %v", err)
+	}
+	if response := readRealtimeMessage(t, connection, ctx); response.Type != "quote_update" ||
+		response.AssetID != assetID || response.Price != quote.Price {
+		t.Fatalf("first quote response = %+v, want quote update for asset %q", response, assetID)
+	}
+
+	writeRealtimeMessage(t, connection, ctx, testClientMessage{Type: "ping", RequestID: "after-duplicate"})
+	if response := readRealtimeMessage(t, connection, ctx); response.Type != "pong" || response.RequestID != "after-duplicate" {
+		t.Fatalf("message after duplicate quote = %+v, want pong with no duplicate quote", response)
+	}
+}
+
 func TestSubscribeRejectsUnregisteredAssetBeforeCommittingAnyState(t *testing.T) {
 	verifier, privateKey := newTestVerifier(t)
 	issuedAt := time.Now().UTC().Truncate(time.Second)
