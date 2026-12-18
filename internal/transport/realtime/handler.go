@@ -93,6 +93,14 @@ type AssetLookup interface {
 	AssetExists(context.Context, string) (bool, error)
 }
 
+type MetricsObserver interface {
+	RecordHandshake(string)
+	ConnectionOpened()
+	ConnectionClosed()
+	RecordInboundMessage(string)
+	RecordQuoteDelivery(string)
+}
+
 func NewHandler(ctx context.Context, verifier *authjwt.Verifier) http.Handler {
 	return NewHandlerWithHub(ctx, verifier, apprealtime.NewHub())
 }
@@ -102,59 +110,94 @@ func NewHandlerWithHub(ctx context.Context, verifier *authjwt.Verifier, hub *app
 }
 
 func NewHandlerWithHubAndAssetLookup(ctx context.Context, verifier *authjwt.Verifier, hub *apprealtime.Hub, assetLookup AssetLookup) http.Handler {
-	return newHandlerWithHeartbeatPolicy(ctx, verifier, hub, assetLookup, websocketHeartbeatInterval, websocketHeartbeatTimeout)
+	return NewHandlerWithHubAndAssetLookupAndMetrics(ctx, verifier, hub, assetLookup, nil)
+}
+
+func NewHandlerWithHubAndAssetLookupAndMetrics(ctx context.Context, verifier *authjwt.Verifier, hub *apprealtime.Hub, assetLookup AssetLookup, metrics MetricsObserver) http.Handler {
+	return newHandlerWithMetricsAndHeartbeatPolicy(ctx, verifier, hub, assetLookup, websocketHeartbeatInterval, websocketHeartbeatTimeout, metrics)
 }
 
 func newHandlerWithHeartbeatPolicy(ctx context.Context, verifier *authjwt.Verifier, hub *apprealtime.Hub, assetLookup AssetLookup, heartbeatInterval, heartbeatTimeout time.Duration) http.Handler {
+	return newHandlerWithMetricsAndHeartbeatPolicy(ctx, verifier, hub, assetLookup, heartbeatInterval, heartbeatTimeout, nil)
+}
+
+func newHandlerWithMetricsAndHeartbeatPolicy(ctx context.Context, verifier *authjwt.Verifier, hub *apprealtime.Hub, assetLookup AssetLookup, heartbeatInterval, heartbeatTimeout time.Duration, metrics MetricsObserver) http.Handler {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if verifier == nil || hub == nil {
 		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if metrics != nil {
+				metrics.RecordHandshake("unavailable")
+			}
 			http.Error(w, "realtime service is not configured", http.StatusServiceUnavailable)
 		})
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.RawQuery != "" {
+			if metrics != nil {
+				metrics.RecordHandshake("query_rejected")
+			}
 			http.Error(w, "query parameters are not supported", http.StatusBadRequest)
 			return
 		}
 		if len(r.Header.Values("Origin")) > 0 {
+			if metrics != nil {
+				metrics.RecordHandshake("origin_rejected")
+			}
 			http.Error(w, "origin is not allowed", http.StatusForbidden)
 			return
 		}
 		rawToken, ok := bearerToken(r)
 		if !ok {
+			if metrics != nil {
+				metrics.RecordHandshake("unauthorized")
+			}
 			writeUnauthorized(w)
 			return
 		}
 		verified, err := verifier.Verify(rawToken, time.Now().UTC())
 		if err != nil || !verified.ExpiresAt.After(time.Now().UTC()) {
+			if metrics != nil {
+				metrics.RecordHandshake("unauthorized")
+			}
 			writeUnauthorized(w)
 			return
 		}
 
 		connection, err := websocket.Accept(w, r, nil)
 		if err != nil {
+			if metrics != nil {
+				metrics.RecordHandshake("upgrade_failed")
+			}
 			return
+		}
+		if metrics != nil {
+			metrics.RecordHandshake("accepted")
 		}
 
 		connection.SetReadLimit(maxClientMessageBytes)
 		connectionContext, cancel := context.WithDeadline(ctx, verified.ExpiresAt)
 		defer cancel()
 		client := hub.Register()
+		if metrics != nil {
+			metrics.ConnectionOpened()
+		}
 		writerContext, cancelWriter := context.WithCancel(connectionContext)
 		writerDone := make(chan struct{})
 		go func() {
 			defer close(writerDone)
-			writeMessages(writerContext, connection, client, heartbeatInterval, heartbeatTimeout)
+			writeMessages(writerContext, connection, client, heartbeatInterval, heartbeatTimeout, metrics)
 		}()
 		defer func() {
 			cancelWriter()
 			client.Close()
 			<-writerDone
 			_ = connection.CloseNow()
+			if metrics != nil {
+				metrics.ConnectionClosed()
+			}
 		}()
 		subscriptions := subscriptionState{
 			subscriptions: make(map[string][]string),
@@ -172,8 +215,14 @@ func newHandlerWithHeartbeatPolicy(ctx context.Context, verifier *authjwt.Verifi
 
 			messageType, ok := clientMessageType(payload)
 			if !ok {
+				if metrics != nil {
+					metrics.RecordInboundMessage("invalid")
+				}
 				_ = connection.Close(websocket.StatusPolicyViolation, "invalid or unsupported message")
 				return
+			}
+			if metrics != nil {
+				metrics.RecordInboundMessage(messageType)
 			}
 
 			switch messageType {
@@ -288,7 +337,7 @@ func validateSubscriptionAssets(ctx context.Context, lookup AssetLookup, assetID
 	return "", ""
 }
 
-func writeMessages(ctx context.Context, connection *websocket.Conn, client *apprealtime.Client, heartbeatInterval, heartbeatTimeout time.Duration) {
+func writeMessages(ctx context.Context, connection *websocket.Conn, client *apprealtime.Client, heartbeatInterval, heartbeatTimeout time.Duration, metrics MetricsObserver) {
 	heartbeatTicker := time.NewTicker(heartbeatInterval)
 	defer heartbeatTicker.Stop()
 	for {
@@ -333,6 +382,13 @@ func writeMessages(ctx context.Context, connection *websocket.Conn, client *appr
 					ProcessedAt:   quote.ProcessedAt,
 					IsStale:       quote.Freshness == "stale",
 				})
+				if metrics != nil {
+					outcome := "sent"
+					if err != nil {
+						outcome = "failed"
+					}
+					metrics.RecordQuoteDelivery(outcome)
+				}
 			} else {
 				err = writePayload(ctx, connection, delivery.Payload)
 			}

@@ -174,6 +174,42 @@ func TestLoadForValidatesMarketDataMetricsAddressAndRequiresItInProduction(t *te
 	}
 }
 
+func TestLoadForRealtimeMetricsAddressAndProductionRequirement(t *testing.T) {
+	values := map[string]string{
+		"CHIRYPTO_ENVIRONMENT":        "test",
+		"CHIRYPTO_REALTIME_HTTP_ADDR": "127.0.0.1:8082",
+	}
+	got, err := loadFor(lookup(values), Realtime)
+	if err != nil {
+		t.Fatalf("load default realtime metrics config: %v", err)
+	}
+	if got.MetricsAddress != "127.0.0.1:9092" {
+		t.Fatalf("default realtime metrics address = %q, want loopback :9092", got.MetricsAddress)
+	}
+
+	values["CHIRYPTO_REALTIME_METRICS_ADDR"] = "127.0.0.1:9192"
+	got, err = loadFor(lookup(values), Realtime)
+	if err != nil {
+		t.Fatalf("load configured realtime metrics address: %v", err)
+	}
+	if got.MetricsAddress != "127.0.0.1:9192" {
+		t.Fatalf("configured realtime metrics address = %q, want 127.0.0.1:9192", got.MetricsAddress)
+	}
+
+	values["CHIRYPTO_REALTIME_METRICS_ADDR"] = "not-an-address"
+	if _, err := loadFor(lookup(values), Realtime); err == nil || err.Error() != "CHIRYPTO_REALTIME_METRICS_ADDR must be a host:port with a port between 1 and 65535" {
+		t.Fatalf("invalid realtime metrics address error = %v", err)
+	}
+
+	_, err = loadFor(lookup(map[string]string{
+		"CHIRYPTO_ENVIRONMENT":        "production",
+		"CHIRYPTO_REALTIME_HTTP_ADDR": "0.0.0.0:8082",
+	}), Realtime)
+	if err == nil || err.Error() != "CHIRYPTO_REALTIME_METRICS_ADDR must be set in production" {
+		t.Fatalf("missing production realtime metrics address error = %v", err)
+	}
+}
+
 func TestLoadForRejectsInvalidMarketDataPollConfiguration(t *testing.T) {
 	base := map[string]string{
 		"CHIRYPTO_ENVIRONMENT":             "test",
@@ -442,6 +478,7 @@ func TestRealtimeRequiresPublicJWTVerificationKeysInProduction(t *testing.T) {
 	values := map[string]string{
 		"CHIRYPTO_ENVIRONMENT":            "production",
 		"CHIRYPTO_REALTIME_HTTP_ADDR":     "0.0.0.0:8082",
+		"CHIRYPTO_REALTIME_METRICS_ADDR":  "127.0.0.1:9092",
 		"CHIRYPTO_NATS_URL":               "tls://nats:secret@nats:4222",
 		"CHIRYPTO_MARKETDATA_GRPC_TARGET": "marketdata:9090",
 	}
@@ -456,9 +493,10 @@ func TestRealtimeRequiresPublicJWTVerificationKeysInProduction(t *testing.T) {
 
 func TestRealtimeRequiresProductionMarketDataGRPCAndMTLS(t *testing.T) {
 	values := map[string]string{
-		"CHIRYPTO_ENVIRONMENT":        "production",
-		"CHIRYPTO_REALTIME_HTTP_ADDR": "0.0.0.0:8082",
-		"CHIRYPTO_NATS_URL":           "tls://nats:secret@nats:4222",
+		"CHIRYPTO_ENVIRONMENT":           "production",
+		"CHIRYPTO_REALTIME_HTTP_ADDR":    "0.0.0.0:8082",
+		"CHIRYPTO_REALTIME_METRICS_ADDR": "127.0.0.1:9092",
+		"CHIRYPTO_NATS_URL":              "tls://nats:secret@nats:4222",
 	}
 	if _, err := loadFor(lookup(values), Realtime); err == nil || err.Error() != "CHIRYPTO_MARKETDATA_GRPC_TARGET must be set in production" {
 		t.Fatalf("missing target error = %v, want required Market Data gRPC target", err)

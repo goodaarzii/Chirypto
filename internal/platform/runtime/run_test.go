@@ -343,6 +343,72 @@ func TestMarketDataRuntimeStartsWhenDatabaseIsUnavailable(t *testing.T) {
 	}
 }
 
+func TestRealtimeRuntimeServesMetricsOnDedicatedListener(t *testing.T) {
+	httpAddress := reserveAddress(t)
+	metricsAddress := reserveAddress(t)
+	t.Setenv("CHIRYPTO_ENVIRONMENT", "test")
+	t.Setenv("CHIRYPTO_REALTIME_HTTP_ADDR", httpAddress)
+	t.Setenv("CHIRYPTO_REALTIME_METRICS_ADDR", metricsAddress)
+	t.Setenv("CHIRYPTO_MARKETDATA_GRPC_TARGET", "127.0.0.1:1")
+	t.Setenv("CHIRYPTO_NATS_URL", "")
+	t.Setenv("CHIRYPTO_LOG_LEVEL", "error")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runResult := make(chan error, 1)
+	go func() {
+		runResult <- Run(ctx, config.Realtime)
+	}()
+	client := &http.Client{Timeout: time.Second}
+	defer client.CloseIdleConnections()
+	metricsURL := "http://" + metricsAddress + "/metrics"
+	deadline := time.Now().Add(3 * time.Second)
+	var response *http.Response
+	var requestErr error
+	for time.Now().Before(deadline) {
+		response, requestErr = client.Get(metricsURL)
+		if requestErr == nil {
+			break
+		}
+		select {
+		case runErr := <-runResult:
+			t.Fatalf("Realtime runtime stopped before serving metrics: %v", runErr)
+		default:
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if response == nil {
+		t.Fatalf("Realtime metrics listener did not start: %v", requestErr)
+	}
+	if response.StatusCode != http.StatusOK {
+		t.Errorf("metrics status = %d, want %d", response.StatusCode, http.StatusOK)
+	}
+	if err := response.Body.Close(); err != nil {
+		t.Errorf("close metrics response: %v", err)
+	}
+
+	publicResponse, err := client.Get("http://" + httpAddress + "/metrics")
+	if err != nil {
+		t.Fatalf("request metrics from public listener: %v", err)
+	}
+	if publicResponse.StatusCode != http.StatusNotFound {
+		t.Errorf("public /metrics status = %d, want %d", publicResponse.StatusCode, http.StatusNotFound)
+	}
+	if err := publicResponse.Body.Close(); err != nil {
+		t.Errorf("close public metrics response: %v", err)
+	}
+
+	cancel()
+	select {
+	case err := <-runResult:
+		if err != nil {
+			t.Fatalf("Realtime runtime shutdown: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Realtime runtime did not stop after cancellation")
+	}
+}
+
 func reserveAddress(t *testing.T) string {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

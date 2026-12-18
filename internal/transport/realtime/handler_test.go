@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/goodaarzii/Chirypto/internal/platform/authjwt"
+	"github.com/goodaarzii/Chirypto/internal/platform/observability"
 	apprealtime "github.com/goodaarzii/Chirypto/internal/realtime"
 )
 
@@ -113,6 +114,99 @@ func TestPingReturnsPong(t *testing.T) {
 	if messageType != websocket.MessageText || string(payload) != `{"type":"pong","request_id":"ping-1"}` {
 		t.Fatalf("pong = (%v, %s), want matching text pong", messageType, payload)
 	}
+}
+
+func TestRealtimeMetricsObserveAuthenticatedConnectionAndMessage(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	metrics, metricsHandler, err := observability.NewRealtime()
+	if err != nil {
+		t.Fatalf("create realtime metrics: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := metrics.Shutdown(t.Context()); err != nil {
+			t.Errorf("shutdown realtime metrics: %v", err)
+		}
+	})
+	assetID := uuid.NewString()
+	hub := apprealtime.NewHub()
+	assetLookup := testAssetLookup{existing: map[string]bool{assetID: true}}
+	server := httptest.NewServer(NewHandlerWithHubAndAssetLookupAndMetrics(
+		context.Background(), verifier, hub, assetLookup, metrics,
+	))
+	t.Cleanup(server.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	requestHeaders := make(http.Header)
+	requestHeaders.Set("Authorization", "Bearer "+token)
+	connection, _, err := websocket.Dial(ctx, server.URL, &websocket.DialOptions{HTTPHeader: requestHeaders})
+	if err != nil {
+		t.Fatalf("dial realtime websocket: %v", err)
+	}
+	defer connection.CloseNow()
+	if err := connection.Write(ctx, websocket.MessageText, []byte(`{"type":"ping","request_id":"metrics-test"}`)); err != nil {
+		t.Fatalf("write application ping: %v", err)
+	}
+	if _, _, err := connection.Read(ctx); err != nil {
+		t.Fatalf("read application pong: %v", err)
+	}
+	writeRealtimeMessage(t, connection, ctx, testClientMessage{
+		Type: "subscribe", RequestID: "metrics-subscribe", AssetIDs: []string{assetID}, QuoteCurrency: "USD",
+	})
+	if response := readRealtimeMessage(t, connection, ctx); response.Type != "subscribed" {
+		t.Fatalf("subscribe response = %+v, want subscribed", response)
+	}
+	processedAt := time.Now().UTC().Truncate(time.Second)
+	if err := hub.Publish(apprealtime.QuoteUpdate{
+		EventID: uuid.NewString(), AssetID: assetID, QuoteCurrency: "USD", Price: "1.25",
+		ProviderID: "test", EventTime: processedAt, ReceivedAt: processedAt, ProcessedAt: processedAt, Freshness: "fresh",
+	}); err != nil {
+		t.Fatalf("publish quote update: %v", err)
+	}
+	if response := readRealtimeMessage(t, connection, ctx); response.Type != "quote_update" {
+		t.Fatalf("quote delivery = %+v, want quote_update", response)
+	}
+	if err := connection.Close(websocket.StatusNormalClosure, "test complete"); err != nil {
+		t.Fatalf("close realtime websocket: %v", err)
+	}
+
+	response := httptest.NewRecorder()
+	metricsHandler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	text := response.Body.String()
+	for _, sample := range []struct {
+		name   string
+		value  string
+		labels []string
+	}{
+		{name: "realtime_websocket_handshakes_total", value: "1", labels: []string{`outcome="accepted"`}},
+		{name: "realtime_websocket_connections_active", value: "0"},
+		{name: "realtime_websocket_messages_total", value: "1", labels: []string{`type="ping"`}},
+		{name: "realtime_websocket_quote_deliveries_total", value: "1", labels: []string{`outcome="sent"`}},
+	} {
+		if !hasRealtimeMetricSample(text, sample.name, sample.value, sample.labels...) {
+			t.Errorf("metrics output missing %s sample with value %s and labels %v:\n%s", sample.name, sample.value, sample.labels, text)
+		}
+	}
+}
+
+func hasRealtimeMetricSample(metricsText, name, value string, labels ...string) bool {
+	for _, line := range strings.Split(metricsText, "\n") {
+		if !strings.HasPrefix(line, name+"{") || !strings.HasSuffix(line, "} "+value) {
+			continue
+		}
+		matchesLabels := true
+		for _, label := range labels {
+			if !strings.Contains(line, label) {
+				matchesLabels = false
+				break
+			}
+		}
+		if matchesLabels {
+			return true
+		}
+	}
+	return false
 }
 
 func TestHeartbeatKeepsResponsiveConnectionOpen(t *testing.T) {

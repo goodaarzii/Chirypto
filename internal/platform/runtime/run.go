@@ -64,6 +64,8 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 	closers := make([]func() error, 0, 3)
 	var marketMetrics *observability.MarketData
 	var marketMetricsHandler http.Handler
+	var realtimeMetrics *observability.Realtime
+	var realtimeMetricsHandler http.Handler
 	var identityRepository appidentity.Repository
 	var marketReadService *marketread.Service
 	var marketReadCache marketread.Cache
@@ -93,6 +95,20 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 			defer cancel()
 			if err := marketMetrics.Shutdown(shutdownCtx); err != nil {
 				return fmt.Errorf("shutdown Market Data metrics: %w", err)
+			}
+			return nil
+		})
+	}
+	if service == config.Realtime {
+		realtimeMetrics, realtimeMetricsHandler, err = observability.NewRealtime()
+		if err != nil {
+			return fmt.Errorf("initialize Realtime metrics: %w", err)
+		}
+		closers = append(closers, func() error {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := realtimeMetrics.Shutdown(shutdownCtx); err != nil {
+				return fmt.Errorf("shutdown Realtime metrics: %w", err)
 			}
 			return nil
 		})
@@ -258,7 +274,7 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 				return fmt.Errorf("initialize realtime JWT verifier: %w", err)
 			}
 		}
-		router.Handle("GET /ws", transportrealtime.NewHandlerWithHubAndAssetLookup(ctx, verifier, realtimeHub, realtimeMarketDataClient))
+		router.Handle("GET /ws", transportrealtime.NewHandlerWithHubAndAssetLookupAndMetrics(ctx, verifier, realtimeHub, realtimeMarketDataClient, realtimeMetrics))
 	}
 	handler := otelhttp.NewHandler(httpmiddleware.Middleware(logger, router), "http.server")
 	serveHTTP := httpserver.Run
@@ -359,6 +375,13 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 				})
 			})
 		}
+	}
+	if service == config.Realtime {
+		metricsRouter := http.NewServeMux()
+		metricsRouter.Handle("GET /metrics", realtimeMetricsHandler)
+		servers = append(servers, func(metricsCtx context.Context) error {
+			return httpserver.Run(metricsCtx, cfg.MetricsAddress, metricsRouter, logger)
+		})
 	}
 	return serveConcurrently(ctx, servers)
 }

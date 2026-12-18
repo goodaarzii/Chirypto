@@ -113,9 +113,13 @@ func loadFor(lookupEnv func(string) (string, bool), service Service) (Config, er
 		return Config{}, errors.New(envName + " must be a host:port with a port between 1 and 65535")
 	}
 	cfg.HTTPAddress = address
-	if service == MarketData {
+	if service == MarketData || service == Realtime {
 		metricsAddress := "127.0.0.1:9091"
 		metricsEnvName := "CHIRYPTO_MARKETDATA_METRICS_ADDR"
+		if service == Realtime {
+			metricsAddress = "127.0.0.1:9092"
+			metricsEnvName = "CHIRYPTO_REALTIME_METRICS_ADDR"
+		}
 		metricsValue, metricsExists := lookupEnv(metricsEnvName)
 		if cfg.Environment == Production && !metricsExists {
 			return Config{}, errors.New(metricsEnvName + " must be set in production")
