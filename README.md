@@ -10,7 +10,7 @@ Chirypto is a serious learning and demo project for read-only cryptocurrency mar
 - **Evaluate providers before choosing one.** Review coverage, freshness, quotas, cost, attribution, caching, retention, and redistribution rights before integrating provider data.
 - **Keep the product read-only.** No wallets, private keys, exchange trading credentials, order placement, trading, custody, deposits, withdrawals, or funds transfers.
 
-The longer-term product may include market overviews, asset research and historical candles, exchange comparisons, watchlists, alerts, and source/freshness-aware quote updates. These are plans, not implemented capabilities.
+The longer-term product may expand with exchange comparisons, watchlists, alerts, and source/freshness-aware quote updates. Market overview, asset catalog, latest quote, daily history, and mover reads are implemented in the Phase 8 API.
 
 ## Planned backend direction
 
@@ -18,7 +18,7 @@ The design documents describe a Go monorepo with a versioned public REST API (`/
 
 ## Current status
 
-The Phase 2 local-infrastructure exit criteria have been verified on Windows with Docker Desktop. Phase 3 contracts and CI checks cover OpenAPI errors, Protobuf compatibility, event envelopes, WebSocket messages, repeatable descriptor generation, Go quality checks, vulnerability and secret scanning, and build metadata; hosted GitHub Actions still needs to pass before its exit criteria are confirmed. Phase 4 runtime foundations are implemented. Phase 5 is complete against its roadmap exit criteria: the Public API has password registration/login, short-lived EdDSA access JWTs, hash-only idempotent refresh rotation and replay revocation, logout and per-session revocation, owner-scoped profile/preferences/session endpoints, rate limits, audit events, negative ownership tests, and documented browser/mobile credential-storage and account-recovery threat models. Phase 6 is complete for private/local use: it includes canonical market models, provider mapping review state, a Market Data catalog migration/repository, a synthetic development fixture route, and a CoinLore v2 adapter limited to USD snapshots and daily OHLCV. Phase 7 now includes opt-in scheduled quote collection and candle backfill under PostgreSQL leadership; quote snapshots and candle rows are persisted, with quote outbox delivery and bounded retention of aged candles and published outbox events, while candle event publication and the other remaining Phase 7 items are tracked in the roadmap. CoinLore snapshot times are not exchange trade times, and broader display/redistribution rights have not been approved. Public market APIs remain future work. This is not production readiness: browser/mobile integrations, email verification, password recovery/MFA, audit retention/review, user-facing provider-rights review, and security/deployment review remain deferred.
+Phases 2–7 established local infrastructure, contracts, authentication, canonical market data, and opt-in private/local CoinLore ingestion; see the roadmap and linked architecture documents for details. Phase 8's versioned, read-only market API is implemented with overview, canonical assets, latest quotes, bounded USD daily candles, movers, Redis caching, and freshness metadata through the Public API → Market Data gRPC boundary. For local demonstrations, `task db:market:seed-demo` loads synthetic data; production market responses remain disabled by default until the separate provider-terms review. This is not production readiness: browser/mobile integrations, email verification, password recovery/MFA, audit retention/review, user-facing provider-rights review, and security/deployment review remain deferred.
 
 ## Running locally
 
@@ -34,13 +34,22 @@ curl.exe --include http://127.0.0.1:8081/dev/marketdata/fixtures
 
 The response is deterministic synthetic data, not a live quote. This route is not registered outside the development environment.
 
+For the versioned market read API, load synthetic records into the local Market Data database after migrations:
+
+```powershell
+task db:migrate:market
+task db:market:seed-demo
+```
+
+The seed is repeatable and creates three clearly named sample assets, fresh USD quotes, and 31 complete daily candles per asset for testing history and movers. It uses the synthetic `demo.seed.v1` source and is for local development only; never run it against production or present its values as real market data. It does not create outbox events. The database is managed by Market Data, so the seed runs there rather than through the Public API.
+
 Market Data runs bounded retention passes on startup and daily when its database is configured: candle rows are kept for 365 days and successfully published outbox rows for 30 days. Unpublished outbox records and candle backfill cursors are not removed; see [ADR 0014](docs/decisions/0014-market-data-retention.md). Operational metrics are available at `GET /metrics` on a separate listener (`127.0.0.1:9091` by default); production requires an explicit private-network `CHIRYPTO_MARKETDATA_METRICS_ADDR`. See the [Market Data dashboard and scrape notes](docs/observability/README.md).
 
 Live Market Data polling is disabled by default. To enable the private/local CoinLore collector, set `CHIRYPTO_MARKETDATA_POLL_ENABLED=true` and optionally `CHIRYPTO_MARKETDATA_POLL_INTERVAL=5m` (minimum `1s`, maximum `24h`); a migrated Market Data database must be configured. Instances use a PostgreSQL advisory lock so only one polls at a time, and CoinLore provider IDs are recorded for review before quotes or candles are ingested. Daily candles use a bounded recent-history backfill and UTC gap cursor; candle events are not published yet. Do not enable broader display or redistribution until provider terms have been reviewed.
 
 The initial PostgreSQL bootstrap creates separate `app_db`, `market_db`, and `alert_db` databases and service roles on the first initialization of its data volume, and prevents each role from connecting to another service's database. `task db:migrate` runs the pinned Goose CLI against each service database; the Market Data migrations create canonical assets, provider-to-canonical mapping review records, latest quote snapshots, a transactional quote outbox, daily candle observations, and backfill cursors in `market_db`. Candle rows are not yet published as events. See [authentication setup](docs/authentication.md) for routes and signing/derivation key configuration. Development/test may use ephemeral auth keys when none are configured; production must use secret-managed keys. To re-run the first-start bootstrap after changing credentials, remove the local volumes only with the destructive command above.
 
-Run `task contracts:check` to lint the OpenAPI and Protobuf contracts, verify that repeated descriptor generation is byte-for-byte identical, and run JSON-schema sanity tests. Run `task db:contracts:check` to generate SQLC code when `sqlc.yaml` exists and validate available Goose migrations. The contract check requires Node.js `22.12+`/npm and downloads pinned CLI versions on first use. The generated `marketdata.binpb` file is ignored by Git. These contracts do not imply that public market query RPCs, public market REST routes, or WebSocket handlers exist; Market Data currently exposes gRPC health and a development-only fixture route. Each service binary supports `--version`; `task build BUILD_VERSION=... BUILD_COMMIT=...` embeds build identifiers (defaults are `dev` and `unknown`).
+Run `task contracts:check` to lint the OpenAPI and Protobuf contracts, verify that repeated descriptor generation is byte-for-byte identical, and run JSON-schema sanity tests. Run `task db:contracts:check` to generate SQLC code when `sqlc.yaml` exists and validate available Goose migrations. The contract check requires Node.js `22.12+`/npm and downloads pinned CLI versions on first use. The generated `marketdata.binpb` file is ignored by Git. The market read API is implemented under `/api/v1/market` with corresponding internal Market Data gRPC queries; WebSocket handlers belong to a later roadmap phase. Each service binary supports `--version`; `task build BUILD_VERSION=... BUILD_COMMIT=...` embeds build identifiers (defaults are `dev` and `unknown`).
 
 ## Documentation
 
