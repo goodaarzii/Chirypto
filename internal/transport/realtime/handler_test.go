@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -384,6 +385,75 @@ func TestQuoteUpdateIsDeliveredToSubscribedWebSocket(t *testing.T) {
 		update.ReceivedAt != quote.ReceivedAt.Format(time.RFC3339Nano) ||
 		update.ProcessedAt != quote.ProcessedAt.Format(time.RFC3339Nano) {
 		t.Fatalf("quote update = %+v, want source quote fields and stale flag", update)
+	}
+}
+
+func TestSlowWebSocketClientClosesWithTryAgainLater(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	hub := apprealtime.NewHub()
+	metrics := &blockingQuoteMetrics{
+		quoteWritten: make(chan struct{}),
+		resumeWriter: make(chan struct{}),
+	}
+	var resumeWriterOnce sync.Once
+	resumeWriter := func() {
+		resumeWriterOnce.Do(func() { close(metrics.resumeWriter) })
+	}
+	t.Cleanup(resumeWriter)
+
+	server := httptest.NewServer(NewHandlerWithHubAndAssetLookupAndMetrics(
+		context.Background(), verifier, hub, testAssetLookup{}, metrics,
+	))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	connection, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + token}},
+	})
+	if err != nil {
+		t.Fatalf("dial realtime endpoint: %v", err)
+	}
+	defer connection.CloseNow()
+
+	assetID := uuid.NewString()
+	writeRealtimeMessage(t, connection, ctx, testClientMessage{
+		Type: "subscribe", RequestID: "subscribe-slow-client", AssetIDs: []string{assetID}, QuoteCurrency: "USD",
+	})
+	if response := readRealtimeMessage(t, connection, ctx); response.Type != "subscribed" {
+		t.Fatalf("subscribe response = %+v, want subscribed", response)
+	}
+	publishQuote := func() {
+		t.Helper()
+		processedAt := time.Now().UTC().Truncate(time.Second)
+		if err := hub.Publish(apprealtime.QuoteUpdate{
+			EventID: uuid.NewString(), AssetID: assetID, QuoteCurrency: "USD", Price: "12.34",
+			ProviderID: "test", EventTime: processedAt, ReceivedAt: processedAt,
+			ProcessedAt: processedAt, Freshness: "fresh",
+		}); err != nil {
+			t.Fatalf("publish quote: %v", err)
+		}
+	}
+
+	publishQuote()
+	select {
+	case <-metrics.quoteWritten:
+	case <-ctx.Done():
+		t.Fatalf("writer did not reach quote delivery: %v", ctx.Err())
+	}
+	if response := readRealtimeMessage(t, connection, ctx); response.Type != "quote_update" || response.AssetID != assetID {
+		t.Fatalf("first quote response = %+v, want quote update for asset %q", response, assetID)
+	}
+
+	for range apprealtime.QuoteQueueCapacity {
+		publishQuote()
+	}
+	publishQuote()
+	resumeWriter()
+
+	if _, _, err := connection.Read(ctx); websocket.CloseStatus(err) != websocket.StatusTryAgainLater {
+		t.Fatalf("close status = %v, want try again later (1013), read error: %v", websocket.CloseStatus(err), err)
 	}
 }
 
@@ -818,6 +888,29 @@ func dialTestRealtimeWithHeartbeatAndDependencies(t *testing.T, verifier *authjw
 		_ = connection.CloseNow()
 	})
 	return connection, ctx
+}
+
+type blockingQuoteMetrics struct {
+	quoteWritten chan struct{}
+	resumeWriter chan struct{}
+	firstQuote   sync.Once
+}
+
+func (*blockingQuoteMetrics) RecordHandshake(string) {}
+
+func (*blockingQuoteMetrics) ConnectionOpened() {}
+
+func (*blockingQuoteMetrics) ConnectionClosed() {}
+
+func (*blockingQuoteMetrics) RecordInboundMessage(string) {}
+
+func (m *blockingQuoteMetrics) RecordQuoteDelivery(outcome string) {
+	if outcome == "sent" {
+		m.firstQuote.Do(func() {
+			close(m.quoteWritten)
+			<-m.resumeWriter
+		})
+	}
 }
 
 type testAssetLookup struct {
