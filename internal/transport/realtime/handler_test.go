@@ -104,6 +104,64 @@ func TestHandshakeUnavailableWithoutVerifier(t *testing.T) {
 	}
 }
 
+func TestHandshakeRateLimitRejectsExcessAttempts(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	limiter := newTestUserAssetLimiter()
+	limiter.handshakeDenied = true
+	handler := NewHandlerWithHubAndAssetLookupAndMetricsAndUserAssetLimiter(
+		context.Background(), verifier, apprealtime.NewHub(), testAssetLookup{}, nil, limiter,
+	)
+	request := httptest.NewRequest(http.MethodGet, "/ws", nil)
+	request.Header.Set("Authorization", "Bearer "+token)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusTooManyRequests {
+		t.Fatalf("handshake status = %d, want %d", response.Code, http.StatusTooManyRequests)
+	}
+	if response.Header().Get("Retry-After") != "60" {
+		t.Fatalf("Retry-After = %q, want 60", response.Header().Get("Retry-After"))
+	}
+}
+
+func TestHandshakeRateLimitFailsClosedWhenRedisIsUnavailable(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	limiter := newTestUserAssetLimiter()
+	limiter.handshakeErr = errors.New("Redis unavailable")
+	handler := NewHandlerWithHubAndAssetLookupAndMetricsAndUserAssetLimiter(
+		context.Background(), verifier, apprealtime.NewHub(), testAssetLookup{}, nil, limiter,
+	)
+	request := httptest.NewRequest(http.MethodGet, "/ws", nil)
+	request.Header.Set("Authorization", "Bearer "+token)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("handshake status = %d, want %d", response.Code, http.StatusServiceUnavailable)
+	}
+	if strings.Contains(response.Body.String(), "Redis unavailable") {
+		t.Fatal("handshake response exposed the Redis error")
+	}
+}
+
+func TestHandshakeRateLimitFailsClosedWithoutLimiter(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	request := httptest.NewRequest(http.MethodGet, "/ws", nil)
+	request.Header.Set("Authorization", "Bearer "+token)
+	response := httptest.NewRecorder()
+	NewHandler(context.Background(), verifier).ServeHTTP(response, request)
+
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("handshake status = %d, want %d", response.Code, http.StatusServiceUnavailable)
+	}
+}
+
 func TestPingReturnsPong(t *testing.T) {
 	verifier, privateKey := newTestVerifier(t)
 	issuedAt := time.Now().UTC().Truncate(time.Second)
@@ -197,7 +255,9 @@ func TestWebSocketLifecycleLogsCarryRequestAndTraceCorrelation(t *testing.T) {
 		SpanID:     trace.SpanID{1},
 		TraceFlags: trace.FlagsSampled,
 	})
-	requestHandler := httpmiddleware.Middleware(logger, NewHandler(context.Background(), verifier))
+	requestHandler := httpmiddleware.Middleware(logger, NewHandlerWithHubAndAssetLookupAndMetricsAndUserAssetLimiter(
+		context.Background(), verifier, apprealtime.NewHub(), testAssetLookup{}, nil, newTestUserAssetLimiter(),
+	))
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestContext := trace.ContextWithSpanContext(r.Context(), spanContext)
 		requestHandler.ServeHTTP(w, r.WithContext(requestContext))
@@ -950,7 +1010,9 @@ func TestHandshakeClosesConnectionAtTokenExpiry(t *testing.T) {
 	issuedAt := time.Now().UTC().Truncate(time.Second)
 	expiresAt := issuedAt.Add(2 * time.Second)
 	token := signTestToken(t, privateKey, issuedAt, expiresAt)
-	server := httptest.NewServer(NewHandler(context.Background(), verifier))
+	server := httptest.NewServer(NewHandlerWithHubAndAssetLookupAndMetricsAndUserAssetLimiter(
+		context.Background(), verifier, apprealtime.NewHub(), testAssetLookup{}, nil, newTestUserAssetLimiter(),
+	))
 	defer server.Close()
 
 	dialContext, cancelDial := context.WithTimeout(context.Background(), 4*time.Second)
@@ -1140,16 +1202,35 @@ type testAssetLookup struct {
 }
 
 type testUserAssetLimiter struct {
-	mu               sync.Mutex
-	assets           map[uuid.UUID]map[uuid.UUID]map[string]struct{}
-	reserveErr       error
-	releaseErr       error
-	releaseAttempted chan struct{}
-	releaseOnce      sync.Once
+	mu                sync.Mutex
+	assets            map[uuid.UUID]map[uuid.UUID]map[string]struct{}
+	handshakeDenied   bool
+	handshakeErr      error
+	handshakeAttempts map[uuid.UUID]int
+	reserveErr        error
+	releaseErr        error
+	releaseAttempted  chan struct{}
+	releaseOnce       sync.Once
 }
 
 func newTestUserAssetLimiter() *testUserAssetLimiter {
-	return &testUserAssetLimiter{assets: make(map[uuid.UUID]map[uuid.UUID]map[string]struct{})}
+	return &testUserAssetLimiter{
+		assets:            make(map[uuid.UUID]map[uuid.UUID]map[string]struct{}),
+		handshakeAttempts: make(map[uuid.UUID]int),
+	}
+}
+
+func (l *testUserAssetLimiter) AllowRealtimeHandshake(ctx context.Context, userID uuid.UUID, _ int64, _ time.Duration) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.handshakeAttempts[userID]++
+	if l.handshakeErr != nil {
+		return false, l.handshakeErr
+	}
+	return !l.handshakeDenied, nil
 }
 
 func (l *testUserAssetLimiter) Reserve(ctx context.Context, userID, connectionID uuid.UUID, assetIDs []string, limit int, _ time.Time) (bool, error) {

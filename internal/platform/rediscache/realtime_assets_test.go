@@ -22,6 +22,46 @@ func TestCanonicalAssetIDs(t *testing.T) {
 	}
 }
 
+func TestRealtimeHandshakeRateLimitRequiresAuthenticatedUser(t *testing.T) {
+	var client *Client
+	if _, err := client.AllowRealtimeHandshake(context.Background(), uuid.Nil, 20, time.Minute); err == nil {
+		t.Fatal("handshake rate limit accepted an uninitialized client and empty user ID")
+	}
+}
+
+func TestRealtimeHandshakeRateLimitIsSharedAcrossClients(t *testing.T) {
+	redisURL := os.Getenv("CHIRYPTO_TEST_REDIS_URL")
+	if redisURL == "" {
+		t.Skip("set CHIRYPTO_TEST_REDIS_URL to run the live Redis handshake-rate integration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client, err := NewClient(ctx, redisURL, DefaultSettings())
+	if err != nil {
+		t.Fatalf("connect Redis integration client: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	replicaClient, err := NewClient(ctx, redisURL, DefaultSettings())
+	if err != nil {
+		t.Fatalf("connect second Redis integration client: %v", err)
+	}
+	t.Cleanup(func() { _ = replicaClient.Close() })
+
+	userID := uuid.New()
+	for attempt := 0; attempt < 20; attempt++ {
+		allowed, err := client.AllowRealtimeHandshake(ctx, userID, 20, time.Minute)
+		if err != nil || !allowed {
+			t.Fatalf("handshake attempt %d = %t, %v; want allowed", attempt+1, allowed, err)
+		}
+	}
+	if allowed, err := replicaClient.AllowRealtimeHandshake(ctx, userID, 20, time.Minute); err != nil || allowed {
+		t.Fatalf("handshake over shared user limit = %t, %v; want denied", allowed, err)
+	}
+	if allowed, err := replicaClient.AllowRealtimeHandshake(ctx, uuid.New(), 20, time.Minute); err != nil || !allowed {
+		t.Fatalf("handshake for different user = %t, %v; want allowed", allowed, err)
+	}
+}
+
 func TestRealtimeAssetReservationsUseSharedAtomicBudgetAndExpire(t *testing.T) {
 	redisURL := os.Getenv("CHIRYPTO_TEST_REDIS_URL")
 	if redisURL == "" {

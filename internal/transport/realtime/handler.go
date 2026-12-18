@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -23,12 +24,15 @@ const (
 	maxRequestIDLength             = 128
 	inboundMessageRatePerSecond    = 10
 	inboundMessageBurst            = 100
+	handshakeRateLimitAttempts     = 20
 	maxAssetsPerConnection         = 100
 	maxAssetsPerUser               = 100
 	maxSubscriptionsPerConnection  = 100
 	assetValidationTimeout         = 5 * time.Second
 	assetReservationTimeout        = 3 * time.Second
 	assetReservationCleanupTimeout = 2 * time.Second
+	handshakeRateLimitTimeout      = 2 * time.Second
+	handshakeRateLimitWindow       = time.Minute
 	assetReservationLeaseGrace     = time.Minute
 	websocketHeartbeatInterval     = 30 * time.Second
 	websocketHeartbeatTimeout      = 10 * time.Second
@@ -135,6 +139,7 @@ type AssetLookup interface {
 }
 
 type UserAssetLimiter interface {
+	AllowRealtimeHandshake(context.Context, uuid.UUID, int64, time.Duration) (bool, error)
 	Reserve(context.Context, uuid.UUID, uuid.UUID, []string, int, time.Time) (bool, error)
 	Release(context.Context, uuid.UUID, uuid.UUID, []string) error
 	ReleaseConnection(context.Context, uuid.UUID, uuid.UUID) error
@@ -225,6 +230,33 @@ func newHandlerWithMessageRatePolicy(ctx context.Context, verifier *authjwt.Veri
 				metrics.RecordHandshake("unauthorized")
 			}
 			writeUnauthorized(w)
+			return
+		}
+		if userAssetLimiter == nil {
+			if metrics != nil {
+				metrics.RecordHandshake("rate_limit_unavailable")
+			}
+			http.Error(w, "realtime service is temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		limitContext, cancelLimit := context.WithTimeout(r.Context(), handshakeRateLimitTimeout)
+		allowed, limitErr := userAssetLimiter.AllowRealtimeHandshake(
+			limitContext, verified.UserID, handshakeRateLimitAttempts, handshakeRateLimitWindow,
+		)
+		cancelLimit()
+		if limitErr != nil {
+			if metrics != nil {
+				metrics.RecordHandshake("rate_limit_unavailable")
+			}
+			http.Error(w, "realtime service is temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !allowed {
+			if metrics != nil {
+				metrics.RecordHandshake("rate_limited")
+			}
+			w.Header().Set("Retry-After", strconv.FormatInt(int64(handshakeRateLimitWindow/time.Second), 10))
+			http.Error(w, "too many realtime connection attempts", http.StatusTooManyRequests)
 			return
 		}
 

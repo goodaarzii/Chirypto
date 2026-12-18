@@ -13,6 +13,13 @@ const (
 	maxRealtimeAssetLease = 17 * time.Minute
 )
 
+func (c *Client) AllowRealtimeHandshake(ctx context.Context, userID uuid.UUID, limit int64, window time.Duration) (bool, error) {
+	if c == nil || c.client == nil || ctx == nil || userID == uuid.Nil {
+		return false, errors.New("invalid realtime handshake rate limit")
+	}
+	return c.Allow(ctx, realtimeHandshakeKey(userID), limit, window)
+}
+
 const reserveRealtimeAssetsScript = `
 local nowParts = redis.call('TIME')
 local now = tonumber(nowParts[1]) * 1000 + math.floor(tonumber(nowParts[2]) / 1000)
@@ -195,4 +202,8 @@ func canonicalAssetIDs(assetIDs []string) ([]string, error) {
 
 func realtimeUserAssetsKey(userID uuid.UUID) string {
 	return "chirypto:realtime:user-assets:v1:" + userID.String()
+}
+
+func realtimeHandshakeKey(userID uuid.UUID) string {
+	return "chirypto:realtime:handshakes:v1:" + userID.String()
 }

@@ -18,4 +18,4 @@ The WebSocket gateway limits message size and subscription count, but an authent
 ## Consequences
 
 - A single noisy connection is bounded while normal clients can send short bursts.
-- A client can multiply its allowance by opening more connections; shared connection-admission and per-user/IP rate limits remain future work.
+- A client can multiply its message allowance by opening more connections; simultaneous-connection admission and per-user/IP message limits remain future work. Authenticated handshake attempts have a separate shared limit in [ADR 0024](0024-realtime-handshake-rate-limit.md).

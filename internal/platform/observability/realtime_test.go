@@ -20,6 +20,8 @@ func TestRealtimePrometheusExporterExposesBoundedOperationalMetrics(t *testing.T
 	})
 
 	metrics.RecordHandshake("accepted")
+	metrics.RecordHandshake("rate_limited")
+	metrics.RecordHandshake("rate_limit_unavailable")
 	metrics.RecordHandshake("unrecognized-outcome-with-sensitive-value")
 	metrics.ConnectionOpened()
 	metrics.RecordInboundMessage("subscribe")
@@ -45,6 +47,8 @@ func TestRealtimePrometheusExporterExposesBoundedOperationalMetrics(t *testing.T
 	}{
 		{name: "realtime_websocket_connections_active", value: "0"},
 		{name: "realtime_websocket_handshakes_total", value: "1", labels: []string{`outcome="accepted"`}},
+		{name: "realtime_websocket_handshakes_total", value: "1", labels: []string{`outcome="rate_limited"`}},
+		{name: "realtime_websocket_handshakes_total", value: "1", labels: []string{`outcome="rate_limit_unavailable"`}},
 		{name: "realtime_websocket_handshakes_total", value: "1", labels: []string{`outcome="unknown"`}},
 		{name: "realtime_websocket_messages_total", value: "1", labels: []string{`type="subscribe"`}},
 		{name: "realtime_websocket_messages_total", value: "1", labels: []string{`type="unknown"`}},
