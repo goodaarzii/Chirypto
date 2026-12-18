@@ -390,6 +390,43 @@ func TestLoadForRejectsMismatchedJWTKeyRing(t *testing.T) {
 	}
 }
 
+func TestRealtimeLoadsOnlyPublicJWTVerificationKeys(t *testing.T) {
+	values := testJWTConfiguration()
+	delete(values, "CHIRYPTO_AUTH_JWT_ACTIVE_KEY_ID")
+	delete(values, "CHIRYPTO_AUTH_JWT_SIGNING_KEY")
+	got, err := loadFor(lookup(values), Realtime)
+	if err != nil {
+		t.Fatalf("load Realtime config with public keys only: %v", err)
+	}
+	if len(got.RealtimeJWTVerificationKeys) != 1 || got.RealtimeJWTVerificationKeys["test-key"] == nil {
+		t.Fatalf("realtime verification keys = %v, want test-key public key", got.RealtimeJWTVerificationKeys)
+	}
+	if len(got.AuthJWT.SigningKey) != 0 {
+		t.Fatal("Realtime config unexpectedly loaded a JWT signing key")
+	}
+}
+
+func TestRealtimeRejectsJWTSigningKey(t *testing.T) {
+	_, err := loadFor(lookup(map[string]string{
+		"CHIRYPTO_AUTH_JWT_SIGNING_KEY": "private-key-material",
+	}), Realtime)
+	if err == nil || err.Error() != "Realtime must not be configured with a JWT signing key" {
+		t.Fatalf("error = %v, want signing-key rejection", err)
+	}
+}
+
+func TestRealtimeRequiresPublicJWTVerificationKeysInProduction(t *testing.T) {
+	values := map[string]string{
+		"CHIRYPTO_ENVIRONMENT":        "production",
+		"CHIRYPTO_REALTIME_HTTP_ADDR": "0.0.0.0:8082",
+		"CHIRYPTO_NATS_URL":           "tls://nats:secret@nats:4222",
+	}
+	_, err := loadFor(lookup(values), Realtime)
+	if err == nil || err.Error() != "CHIRYPTO_AUTH_JWT_PUBLIC_KEYS must be set in production" {
+		t.Fatalf("error = %v, want required production public-key ring", err)
+	}
+}
+
 func TestLoadForRequiresRefreshDerivationKeysInProduction(t *testing.T) {
 	values := map[string]string{
 		"CHIRYPTO_ENVIRONMENT":            "production",

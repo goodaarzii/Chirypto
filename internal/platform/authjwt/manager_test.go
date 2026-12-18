@@ -43,6 +43,46 @@ func TestIssueAndVerifyAccessToken(t *testing.T) {
 	}
 }
 
+func TestVerifierValidatesTokenWithPublicKeysOnly(t *testing.T) {
+	manager, publicKey, _ := testManager(t, "current")
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	userID, sessionID := uuid.New(), uuid.New()
+	token, expiresAt, err := manager.Issue(userID, sessionID, now)
+	if err != nil {
+		t.Fatalf("issue access token: %v", err)
+	}
+	verifier, err := NewVerifier(map[string]ed25519.PublicKey{"current": publicKey})
+	if err != nil {
+		t.Fatalf("create public-key verifier: %v", err)
+	}
+	verified, err := verifier.Verify(token, now.Add(time.Second))
+	if err != nil {
+		t.Fatalf("verify access token: %v", err)
+	}
+	if verified.UserID != userID || verified.SessionID != sessionID || !verified.ExpiresAt.Equal(expiresAt) {
+		t.Fatalf("verified claims = %+v, want user %s, session %s, expiry %s", verified, userID, sessionID, expiresAt)
+	}
+}
+
+func TestNewVerifierRejectsInvalidKeyRings(t *testing.T) {
+	_, publicKey, _ := testManager(t, "current")
+	tests := []struct {
+		name string
+		keys map[string]ed25519.PublicKey
+	}{
+		{name: "empty", keys: map[string]ed25519.PublicKey{}},
+		{name: "invalid key ID", keys: map[string]ed25519.PublicKey{"bad/key": publicKey}},
+		{name: "invalid key size", keys: map[string]ed25519.PublicKey{"current": publicKey[:len(publicKey)-1]}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := NewVerifier(tt.keys); err == nil {
+				t.Fatal("NewVerifier accepted an invalid verification key ring")
+			}
+		})
+	}
+}
+
 func TestVerifyRejectsAccessTokenWithOverlongLifetime(t *testing.T) {
 	manager, _, _ := testManager(t, "current")
 	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)

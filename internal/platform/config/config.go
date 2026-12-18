@@ -47,6 +47,7 @@ type Config struct {
 	MarketDataPollEnabled          bool
 	MarketDataPollInterval         time.Duration
 	AuthJWT                        JWTKeyConfig
+	RealtimeJWTVerificationKeys    map[string]ed25519.PublicKey
 	RefreshTokenKeys               RefreshTokenKeyConfig
 }
 
@@ -190,6 +191,11 @@ func loadFor(lookupEnv func(string) (string, bool), service Service) (Config, er
 		if err != nil {
 			return Config{}, err
 		}
+	} else if service == Realtime {
+		cfg.RealtimeJWTVerificationKeys, err = loadJWTVerificationKeyRing(lookupEnv, cfg.Environment)
+		if err != nil {
+			return Config{}, err
+		}
 	}
 	return cfg, nil
 }
@@ -256,20 +262,9 @@ func loadJWTKeyConfig(lookupEnv func(string) (string, bool), environment Environ
 	if err != nil || len(signingBytes) != ed25519.PrivateKeySize {
 		return JWTKeyConfig{}, errors.New("CHIRYPTO_AUTH_JWT_SIGNING_KEY must be a base64-encoded Ed25519 private key")
 	}
-	var encodedKeys map[string]string
-	if err := json.Unmarshal([]byte(rawVerificationKeys), &encodedKeys); err != nil || len(encodedKeys) == 0 || len(encodedKeys) > 16 {
-		return JWTKeyConfig{}, errors.New("CHIRYPTO_AUTH_JWT_PUBLIC_KEYS must be a JSON key-ID map")
-	}
-	verificationKeys := make(map[string]ed25519.PublicKey, len(encodedKeys))
-	for id, encodedKey := range encodedKeys {
-		if !validJWTKeyID(id) {
-			return JWTKeyConfig{}, errors.New("CHIRYPTO_AUTH_JWT_PUBLIC_KEYS contains an invalid key ID")
-		}
-		decodedKey, err := base64.StdEncoding.Strict().DecodeString(encodedKey)
-		if err != nil || len(decodedKey) != ed25519.PublicKeySize {
-			return JWTKeyConfig{}, errors.New("CHIRYPTO_AUTH_JWT_PUBLIC_KEYS contains an invalid Ed25519 public key")
-		}
-		verificationKeys[id] = ed25519.PublicKey(decodedKey)
+	verificationKeys, err := parseJWTVerificationKeys(rawVerificationKeys)
+	if err != nil {
+		return JWTKeyConfig{}, err
 	}
 	privateKey := ed25519.PrivateKey(signingBytes)
 	publicKey, ok := verificationKeys[keyID]
@@ -277,6 +272,42 @@ func loadJWTKeyConfig(lookupEnv func(string) (string, bool), environment Environ
 		return JWTKeyConfig{}, errors.New("active JWT signing key does not match the configured public key ring")
 	}
 	return JWTKeyConfig{ActiveKeyID: keyID, SigningKey: privateKey, VerificationKeys: verificationKeys}, nil
+}
+
+func loadJWTVerificationKeyRing(lookupEnv func(string) (string, bool), environment Environment) (map[string]ed25519.PublicKey, error) {
+	if rawSigningKey, exists := lookupEnv("CHIRYPTO_AUTH_JWT_SIGNING_KEY"); exists && strings.TrimSpace(rawSigningKey) != "" {
+		return nil, errors.New("Realtime must not be configured with a JWT signing key")
+	}
+	rawKeys, exists := lookupEnv("CHIRYPTO_AUTH_JWT_PUBLIC_KEYS")
+	if !exists {
+		if environment == Production {
+			return nil, errors.New("CHIRYPTO_AUTH_JWT_PUBLIC_KEYS must be set in production")
+		}
+		return nil, nil
+	}
+	return parseJWTVerificationKeys(rawKeys)
+}
+
+func parseJWTVerificationKeys(rawKeys string) (map[string]ed25519.PublicKey, error) {
+	if strings.TrimSpace(rawKeys) == "" || len(rawKeys) > 8192 {
+		return nil, errors.New("CHIRYPTO_AUTH_JWT_PUBLIC_KEYS must be a JSON key-ID map")
+	}
+	var encodedKeys map[string]string
+	if err := json.Unmarshal([]byte(rawKeys), &encodedKeys); err != nil || len(encodedKeys) == 0 || len(encodedKeys) > 16 {
+		return nil, errors.New("CHIRYPTO_AUTH_JWT_PUBLIC_KEYS must be a JSON key-ID map")
+	}
+	verificationKeys := make(map[string]ed25519.PublicKey, len(encodedKeys))
+	for id, encodedKey := range encodedKeys {
+		if !validJWTKeyID(id) {
+			return nil, errors.New("CHIRYPTO_AUTH_JWT_PUBLIC_KEYS contains an invalid key ID")
+		}
+		decodedKey, err := base64.StdEncoding.Strict().DecodeString(encodedKey)
+		if err != nil || len(decodedKey) != ed25519.PublicKeySize {
+			return nil, errors.New("CHIRYPTO_AUTH_JWT_PUBLIC_KEYS contains an invalid Ed25519 public key")
+		}
+		verificationKeys[id] = ed25519.PublicKey(decodedKey)
+	}
+	return verificationKeys, nil
 }
 
 func validJWTKeyID(keyID string) bool {

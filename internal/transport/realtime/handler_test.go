@@ -1,0 +1,192 @@
+package realtime
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
+
+	"github.com/goodaarzii/Chirypto/internal/platform/authjwt"
+)
+
+const testJWTKeyID = "realtime-test"
+
+func TestHandshakeRejectsMissingInvalidAndExpiredTokens(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second).Add(-2 * time.Minute)
+	expiredToken := signTestToken(t, privateKey, issuedAt, issuedAt.Add(time.Minute))
+	tests := []struct {
+		name          string
+		authorization []string
+	}{
+		{name: "missing"},
+		{name: "invalid", authorization: []string{"Bearer not-a-jwt"}},
+		{name: "wrong scheme", authorization: []string{"Basic not-a-jwt"}},
+		{name: "duplicate headers", authorization: []string{"Bearer not-a-jwt", "Bearer not-a-jwt"}},
+		{name: "expired", authorization: []string{"Bearer " + expiredToken}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodGet, "/ws", nil)
+			for _, authorization := range tt.authorization {
+				request.Header.Add("Authorization", authorization)
+			}
+			response := httptest.NewRecorder()
+			NewHandler(context.Background(), verifier).ServeHTTP(response, request)
+			if response.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want %d", response.Code, http.StatusUnauthorized)
+			}
+			if response.Header().Get("Upgrade") != "" {
+				t.Fatal("rejected handshake included an upgrade response")
+			}
+		})
+	}
+}
+
+func TestHandshakeRejectsQueryCredentialsAndOrigin(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, now, now.Add(5*time.Minute))
+	tests := []struct {
+		name    string
+		url     string
+		origins []string
+		want    int
+	}{
+		{name: "query credential", url: "/ws?access_token=" + token, want: http.StatusBadRequest},
+		{name: "origin header", url: "/ws", origins: []string{"https://client.example"}, want: http.StatusForbidden},
+		{name: "multiple origin headers", url: "/ws", origins: []string{"", "https://client.example"}, want: http.StatusForbidden},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodGet, tt.url, nil)
+			request.Header.Set("Authorization", "Bearer "+token)
+			for _, origin := range tt.origins {
+				request.Header.Add("Origin", origin)
+			}
+			response := httptest.NewRecorder()
+			NewHandler(context.Background(), verifier).ServeHTTP(response, request)
+			if response.Code != tt.want {
+				t.Fatalf("status = %d, want %d", response.Code, tt.want)
+			}
+			if response.Header().Get("Upgrade") != "" {
+				t.Fatal("rejected handshake included an upgrade response")
+			}
+		})
+	}
+}
+
+func TestHandshakeUnavailableWithoutVerifier(t *testing.T) {
+	request := httptest.NewRequest(http.MethodGet, "/ws", nil)
+	response := httptest.NewRecorder()
+	NewHandler(context.Background(), nil).ServeHTTP(response, request)
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want %d", response.Code, http.StatusServiceUnavailable)
+	}
+}
+
+func TestHandshakeRejectsMessagesUntilProtocolSupportIsImplemented(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	server := httptest.NewServer(NewHandler(context.Background(), verifier))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	connection, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + token}},
+	})
+	if err != nil {
+		t.Fatalf("dial realtime endpoint: %v", err)
+	}
+	defer connection.CloseNow()
+	if err := connection.Write(ctx, websocket.MessageText, []byte(`{"type":"ping"}`)); err != nil {
+		t.Fatalf("write unsupported message: %v", err)
+	}
+	if _, _, err := connection.Read(ctx); websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+		t.Fatalf("close status = %v, want policy violation (error %v)", websocket.CloseStatus(err), err)
+	}
+}
+
+func TestHandshakeClosesConnectionAtTokenExpiry(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	expiresAt := issuedAt.Add(2 * time.Second)
+	token := signTestToken(t, privateKey, issuedAt, expiresAt)
+	server := httptest.NewServer(NewHandler(context.Background(), verifier))
+	defer server.Close()
+
+	dialContext, cancelDial := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancelDial()
+	connection, response, err := websocket.Dial(dialContext, "ws"+strings.TrimPrefix(server.URL, "http"), &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + token}},
+	})
+	if err != nil {
+		t.Fatalf("dial realtime endpoint: %v", err)
+	}
+	defer connection.CloseNow()
+	if response.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("handshake status = %d, want %d", response.StatusCode, http.StatusSwitchingProtocols)
+	}
+
+	readContext, cancelRead := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancelRead()
+	started := time.Now()
+	if _, _, err := connection.Read(readContext); err == nil {
+		t.Fatal("connection remained open after token expiry")
+	}
+	elapsed := time.Since(started)
+	if elapsed < 500*time.Millisecond || elapsed > 4*time.Second {
+		t.Fatalf("connection lifetime after handshake = %s, expected closure at token expiry", elapsed)
+	}
+}
+
+func newTestVerifier(t *testing.T) (*authjwt.Verifier, ed25519.PrivateKey) {
+	t.Helper()
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate Ed25519 key: %v", err)
+	}
+	verifier, err := authjwt.NewVerifier(map[string]ed25519.PublicKey{testJWTKeyID: publicKey})
+	if err != nil {
+		t.Fatalf("create JWT verifier: %v", err)
+	}
+	return verifier, privateKey
+}
+
+func signTestToken(t *testing.T, privateKey ed25519.PrivateKey, issuedAt, expiresAt time.Time) string {
+	t.Helper()
+	token := jwt.NewWithClaims(jwt.SigningMethodEdDSA, testClaims{
+		SessionID: uuid.NewString(),
+		RegisteredClaims: jwt.RegisteredClaims{
+			Issuer:    "chirypto-api",
+			Subject:   uuid.NewString(),
+			Audience:  jwt.ClaimStrings{"chirypto-client"},
+			IssuedAt:  jwt.NewNumericDate(issuedAt),
+			ExpiresAt: jwt.NewNumericDate(expiresAt),
+			ID:        uuid.NewString(),
+		},
+	})
+	token.Header["kid"] = testJWTKeyID
+	signed, err := token.SignedString(privateKey)
+	if err != nil {
+		t.Fatalf("sign test access token: %v", err)
+	}
+	return signed
+}
+
+type testClaims struct {
+	SessionID string `json:"sid"`
+	jwt.RegisteredClaims
+}

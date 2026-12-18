@@ -20,6 +20,16 @@ func TestNewSetsProtectiveTimeouts(t *testing.T) {
 	}
 }
 
+func TestNewWebSocketAllowsLongLivedConnections(t *testing.T) {
+	server := NewWebSocket(http.NotFoundHandler())
+	if server.ReadTimeout != 0 || server.WriteTimeout != 0 {
+		t.Fatalf("WebSocket server read/write timeouts = %s/%s, want zero for upgraded connections", server.ReadTimeout, server.WriteTimeout)
+	}
+	if server.ReadHeaderTimeout <= 0 || server.IdleTimeout <= 0 || server.MaxHeaderBytes <= 0 {
+		t.Fatalf("WebSocket server must retain protective header/idle limits: %+v", server)
+	}
+}
+
 func TestServeGracefullyShutsDownAfterContextCancellation(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

@@ -36,6 +36,7 @@ import (
 	"github.com/goodaarzii/Chirypto/internal/platform/telemetry"
 	"github.com/goodaarzii/Chirypto/internal/transport/httpapi"
 	"github.com/goodaarzii/Chirypto/internal/transport/marketgrpc"
+	transportrealtime "github.com/goodaarzii/Chirypto/internal/transport/realtime"
 )
 
 func Run(ctx context.Context, service config.Service) (runErr error) {
@@ -219,10 +220,24 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 	if service == config.MarketData && cfg.Environment == config.Development {
 		httpapi.NewMarketFixturesHandler(time.Now).RegisterRoutes(router)
 	}
+	if service == config.Realtime {
+		var verifier *authjwt.Verifier
+		if len(cfg.RealtimeJWTVerificationKeys) > 0 {
+			verifier, err = authjwt.NewVerifier(cfg.RealtimeJWTVerificationKeys)
+			if err != nil {
+				return fmt.Errorf("initialize realtime JWT verifier: %w", err)
+			}
+		}
+		router.Handle("GET /ws", transportrealtime.NewHandler(ctx, verifier))
+	}
 	handler := otelhttp.NewHandler(httpmiddleware.Middleware(logger, router), "http.server")
+	serveHTTP := httpserver.Run
+	if service == config.Realtime {
+		serveHTTP = httpserver.RunWebSocket
+	}
 	servers := []func(context.Context) error{
 		func(serverCtx context.Context) error {
-			return httpserver.Run(serverCtx, cfg.HTTPAddress, handler, logger)
+			return serveHTTP(serverCtx, cfg.HTTPAddress, handler, logger)
 		},
 	}
 	if service == config.MarketData {

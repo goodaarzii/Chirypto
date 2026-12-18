@@ -23,12 +23,29 @@ func New(handler http.Handler) *http.Server {
 	}
 }
 
+func NewWebSocket(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+}
+
 func Run(ctx context.Context, address string, handler http.Handler, logger *slog.Logger) error {
+	return run(ctx, address, New(handler), logger)
+}
+
+func RunWebSocket(ctx context.Context, address string, handler http.Handler, logger *slog.Logger) error {
+	return run(ctx, address, NewWebSocket(handler), logger)
+}
+
+func run(ctx context.Context, address string, server *http.Server, logger *slog.Logger) error {
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		return fmt.Errorf("listen HTTP: %w", err)
 	}
-	return Serve(ctx, listener, New(handler), logger)
+	return Serve(ctx, listener, server, logger)
 }
 
 func Serve(ctx context.Context, listener net.Listener, server *http.Server, logger *slog.Logger) error {
