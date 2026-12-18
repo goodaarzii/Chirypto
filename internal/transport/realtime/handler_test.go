@@ -673,6 +673,79 @@ func TestHandshakeClosesConnectionAtTokenExpiry(t *testing.T) {
 	}
 }
 
+func TestGatewayShutdownRequiresReconnectAndResubscription(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	assetID := uuid.NewString()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	startGateway := func() (context.CancelFunc, *apprealtime.Hub, *httptest.Server) {
+		gatewayContext, stopGateway := context.WithCancel(context.Background())
+		hub := apprealtime.NewHub()
+		server := httptest.NewServer(NewHandlerWithHubAndAssetLookup(gatewayContext, verifier, hub, testAssetLookup{}))
+		t.Cleanup(func() {
+			stopGateway()
+			server.Close()
+		})
+		return stopGateway, hub, server
+	}
+	dial := func(server *httptest.Server) *websocket.Conn {
+		connection, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer " + token}},
+		})
+		if err != nil {
+			t.Fatalf("dial realtime endpoint: %v", err)
+		}
+		return connection
+	}
+
+	stopFirstGateway, _, firstServer := startGateway()
+	firstConnection := dial(firstServer)
+	t.Cleanup(func() { _ = firstConnection.CloseNow() })
+	writeRealtimeMessage(t, firstConnection, ctx, testClientMessage{
+		Type: "subscribe", RequestID: "before-restart", AssetIDs: []string{assetID}, QuoteCurrency: "USD",
+	})
+	if response := readRealtimeMessage(t, firstConnection, ctx); response.Type != "subscribed" {
+		t.Fatalf("first gateway subscription response = %+v, want subscribed", response)
+	}
+
+	stopFirstGateway()
+	readContext, cancelRead := context.WithTimeout(ctx, time.Second)
+	defer cancelRead()
+	if _, _, err := firstConnection.Read(readContext); err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("connection remained open after gateway shutdown")
+	}
+	_ = firstConnection.CloseNow()
+	firstServer.Close()
+
+	stopSecondGateway, secondHub, secondServer := startGateway()
+	defer stopSecondGateway()
+	defer secondServer.Close()
+	secondConnection := dial(secondServer)
+	defer secondConnection.CloseNow()
+	writeRealtimeMessage(t, secondConnection, ctx, testClientMessage{
+		Type: "subscribe", RequestID: "after-restart", AssetIDs: []string{assetID}, QuoteCurrency: "USD",
+	})
+	if response := readRealtimeMessage(t, secondConnection, ctx); response.Type != "subscribed" {
+		t.Fatalf("reconnected gateway subscription response = %+v, want subscribed", response)
+	}
+
+	processedAt := time.Now().UTC().Truncate(time.Second)
+	quote := apprealtime.QuoteUpdate{
+		EventID: uuid.NewString(), AssetID: assetID, QuoteCurrency: "USD", Price: "12.34",
+		ProviderID: "test", EventTime: processedAt, ReceivedAt: processedAt, ProcessedAt: processedAt, Freshness: "fresh",
+	}
+	if err := secondHub.Publish(quote); err != nil {
+		t.Fatalf("publish quote after reconnect: %v", err)
+	}
+	if response := readRealtimeMessage(t, secondConnection, ctx); response.Type != "quote_update" ||
+		response.AssetID != assetID || response.Price != quote.Price {
+		t.Fatalf("quote after reconnect = %+v, want update for asset %q", response, assetID)
+	}
+}
+
 func dialTestRealtime(t *testing.T, verifier *authjwt.Verifier, token string) (*websocket.Conn, context.Context) {
 	return dialTestRealtimeWithHub(t, verifier, token, apprealtime.NewHub())
 }
