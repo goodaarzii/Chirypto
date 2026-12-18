@@ -21,6 +21,8 @@ import (
 const (
 	maxClientMessageBytes          = 64 << 10
 	maxRequestIDLength             = 128
+	inboundMessageRatePerSecond    = 10
+	inboundMessageBurst            = 100
 	maxAssetsPerConnection         = 100
 	maxAssetsPerUser               = 100
 	maxSubscriptionsPerConnection  = 100
@@ -94,6 +96,40 @@ type subscriptionState struct {
 	assetCounts   map[string]int
 }
 
+type inboundMessageLimiter struct {
+	tokens        float64
+	ratePerSecond float64
+	burst         float64
+	lastRefill    time.Time
+	initialized   bool
+}
+
+func newInboundMessageLimiter(ratePerSecond, burst int) inboundMessageLimiter {
+	return inboundMessageLimiter{
+		ratePerSecond: float64(ratePerSecond),
+		burst:         float64(burst),
+	}
+}
+
+func (l *inboundMessageLimiter) Allow(now time.Time) bool {
+	if !l.initialized {
+		l.tokens = l.burst
+		l.lastRefill = now
+		l.initialized = true
+	} else if now.After(l.lastRefill) {
+		l.tokens += now.Sub(l.lastRefill).Seconds() * l.ratePerSecond
+		if l.tokens > l.burst {
+			l.tokens = l.burst
+		}
+		l.lastRefill = now
+	}
+	if l.tokens < 1 {
+		return false
+	}
+	l.tokens--
+	return true
+}
+
 type AssetLookup interface {
 	AssetExists(context.Context, string) (bool, error)
 }
@@ -141,6 +177,13 @@ func newHandlerWithMetricsAndHeartbeatPolicy(ctx context.Context, verifier *auth
 }
 
 func newHandlerWithDependencies(ctx context.Context, verifier *authjwt.Verifier, hub *apprealtime.Hub, assetLookup AssetLookup, heartbeatInterval, heartbeatTimeout time.Duration, metrics MetricsObserver, userAssetLimiter UserAssetLimiter) http.Handler {
+	return newHandlerWithMessageRatePolicy(
+		ctx, verifier, hub, assetLookup, heartbeatInterval, heartbeatTimeout, metrics, userAssetLimiter,
+		inboundMessageRatePerSecond, inboundMessageBurst,
+	)
+}
+
+func newHandlerWithMessageRatePolicy(ctx context.Context, verifier *authjwt.Verifier, hub *apprealtime.Hub, assetLookup AssetLookup, heartbeatInterval, heartbeatTimeout time.Duration, metrics MetricsObserver, userAssetLimiter UserAssetLimiter, messageRatePerSecond, messageBurst int) http.Handler {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -234,6 +277,7 @@ func newHandlerWithDependencies(ctx context.Context, verifier *authjwt.Verifier,
 			subscriptions: make(map[string][]string),
 			assetCounts:   make(map[string]int),
 		}
+		inboundMessages := newInboundMessageLimiter(messageRatePerSecond, messageBurst)
 		for {
 			frameType, payload, err := connection.Read(connectionContext)
 			if err != nil {
@@ -241,6 +285,10 @@ func newHandlerWithDependencies(ctx context.Context, verifier *authjwt.Verifier,
 			}
 			if frameType != websocket.MessageText {
 				_ = connection.Close(websocket.StatusPolicyViolation, "invalid or unsupported message")
+				return
+			}
+			if !inboundMessages.Allow(time.Now()) {
+				_ = connection.Close(websocket.StatusPolicyViolation, "message rate exceeded")
 				return
 			}
 

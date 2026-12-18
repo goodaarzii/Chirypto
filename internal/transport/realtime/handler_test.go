@@ -121,6 +121,70 @@ func TestPingReturnsPong(t *testing.T) {
 	}
 }
 
+func TestInboundMessageRateLimitClosesConnection(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	server := httptest.NewServer(newHandlerWithMessageRatePolicy(
+		context.Background(), verifier, apprealtime.NewHub(), testAssetLookup{},
+		websocketHeartbeatInterval, websocketHeartbeatTimeout, nil, newTestUserAssetLimiter(), 0, 2,
+	))
+	t.Cleanup(server.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	t.Cleanup(cancel)
+	connection, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + token}},
+	})
+	if err != nil {
+		t.Fatalf("dial realtime endpoint: %v", err)
+	}
+	t.Cleanup(func() { _ = connection.CloseNow() })
+	payload := []byte(`{"type":"ping","request_id":"rate-limit"}`)
+	for index := 0; index < 2; index++ {
+		if err := connection.Write(ctx, websocket.MessageText, payload); err != nil {
+			t.Fatalf("write ping %d within burst: %v", index+1, err)
+		}
+		if response := readRealtimeMessage(t, connection, ctx); response.Type != "pong" {
+			t.Fatalf("ping response = %+v, want pong", response)
+		}
+	}
+	if err := connection.Write(ctx, websocket.MessageText, payload); err != nil {
+		t.Fatalf("write over-limit ping: %v", err)
+	}
+
+	readContext, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	for {
+		_, _, err := connection.Read(readContext)
+		if err == nil {
+			continue
+		}
+		if status := websocket.CloseStatus(err); status != websocket.StatusPolicyViolation {
+			t.Fatalf("close status = %v, want policy violation (1008): %v", status, err)
+		}
+		return
+	}
+}
+
+func TestInboundMessageLimiterEnforcesBurstAndRefill(t *testing.T) {
+	limiter := newInboundMessageLimiter(inboundMessageRatePerSecond, inboundMessageBurst)
+	now := time.Date(2026, time.December, 19, 0, 0, 0, 0, time.UTC)
+	for index := 0; index < inboundMessageBurst; index++ {
+		if !limiter.Allow(now) {
+			t.Fatalf("message %d within burst was rejected", index+1)
+		}
+	}
+	if limiter.Allow(now) {
+		t.Fatal("message above burst was allowed without refill")
+	}
+	if !limiter.Allow(now.Add(150 * time.Millisecond)) {
+		t.Fatal("message was rejected after sufficient refill time")
+	}
+	if limiter.Allow(now.Add(150 * time.Millisecond)) {
+		t.Fatal("second message was allowed without an additional refill")
+	}
+}
+
 func TestWebSocketLifecycleLogsCarryRequestAndTraceCorrelation(t *testing.T) {
 	verifier, privateKey := newTestVerifier(t)
 	issuedAt := time.Now().UTC().Truncate(time.Second)
@@ -800,6 +864,7 @@ func TestSubscriptionCountIsBounded(t *testing.T) {
 			t.Fatalf("subscription %d response = %+v, want subscribed", i+1, response)
 		}
 	}
+	time.Sleep(2 * time.Second / time.Duration(inboundMessageRatePerSecond))
 	writeRealtimeMessage(t, connection, ctx, testClientMessage{
 		Type:          "subscribe",
 		RequestID:     "subscribe-over-count-limit",
