@@ -115,7 +115,7 @@ Clients can rank eligible assets by exact daily-candle percentage change over do
 - Omit assets lacking either required candle or having a missing daily bar; never substitute another provider or invent data.
 - Update OpenAPI and test window boundaries, tie ordering, duplicate symbols, insufficient history, missing bars, and mixed-provider exclusion.
 
-### * Step 5: feat - market api cache freshness metrics
+### ✓ Step 5: feat - market api cache freshness metrics
 Market query endpoints use bounded versioned Redis caching and expose explicit degraded-cache state and low-cardinality performance metrics.
 - Add parameter-complete, versioned cache keys and bounded TTLs for query responses in the Market Data read path; test cache isolation across endpoint parameters.
 - Bypass Redis and query PostgreSQL when caching is unavailable; only return an eligible cached response during database failure when the response clearly marks stale cache and preserves provider freshness metadata.
