@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -110,12 +111,194 @@ func TestPingReturnsPong(t *testing.T) {
 	if messageType != websocket.MessageText || string(payload) != `{"type":"pong","request_id":"ping-1"}` {
 		t.Fatalf("pong = (%v, %s), want matching text pong", messageType, payload)
 	}
+}
 
-	if err := connection.Write(ctx, websocket.MessageText, []byte(`{"type":"subscribe","request_id":"sub-1","asset_ids":["asset-1"],"quote_currency":"USD"}`)); err != nil {
-		t.Fatalf("write unsupported subscribe message: %v", err)
+func TestSubscribeAndUnsubscribe(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	connection, ctx := dialTestRealtime(t, verifier, token)
+	assetIDs := []string{uuid.NewString(), uuid.NewString()}
+	writeRealtimeMessage(t, connection, ctx, testClientMessage{
+		Type:          "subscribe",
+		RequestID:     "subscribe-1",
+		AssetIDs:      assetIDs,
+		QuoteCurrency: "USD",
+	})
+	subscribed := readRealtimeMessage(t, connection, ctx)
+	if subscribed.Type != "subscribed" || subscribed.RequestID != "subscribe-1" ||
+		subscribed.QuoteCurrency != "USD" || subscribed.SubscriptionID == "" {
+		t.Fatalf("subscribe response = %+v, want subscribed acknowledgement", subscribed)
 	}
-	if _, _, err := connection.Read(ctx); websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
-		t.Fatalf("close status = %v, want policy violation for unsupported subscribe (error %v)", websocket.CloseStatus(err), err)
+	if !equalStrings(subscribed.AssetIDs, assetIDs) {
+		t.Fatalf("subscribed asset IDs = %v, want %v", subscribed.AssetIDs, assetIDs)
+	}
+	if id, err := uuid.Parse(subscribed.SubscriptionID); err != nil || id.String() != subscribed.SubscriptionID {
+		t.Fatalf("subscription ID = %q, want canonical UUID (error %v)", subscribed.SubscriptionID, err)
+	}
+
+	writeRealtimeMessage(t, connection, ctx, testClientMessage{
+		Type:           "unsubscribe",
+		RequestID:      "unsubscribe-1",
+		SubscriptionID: subscribed.SubscriptionID,
+	})
+	unsubscribed := readRealtimeMessage(t, connection, ctx)
+	if unsubscribed.Type != "unsubscribed" || unsubscribed.RequestID != "unsubscribe-1" ||
+		unsubscribed.SubscriptionID != subscribed.SubscriptionID {
+		t.Fatalf("unsubscribe response = %+v, want matching unsubscribed acknowledgement", unsubscribed)
+	}
+}
+
+func TestSubscriptionAssetLimitIsAggregateAndReleasedOnUnsubscribe(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	connection, ctx := dialTestRealtime(t, verifier, token)
+	assetIDs := make([]string, 100)
+	for i := range assetIDs {
+		assetIDs[i] = uuid.NewString()
+	}
+	writeRealtimeMessage(t, connection, ctx, testClientMessage{
+		Type:          "subscribe",
+		RequestID:     "subscribe-full",
+		AssetIDs:      assetIDs,
+		QuoteCurrency: "USD",
+	})
+	subscribed := readRealtimeMessage(t, connection, ctx)
+	if subscribed.Type != "subscribed" {
+		t.Fatalf("initial subscribe response = %+v, want subscribed", subscribed)
+	}
+
+	extraAssetID := uuid.NewString()
+	writeRealtimeMessage(t, connection, ctx, testClientMessage{
+		Type:          "subscribe",
+		RequestID:     "subscribe-over-limit",
+		AssetIDs:      []string{extraAssetID},
+		QuoteCurrency: "USD",
+	})
+	if response := readRealtimeMessage(t, connection, ctx); response.Type != "error" || response.Code != "RATE_LIMITED" {
+		t.Fatalf("over-limit response = %+v, want RATE_LIMITED error", response)
+	}
+
+	writeRealtimeMessage(t, connection, ctx, testClientMessage{
+		Type:           "unsubscribe",
+		RequestID:      "unsubscribe-full",
+		SubscriptionID: subscribed.SubscriptionID,
+	})
+	if response := readRealtimeMessage(t, connection, ctx); response.Type != "unsubscribed" {
+		t.Fatalf("unsubscribe response = %+v, want unsubscribed", response)
+	}
+
+	writeRealtimeMessage(t, connection, ctx, testClientMessage{
+		Type:          "subscribe",
+		RequestID:     "subscribe-after-unsubscribe",
+		AssetIDs:      []string{extraAssetID},
+		QuoteCurrency: "USD",
+	})
+	if response := readRealtimeMessage(t, connection, ctx); response.Type != "subscribed" {
+		t.Fatalf("subscribe after unsubscribe response = %+v, want subscribed", response)
+	}
+}
+
+func TestUnsubscribeKeepsOverlappingAssetSubscribed(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	connection, ctx := dialTestRealtime(t, verifier, token)
+	assetID := uuid.NewString()
+	var subscriptionIDs []string
+	for i := 0; i < 2; i++ {
+		writeRealtimeMessage(t, connection, ctx, testClientMessage{
+			Type:          "subscribe",
+			RequestID:     "subscribe-overlap-" + uuid.NewString(),
+			AssetIDs:      []string{assetID},
+			QuoteCurrency: "USD",
+		})
+		response := readRealtimeMessage(t, connection, ctx)
+		if response.Type != "subscribed" {
+			t.Fatalf("overlapping subscription response = %+v, want subscribed", response)
+		}
+		subscriptionIDs = append(subscriptionIDs, response.SubscriptionID)
+	}
+
+	writeRealtimeMessage(t, connection, ctx, testClientMessage{
+		Type:           "unsubscribe",
+		RequestID:      "unsubscribe-overlap-1",
+		SubscriptionID: subscriptionIDs[0],
+	})
+	if response := readRealtimeMessage(t, connection, ctx); response.Type != "unsubscribed" {
+		t.Fatalf("unsubscribe response = %+v, want unsubscribed", response)
+	}
+
+	newAssetIDs := make([]string, 100)
+	for i := range newAssetIDs {
+		newAssetIDs[i] = uuid.NewString()
+	}
+	writeRealtimeMessage(t, connection, ctx, testClientMessage{
+		Type:          "subscribe",
+		RequestID:     "subscribe-overlapping-capacity",
+		AssetIDs:      newAssetIDs,
+		QuoteCurrency: "USD",
+	})
+	if response := readRealtimeMessage(t, connection, ctx); response.Type != "error" || response.Code != "RATE_LIMITED" {
+		t.Fatalf("capacity response = %+v, want RATE_LIMITED while overlapping subscription remains", response)
+	}
+}
+
+func TestSubscriptionCountIsBounded(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	connection, ctx := dialTestRealtime(t, verifier, token)
+	assetID := uuid.NewString()
+	for i := 0; i < 100; i++ {
+		writeRealtimeMessage(t, connection, ctx, testClientMessage{
+			Type:          "subscribe",
+			RequestID:     "subscribe-" + uuid.NewString(),
+			AssetIDs:      []string{assetID},
+			QuoteCurrency: "USD",
+		})
+		if response := readRealtimeMessage(t, connection, ctx); response.Type != "subscribed" {
+			t.Fatalf("subscription %d response = %+v, want subscribed", i+1, response)
+		}
+	}
+	writeRealtimeMessage(t, connection, ctx, testClientMessage{
+		Type:          "subscribe",
+		RequestID:     "subscribe-over-count-limit",
+		AssetIDs:      []string{assetID},
+		QuoteCurrency: "USD",
+	})
+	if response := readRealtimeMessage(t, connection, ctx); response.Type != "error" || response.Code != "RATE_LIMITED" {
+		t.Fatalf("over-count response = %+v, want RATE_LIMITED error", response)
+	}
+}
+
+func TestSubscribeRejectsInvalidAssetAndQuoteCurrency(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	tests := []struct {
+		name          string
+		assetIDs      []string
+		quoteCurrency string
+	}{
+		{name: "non-UUID asset ID", assetIDs: []string{"btc"}, quoteCurrency: "USD"},
+		{name: "unsupported quote currency", assetIDs: []string{uuid.NewString()}, quoteCurrency: "EUR"},
+		{name: "duplicate asset ID", assetIDs: func() []string { id := uuid.NewString(); return []string{id, id} }(), quoteCurrency: "USD"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			connection, ctx := dialTestRealtime(t, verifier, token)
+			writeRealtimeMessage(t, connection, ctx, testClientMessage{
+				Type:          "subscribe",
+				RequestID:     "invalid-subscribe",
+				AssetIDs:      tt.assetIDs,
+				QuoteCurrency: tt.quoteCurrency,
+			})
+			if response := readRealtimeMessage(t, connection, ctx); response.Type != "error" || response.Code != "INVALID_MESSAGE" {
+				t.Fatalf("invalid subscribe response = %+v, want INVALID_MESSAGE error", response)
+			}
+		})
 	}
 }
 
@@ -208,6 +391,62 @@ func dialTestRealtime(t *testing.T, verifier *authjwt.Verifier, token string) (*
 		_ = connection.CloseNow()
 	})
 	return connection, ctx
+}
+
+func writeRealtimeMessage(t *testing.T, connection *websocket.Conn, ctx context.Context, message testClientMessage) {
+	t.Helper()
+	payload, err := json.Marshal(message)
+	if err != nil {
+		t.Fatalf("encode client message: %v", err)
+	}
+	if err := connection.Write(ctx, websocket.MessageText, payload); err != nil {
+		t.Fatalf("write client message: %v", err)
+	}
+}
+
+func readRealtimeMessage(t *testing.T, connection *websocket.Conn, ctx context.Context) testServerMessage {
+	t.Helper()
+	messageType, payload, err := connection.Read(ctx)
+	if err != nil {
+		t.Fatalf("read server message: %v", err)
+	}
+	if messageType != websocket.MessageText {
+		t.Fatalf("server message type = %v, want text", messageType)
+	}
+	var message testServerMessage
+	if err := json.Unmarshal(payload, &message); err != nil {
+		t.Fatalf("decode server message %q: %v", payload, err)
+	}
+	return message
+}
+
+func equalStrings(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for i := range left {
+		if left[i] != right[i] {
+			return false
+		}
+	}
+	return true
+}
+
+type testClientMessage struct {
+	Type           string   `json:"type"`
+	RequestID      string   `json:"request_id"`
+	AssetIDs       []string `json:"asset_ids,omitempty"`
+	QuoteCurrency  string   `json:"quote_currency,omitempty"`
+	SubscriptionID string   `json:"subscription_id,omitempty"`
+}
+
+type testServerMessage struct {
+	Type           string   `json:"type"`
+	RequestID      string   `json:"request_id"`
+	SubscriptionID string   `json:"subscription_id"`
+	AssetIDs       []string `json:"asset_ids"`
+	QuoteCurrency  string   `json:"quote_currency"`
+	Code           string   `json:"code"`
 }
 
 func newTestVerifier(t *testing.T) (*authjwt.Verifier, ed25519.PrivateKey) {

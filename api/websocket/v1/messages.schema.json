@@ -7,6 +7,7 @@
     { "$ref": "#/$defs/Unsubscribe" },
     { "$ref": "#/$defs/Ping" },
     { "$ref": "#/$defs/Subscribed" },
+    { "$ref": "#/$defs/Unsubscribed" },
     { "$ref": "#/$defs/QuoteUpdate" },
     { "$ref": "#/$defs/Error" },
     { "$ref": "#/$defs/Pong" }
@@ -75,6 +76,16 @@
           "type": "string",
           "pattern": "^[A-Z0-9]{3,12}$"
         }
+      }
+    },
+    "Unsubscribed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "request_id", "subscription_id"],
+      "properties": {
+        "type": { "const": "unsubscribed" },
+        "request_id": { "$ref": "#/$defs/Identifier" },
+        "subscription_id": { "$ref": "#/$defs/Identifier" }
       }
     },
     "QuoteUpdate": {

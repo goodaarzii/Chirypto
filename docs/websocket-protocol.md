@@ -1,6 +1,6 @@
 # WebSocket protocol
 
-The initial message schema is `api/websocket/v1/messages.schema.json`. It defines client `subscribe`, `unsubscribe`, and `ping` messages, plus server `subscribed`, `quote_update`, `error`, and `pong` messages. Quote prices are non-negative decimal strings; quote updates retain provider identity, event/receive/process timestamps, and a stale-data flag.
+The initial message schema is `api/websocket/v1/messages.schema.json`. It defines client `subscribe`, `unsubscribe`, and `ping` messages, plus server `subscribed`, `unsubscribed`, `quote_update`, `error`, and `pong` messages. Quote prices are non-negative decimal strings; quote updates retain provider identity, event/receive/process timestamps, and a stale-data flag.
 
 ## Authentication
 
@@ -10,9 +10,9 @@ The gateway does not read API-owned session data. A token revoked after issuance
 
 ## Connection and subscription lifecycle
 
-1. The client establishes a secure WebSocket connection through the public TLS edge at `/ws` using the authentication contract above. The current runtime slice accepts valid text `ping` messages and returns a matching `pong`; subscribe and unsubscribe messages are not yet handled. Browser access is not supported until its credential flow and Origin allowlist are configured.
-2. The client sends `subscribe` with stable internal asset IDs and an explicit quote currency. The server validates the request and responds with `subscribed` and an opaque subscription ID before sending quote updates.
-3. The client sends `unsubscribe` with that subscription ID to end the subscription. Ping/pong is currently client-initiated only; periodic heartbeat timing and idle timeouts are not yet selected.
+1. The client establishes a secure WebSocket connection through the public TLS edge at `/ws` using the authentication contract above. The current runtime slice accepts valid text `ping`, `subscribe`, and `unsubscribe` messages and returns their corresponding acknowledgements; it does not yet publish quotes. Browser access is not supported until its credential flow and Origin allowlist are configured.
+2. The client sends `subscribe` with canonical UUID-shaped asset IDs and an explicit quote currency. The current gateway accepts `USD` only, enforces at most 100 distinct assets and 100 active subscriptions per connection, and responds with `subscribed` and an opaque subscription ID. Asset syntax is checked locally; existence/canonical registration is not yet verified through Market Data.
+3. The client sends `unsubscribe` with that subscription ID to end the subscription and receives an `unsubscribed` acknowledgement. Ping/pong is currently client-initiated only; periodic heartbeat timing and idle timeouts are not yet selected.
 4. On disconnect, the client reconnects, obtains an authoritative snapshot through REST, then subscribes again. WebSocket delivery is incremental and is not a complete market-data history.
 
-The schema currently caps one subscribe message at 100 distinct assets as a provisional safety limit. The owner should review this value before subscription support is implemented. Subscribe/unsubscribe handling, per-connection aggregate limits, rate limits, heartbeat/idle policy, bounded queues, and the production Origin allowlist remain future runtime work. Messages other than valid pings are currently closed with a policy-violation status; the endpoint does not publish quotes.
+The protocol schema caps one subscribe message at 100 distinct assets. Per-connection limits are enforced across active subscriptions, and invalid subscription requests receive a safe `error` message. Quote-event consumption and fan-out, canonical asset existence checks, rate limits, heartbeat/idle policy, bounded outbound queues, and the production Origin allowlist remain future runtime work. Unknown message types and malformed or unsupported frames close with a policy-violation status.

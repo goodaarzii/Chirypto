@@ -11,14 +11,17 @@ import (
 	"unicode/utf8"
 
 	"github.com/coder/websocket"
+	"github.com/google/uuid"
 
 	"github.com/goodaarzii/Chirypto/internal/platform/authjwt"
 )
 
 const (
-	maxClientMessageBytes = 64 << 10
-	maxRequestIDLength    = 128
-	websocketWriteTimeout = 5 * time.Second
+	maxClientMessageBytes         = 64 << 10
+	maxRequestIDLength            = 128
+	maxAssetsPerConnection        = 100
+	maxSubscriptionsPerConnection = 100
+	websocketWriteTimeout         = 5 * time.Second
 )
 
 type pingMessage struct {
@@ -29,6 +32,45 @@ type pingMessage struct {
 type pongMessage struct {
 	Type      string `json:"type"`
 	RequestID string `json:"request_id"`
+}
+
+type subscribeMessage struct {
+	Type          string   `json:"type"`
+	RequestID     string   `json:"request_id"`
+	AssetIDs      []string `json:"asset_ids"`
+	QuoteCurrency string   `json:"quote_currency"`
+}
+
+type unsubscribeMessage struct {
+	Type           string `json:"type"`
+	RequestID      string `json:"request_id"`
+	SubscriptionID string `json:"subscription_id"`
+}
+
+type subscribedMessage struct {
+	Type           string   `json:"type"`
+	RequestID      string   `json:"request_id"`
+	SubscriptionID string   `json:"subscription_id"`
+	AssetIDs       []string `json:"asset_ids"`
+	QuoteCurrency  string   `json:"quote_currency"`
+}
+
+type unsubscribedMessage struct {
+	Type           string `json:"type"`
+	RequestID      string `json:"request_id"`
+	SubscriptionID string `json:"subscription_id"`
+}
+
+type errorMessage struct {
+	Type      string `json:"type"`
+	RequestID string `json:"request_id,omitempty"`
+	Code      string `json:"code"`
+	Message   string `json:"message"`
+}
+
+type subscriptionState struct {
+	subscriptions map[string][]string
+	assetCounts   map[string]int
 }
 
 func NewHandler(ctx context.Context, verifier *authjwt.Verifier) http.Handler {
@@ -69,47 +111,206 @@ func NewHandler(ctx context.Context, verifier *authjwt.Verifier) http.Handler {
 		connection.SetReadLimit(maxClientMessageBytes)
 		connectionContext, cancel := context.WithDeadline(ctx, verified.ExpiresAt)
 		defer cancel()
+		subscriptions := subscriptionState{
+			subscriptions: make(map[string][]string),
+			assetCounts:   make(map[string]int),
+		}
 		for {
-			messageType, payload, err := connection.Read(connectionContext)
+			frameType, payload, err := connection.Read(connectionContext)
 			if err != nil {
 				return
 			}
-			requestID, ok := decodePing(payload)
-			if messageType != websocket.MessageText || !ok {
+			if frameType != websocket.MessageText {
 				_ = connection.Close(websocket.StatusPolicyViolation, "invalid or unsupported message")
 				return
 			}
 
-			response, err := json.Marshal(pongMessage{Type: "pong", RequestID: requestID})
-			if err != nil {
-				_ = connection.Close(websocket.StatusInternalError, "failed to encode response")
+			messageType, ok := clientMessageType(payload)
+			if !ok {
+				_ = connection.Close(websocket.StatusPolicyViolation, "invalid or unsupported message")
 				return
 			}
-			writeContext, cancelWrite := context.WithTimeout(connectionContext, websocketWriteTimeout)
-			err = connection.Write(writeContext, websocket.MessageText, response)
-			cancelWrite()
-			if err != nil {
+
+			switch messageType {
+			case "ping":
+				var request pingMessage
+				if !decodeMessage(payload, &request) || !validRequestID(request.RequestID) {
+					_ = connection.Close(websocket.StatusPolicyViolation, "invalid or unsupported message")
+					return
+				}
+				if err := writeMessage(connectionContext, connection, pongMessage{Type: "pong", RequestID: request.RequestID}); err != nil {
+					return
+				}
+			case "subscribe":
+				var request subscribeMessage
+				if !decodeMessage(payload, &request) {
+					if err := writeMessage(connectionContext, connection, errorMessage{
+						Type: "error", Code: "INVALID_MESSAGE", Message: "invalid subscription request",
+					}); err != nil {
+						return
+					}
+					continue
+				}
+				response, code, message := subscriptions.subscribe(request)
+				if code != "" {
+					requestID := request.RequestID
+					if !validRequestID(requestID) {
+						requestID = ""
+					}
+					if err := writeMessage(connectionContext, connection, errorMessage{
+						Type: "error", RequestID: requestID, Code: code, Message: message,
+					}); err != nil {
+						return
+					}
+					continue
+				}
+				if err := writeMessage(connectionContext, connection, response); err != nil {
+					return
+				}
+			case "unsubscribe":
+				var request unsubscribeMessage
+				if !decodeMessage(payload, &request) {
+					if err := writeMessage(connectionContext, connection, errorMessage{
+						Type: "error", Code: "INVALID_MESSAGE", Message: "invalid unsubscribe request",
+					}); err != nil {
+						return
+					}
+					continue
+				}
+				response, code, message := subscriptions.unsubscribe(request)
+				if code != "" {
+					requestID := request.RequestID
+					if !validRequestID(requestID) {
+						requestID = ""
+					}
+					if err := writeMessage(connectionContext, connection, errorMessage{
+						Type: "error", RequestID: requestID, Code: code, Message: message,
+					}); err != nil {
+						return
+					}
+					continue
+				}
+				if err := writeMessage(connectionContext, connection, response); err != nil {
+					return
+				}
+			default:
+				_ = connection.Close(websocket.StatusPolicyViolation, "invalid or unsupported message")
 				return
 			}
 		}
 	})
 }
 
-func decodePing(payload []byte) (string, bool) {
+func clientMessageType(payload []byte) (string, bool) {
+	if !utf8.Valid(payload) {
+		return "", false
+	}
+	var message struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(payload, &message); err != nil || message.Type == "" {
+		return "", false
+	}
+	return message.Type, true
+}
+
+func decodeMessage(payload []byte, target any) bool {
+	if !utf8.Valid(payload) {
+		return false
+	}
 	decoder := json.NewDecoder(bytes.NewReader(payload))
 	decoder.DisallowUnknownFields()
-	var message pingMessage
-	if err := decoder.Decode(&message); err != nil {
-		return "", false
+	if err := decoder.Decode(target); err != nil {
+		return false
 	}
-	if err := decoder.Decode(new(any)); err != io.EOF {
-		return "", false
+	return decoder.Decode(new(any)) == io.EOF
+}
+
+func validRequestID(requestID string) bool {
+	length := utf8.RuneCountInString(requestID)
+	return length > 0 && length <= maxRequestIDLength
+}
+
+func (s *subscriptionState) subscribe(request subscribeMessage) (subscribedMessage, string, string) {
+	if request.Type != "subscribe" || !validRequestID(request.RequestID) || len(request.AssetIDs) == 0 ||
+		len(request.AssetIDs) > maxAssetsPerConnection || request.QuoteCurrency != "USD" {
+		return subscribedMessage{}, "INVALID_MESSAGE", "invalid subscription request"
 	}
-	if message.Type != "ping" || utf8.RuneCountInString(message.RequestID) < 1 ||
-		utf8.RuneCountInString(message.RequestID) > maxRequestIDLength {
-		return "", false
+	seen := make(map[string]struct{}, len(request.AssetIDs))
+	newAssetCount := 0
+	for _, assetID := range request.AssetIDs {
+		id, err := uuid.Parse(assetID)
+		if err != nil || id == uuid.Nil || id.String() != assetID {
+			return subscribedMessage{}, "INVALID_MESSAGE", "invalid subscription request"
+		}
+		if _, ok := seen[assetID]; ok {
+			return subscribedMessage{}, "INVALID_MESSAGE", "invalid subscription request"
+		}
+		seen[assetID] = struct{}{}
+		if s.assetCounts[assetID] == 0 {
+			newAssetCount++
+		}
 	}
-	return message.RequestID, true
+	if len(s.subscriptions) >= maxSubscriptionsPerConnection {
+		return subscribedMessage{}, "RATE_LIMITED", "subscription limit exceeded"
+	}
+	if len(s.assetCounts)+newAssetCount > maxAssetsPerConnection {
+		return subscribedMessage{}, "RATE_LIMITED", "subscription limit exceeded"
+	}
+
+	id, err := uuid.NewRandom()
+	if err != nil {
+		return subscribedMessage{}, "INTERNAL_ERROR", "subscription could not be created"
+	}
+	subscriptionID := id.String()
+	if _, exists := s.subscriptions[subscriptionID]; exists {
+		return subscribedMessage{}, "INTERNAL_ERROR", "subscription could not be created"
+	}
+	s.subscriptions[subscriptionID] = append([]string(nil), request.AssetIDs...)
+	for _, assetID := range request.AssetIDs {
+		s.assetCounts[assetID]++
+	}
+	return subscribedMessage{
+		Type:           "subscribed",
+		RequestID:      request.RequestID,
+		SubscriptionID: subscriptionID,
+		AssetIDs:       append([]string(nil), request.AssetIDs...),
+		QuoteCurrency:  request.QuoteCurrency,
+	}, "", ""
+}
+
+func (s *subscriptionState) unsubscribe(request unsubscribeMessage) (unsubscribedMessage, string, string) {
+	if request.Type != "unsubscribe" || !validRequestID(request.RequestID) || !validRequestID(request.SubscriptionID) {
+		return unsubscribedMessage{}, "INVALID_MESSAGE", "invalid unsubscribe request"
+	}
+	assetIDs, ok := s.subscriptions[request.SubscriptionID]
+	if !ok {
+		return unsubscribedMessage{}, "INVALID_MESSAGE", "subscription was not found"
+	}
+	delete(s.subscriptions, request.SubscriptionID)
+	for _, assetID := range assetIDs {
+		if s.assetCounts[assetID] <= 1 {
+			delete(s.assetCounts, assetID)
+		} else {
+			s.assetCounts[assetID]--
+		}
+	}
+	return unsubscribedMessage{
+		Type:           "unsubscribed",
+		RequestID:      request.RequestID,
+		SubscriptionID: request.SubscriptionID,
+	}, "", ""
+}
+
+func writeMessage(ctx context.Context, connection *websocket.Conn, message any) error {
+	payload, err := json.Marshal(message)
+	if err != nil {
+		_ = connection.Close(websocket.StatusInternalError, "failed to encode response")
+		return err
+	}
+	writeContext, cancelWrite := context.WithTimeout(ctx, websocketWriteTimeout)
+	defer cancelWrite()
+	return connection.Write(writeContext, websocket.MessageText, payload)
 }
 
 func bearerToken(r *http.Request) (string, bool) {
