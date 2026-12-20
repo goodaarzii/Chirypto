@@ -70,4 +70,43 @@ func TestBrowserTicketStoreIsOriginBoundAndSingleUseAcrossClients(t *testing.T) 
 	if _, found, err := client.ConsumeBrowserTicket(ctx, digest, ticket.Origin); err != nil || found {
 		t.Fatalf("replay ticket = %t, %v; want no match", found, err)
 	}
+
+	concurrentSecret := strings.Repeat("y", 43)
+	concurrentDigestBytes := sha256.Sum256([]byte(concurrentSecret))
+	concurrentDigest := hex.EncodeToString(concurrentDigestBytes[:])
+	concurrentTicket := ticket
+	concurrentTicket.TicketExpiresAt = time.Now().UTC().Add(10 * time.Second)
+	if err := client.StoreBrowserTicket(ctx, concurrentDigest, concurrentTicket, 10*time.Second); err != nil {
+		t.Fatalf("store ticket for concurrent redemption: %v", err)
+	}
+
+	const attempts = 16
+	type redemptionResult struct {
+		found bool
+		err   error
+	}
+	start := make(chan struct{})
+	results := make(chan redemptionResult, attempts)
+	clients := []*Client{client, replicaClient}
+	for i := 0; i < attempts; i++ {
+		go func(redemptionClient *Client) {
+			<-start
+			_, found, err := redemptionClient.ConsumeBrowserTicket(ctx, concurrentDigest, concurrentTicket.Origin)
+			results <- redemptionResult{found: found, err: err}
+		}(clients[i%len(clients)])
+	}
+	close(start)
+	winners := 0
+	for i := 0; i < attempts; i++ {
+		result := <-results
+		if result.err != nil {
+			t.Fatalf("concurrent ticket redemption failed: %v", result.err)
+		}
+		if result.found {
+			winners++
+		}
+	}
+	if winners != 1 {
+		t.Fatalf("concurrent redemption winners = %d, want exactly one", winners)
+	}
 }
