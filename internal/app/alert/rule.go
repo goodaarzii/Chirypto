@@ -67,6 +67,7 @@ type RuleInput struct {
 
 type Repository interface {
 	List(context.Context, uuid.UUID, int32, int32) ([]Rule, int64, error)
+	FindByIdempotencyKey(context.Context, uuid.UUID, uuid.UUID, RuleInput) (Rule, bool, error)
 	Create(context.Context, uuid.UUID, uuid.UUID, RuleInput, time.Time) (Rule, error)
 	Update(context.Context, uuid.UUID, uuid.UUID, RuleInput, time.Time) (Rule, bool, error)
 	Delete(context.Context, uuid.UUID, uuid.UUID, time.Time) (bool, error)

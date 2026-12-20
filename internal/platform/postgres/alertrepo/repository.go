@@ -75,6 +75,34 @@ func (r *Repository) List(ctx context.Context, ownerID uuid.UUID, limit, offset 
 	return rules, count, nil
 }
 
+func (r *Repository) FindByIdempotencyKey(ctx context.Context, ownerID, idempotencyKey uuid.UUID, input appalert.RuleInput) (appalert.Rule, bool, error) {
+	if r == nil || r.queries == nil {
+		return appalert.Rule{}, false, errors.New("PostgreSQL alert repository is not initialized")
+	}
+	if ctx == nil || ownerID == uuid.Nil || idempotencyKey == uuid.Nil {
+		return appalert.Rule{}, false, errors.New("alert idempotency lookup is invalid")
+	}
+	row, err := r.queries.GetAlertRuleByIdempotencyKey(ctx, dbgen.GetAlertRuleByIdempotencyKeyParams{
+		OwnerID: uuidValue(ownerID), CreateIdempotencyKey: uuidValue(idempotencyKey),
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return appalert.Rule{}, false, nil
+	}
+	if err != nil {
+		return appalert.Rule{}, false, fmt.Errorf("look up owner alert idempotency key: %w", err)
+	}
+	requestHash := alertRequestHash(input)
+	if !bytes.Equal(row.CreateRequestHash, requestHash[:]) {
+		return appalert.Rule{}, false, appalert.ErrIdempotencyConflict
+	}
+	rule, err := ruleFromDB(row.ID, row.OwnerID, row.AssetID, row.RuleType, row.Threshold, row.QuoteCurrency,
+		row.CooldownSeconds, row.Revision, row.CreatedAt, row.UpdatedAt, ownerID)
+	if err != nil {
+		return appalert.Rule{}, false, fmt.Errorf("decode idempotent alert rule: %w", err)
+	}
+	return rule, true, nil
+}
+
 func (r *Repository) Create(ctx context.Context, ownerID, idempotencyKey uuid.UUID, input appalert.RuleInput, now time.Time) (result appalert.Rule, resultErr error) {
 	err := r.transact(ctx, "create alert rule", func(queries *dbgen.Queries) error {
 		if err := lockOwner(ctx, queries, ownerID); err != nil {

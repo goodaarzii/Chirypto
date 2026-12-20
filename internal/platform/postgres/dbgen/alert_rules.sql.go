@@ -146,7 +146,6 @@ SELECT id, owner_id, asset_id, rule_type, threshold::text AS threshold, quote_cu
 FROM alert_rules
 WHERE owner_id = $1
   AND create_idempotency_key = $2
-FOR UPDATE
 `
 
 type GetAlertRuleByIdempotencyKeyParams struct {

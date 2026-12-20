@@ -35,8 +35,7 @@ SELECT id, owner_id, asset_id, rule_type, threshold::text AS threshold, quote_cu
        cooldown_seconds, revision, created_at, updated_at, create_request_hash
 FROM alert_rules
 WHERE owner_id = sqlc.arg(owner_id)
-  AND create_idempotency_key = sqlc.arg(create_idempotency_key)
-FOR UPDATE;
+  AND create_idempotency_key = sqlc.arg(create_idempotency_key);
 
 -- name: CreateAlertRule :one
 INSERT INTO alert_rules (

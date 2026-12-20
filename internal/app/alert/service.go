@@ -45,6 +45,11 @@ func (s *Service) Create(ctx context.Context, ownerID, idempotencyKey uuid.UUID,
 	if err != nil {
 		return Rule{}, err
 	}
+	if existing, found, err := s.repository.FindByIdempotencyKey(ctx, ownerID, idempotencyKey, input); err != nil {
+		return Rule{}, repositoryFailure("look up alert create idempotency key", err)
+	} else if found {
+		return existing, nil
+	}
 	exists, err := s.assets.AssetExists(ctx, input.AssetID.String())
 	if err != nil {
 		return Rule{}, repositoryFailure("validate alert asset", err)

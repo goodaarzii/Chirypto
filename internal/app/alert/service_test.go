@@ -104,6 +104,27 @@ func TestCreateRequiresUUIDv4IdempotencyKey(t *testing.T) {
 	}
 }
 
+func TestCreateReturnsIdempotentRuleBeforeAssetValidation(t *testing.T) {
+	ownerID, key, assetID := uuid.New(), uuid.New(), uuid.New()
+	now := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	rule := Rule{
+		ID: uuid.New(), OwnerID: ownerID, AssetID: assetID, Type: PriceAbove, Threshold: "1",
+		QuoteCurrency: "USD", CooldownSeconds: DefaultCooldownSeconds, Revision: 1, CreatedAt: now, UpdatedAt: now,
+	}
+	assetCalls := 0
+	repository := &fakeRepository{idempotentRule: &rule}
+	service, err := NewService(repository, fakeAssetValidator{exists: true, calls: &assetCalls}, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := service.Create(context.Background(), ownerID, key, RuleInput{
+		AssetID: assetID, Type: PriceAbove, Threshold: "1",
+	})
+	if err != nil || result.ID != rule.ID || assetCalls != 0 || repository.createCalls != 0 {
+		t.Fatalf("idempotent result=%+v error=%v asset calls=%d repository creates=%d", result, err, assetCalls, repository.createCalls)
+	}
+}
+
 func TestListBoundsPagination(t *testing.T) {
 	service, err := NewService(&fakeRepository{}, fakeAssetValidator{exists: true}, time.Now)
 	if err != nil {
@@ -119,18 +140,30 @@ func TestListBoundsPagination(t *testing.T) {
 type fakeAssetValidator struct {
 	exists bool
 	err    error
+	calls  *int
 }
 
 func (f fakeAssetValidator) AssetExists(context.Context, string) (bool, error) {
+	if f.calls != nil {
+		*f.calls++
+	}
 	return f.exists, f.err
 }
 
 type fakeRepository struct {
-	createCalls int
+	createCalls    int
+	idempotentRule *Rule
 }
 
 func (f *fakeRepository) List(context.Context, uuid.UUID, int32, int32) ([]Rule, int64, error) {
 	return []Rule{}, 0, nil
+}
+
+func (f *fakeRepository) FindByIdempotencyKey(context.Context, uuid.UUID, uuid.UUID, RuleInput) (Rule, bool, error) {
+	if f.idempotentRule == nil {
+		return Rule{}, false, nil
+	}
+	return *f.idempotentRule, true, nil
 }
 
 func (f *fakeRepository) Create(_ context.Context, ownerID, _ uuid.UUID, input RuleInput, now time.Time) (Rule, error) {
