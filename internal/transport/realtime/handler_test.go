@@ -184,6 +184,56 @@ func TestBrowserTicketHandshakeNegotiatesOnlyTheWebSocketProtocol(t *testing.T) 
 	}
 }
 
+func TestBrowserTicketServiceAuthenticatesWebSocketHandshakeOnlyOnce(t *testing.T) {
+	origin := "https://app.example.test"
+	userID, sessionID := uuid.New(), uuid.New()
+	store := &testBrowserTicketStore{tickets: make(map[string]realtimeapp.BrowserTicket)}
+	ticketService, err := realtimeapp.NewBrowserTicketService(store, time.Now)
+	if err != nil {
+		t.Fatalf("create browser ticket service: %v", err)
+	}
+	ticket, _, err := ticketService.Issue(context.Background(), realtimeapp.BrowserTicketPrincipal{
+		UserID: userID, SessionID: sessionID, AccessExpires: time.Now().UTC().Add(5 * time.Minute),
+	}, origin)
+	if err != nil {
+		t.Fatalf("issue browser ticket: %v", err)
+	}
+
+	handler := NewHandlerWithBrowserTickets(context.Background(), nil, apprealtime.NewHub(), nil, nil,
+		newTestUserAssetLimiter(), ticketService, []string{origin})
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/ws"
+	dial := func() (*websocket.Conn, *http.Response, error) {
+		return websocket.Dial(context.Background(), wsURL, &websocket.DialOptions{
+			HTTPHeader:   http.Header{"Origin": []string{origin}},
+			Subprotocols: []string{"chirypto.v1", "chirypto-ticket." + ticket},
+		})
+	}
+
+	connection, _, err := dial()
+	if err != nil {
+		t.Fatalf("dial with issued browser ticket: %v", err)
+	}
+	if connection.Subprotocol() != "chirypto.v1" {
+		t.Fatalf("negotiated subprotocol = %q, want chirypto.v1", connection.Subprotocol())
+	}
+	if err := connection.Close(websocket.StatusNormalClosure, "test complete"); err != nil {
+		t.Fatalf("close browser ticket socket: %v", err)
+	}
+
+	replayedConnection, response, err := dial()
+	if err == nil {
+		if replayedConnection != nil {
+			_ = replayedConnection.Close(websocket.StatusNormalClosure, "unexpected replay")
+		}
+		t.Fatal("replayed browser ticket established a WebSocket connection")
+	}
+	if response == nil || response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("replayed handshake response = %v, error = %v; want HTTP %d", response, err, http.StatusUnauthorized)
+	}
+}
+
 func TestHandshakeUnavailableWithoutVerifier(t *testing.T) {
 	request := httptest.NewRequest(http.MethodGet, "/ws", nil)
 	response := httptest.NewRecorder()
@@ -1300,6 +1350,29 @@ type fakeBrowserTicketRedeemer struct {
 	calls      int
 	seenTicket string
 	seenOrigin string
+}
+
+type testBrowserTicketStore struct {
+	mu      sync.Mutex
+	tickets map[string]realtimeapp.BrowserTicket
+}
+
+func (s *testBrowserTicketStore) StoreBrowserTicket(_ context.Context, digest string, ticket realtimeapp.BrowserTicket, _ time.Duration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tickets[digest] = ticket
+	return nil
+}
+
+func (s *testBrowserTicketStore) ConsumeBrowserTicket(_ context.Context, digest, origin string) (realtimeapp.BrowserTicket, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ticket, found := s.tickets[digest]
+	if !found || ticket.Origin != origin {
+		return realtimeapp.BrowserTicket{}, false, nil
+	}
+	delete(s.tickets, digest)
+	return ticket, true, nil
 }
 
 func (r *fakeBrowserTicketRedeemer) Redeem(_ context.Context, ticket, origin string) (realtimeapp.BrowserTicket, bool, error) {
