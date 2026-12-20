@@ -323,6 +323,36 @@ func (q *Queries) LockWatchlistOwner(ctx context.Context, ownerID pgtype.UUID) (
 	return id, err
 }
 
+const recordWatchlistAuditEvent = `-- name: RecordWatchlistAuditEvent :exec
+INSERT INTO watchlist_audit_events (id, owner_id, watchlist_id, event_type, occurred_at)
+VALUES (
+    $1,
+    $2,
+    $3,
+    $4,
+    $5
+)
+`
+
+type RecordWatchlistAuditEventParams struct {
+	ID          pgtype.UUID        `json:"id"`
+	OwnerID     pgtype.UUID        `json:"owner_id"`
+	WatchlistID pgtype.UUID        `json:"watchlist_id"`
+	EventType   string             `json:"event_type"`
+	OccurredAt  pgtype.Timestamptz `json:"occurred_at"`
+}
+
+func (q *Queries) RecordWatchlistAuditEvent(ctx context.Context, arg RecordWatchlistAuditEventParams) error {
+	_, err := q.db.Exec(ctx, recordWatchlistAuditEvent,
+		arg.ID,
+		arg.OwnerID,
+		arg.WatchlistID,
+		arg.EventType,
+		arg.OccurredAt,
+	)
+	return err
+}
+
 const renameWatchlist = `-- name: RenameWatchlist :one
 UPDATE watchlists
 SET name = $1, updated_at = $2

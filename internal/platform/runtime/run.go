@@ -15,6 +15,7 @@ import (
 	"github.com/goodaarzii/Chirypto/internal/app/identity/password"
 	"github.com/goodaarzii/Chirypto/internal/app/marketread"
 	realtimeapp "github.com/goodaarzii/Chirypto/internal/app/realtime"
+	appwatchlist "github.com/goodaarzii/Chirypto/internal/app/watchlist"
 	"github.com/goodaarzii/Chirypto/internal/market"
 	"github.com/goodaarzii/Chirypto/internal/market/coinlore"
 	"github.com/goodaarzii/Chirypto/internal/market/ingest"
@@ -32,6 +33,7 @@ import (
 	"github.com/goodaarzii/Chirypto/internal/platform/postgres/identityrepo"
 	"github.com/goodaarzii/Chirypto/internal/platform/postgres/marketleader"
 	"github.com/goodaarzii/Chirypto/internal/platform/postgres/marketrepo"
+	"github.com/goodaarzii/Chirypto/internal/platform/postgres/watchlistrepo"
 	"github.com/goodaarzii/Chirypto/internal/platform/rediscache"
 	"github.com/goodaarzii/Chirypto/internal/platform/refreshtoken"
 	"github.com/goodaarzii/Chirypto/internal/platform/telemetry"
@@ -68,6 +70,7 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 	var realtimeMetrics *observability.Realtime
 	var realtimeMetricsHandler http.Handler
 	var identityRepository appidentity.Repository
+	var watchlistRepository *watchlistrepo.Repository
 	var marketReadService *marketread.Service
 	var marketReadCache marketread.Cache
 	var marketOutboxRepository *marketrepo.Repository
@@ -137,6 +140,10 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 			identityRepository, err = identityrepo.New(pool)
 			if err != nil {
 				return fmt.Errorf("initialize identity repository: %w", err)
+			}
+			watchlistRepository, err = watchlistrepo.New(pool)
+			if err != nil {
+				return fmt.Errorf("initialize watchlist repository: %w", err)
 			}
 		}
 		if service == config.MarketData {
@@ -236,6 +243,7 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 		closers = append(closers, marketDataClient.Close)
 		httpapi.NewMarketHandler(marketDataClient, cfg.MarketDataPublicDisplayEnabled).RegisterRoutes(router)
 		var authService httpapi.AuthService
+		var watchlistService httpapi.WatchlistService
 		if identityRepository != nil {
 			var accessTokens appidentity.AccessTokens
 			if len(cfg.AuthJWT.SigningKey) > 0 {
@@ -275,7 +283,16 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 			}
 			authService = service
 		}
-		httpapi.NewAuthHandlerWithBrowserTickets(authService, rateLimiter, browserTicketService, cfg.BrowserAllowedOrigins).RegisterRoutes(router)
+		if watchlistRepository != nil {
+			service, err := appwatchlist.NewService(watchlistRepository, time.Now)
+			if err != nil {
+				return fmt.Errorf("initialize watchlist service: %w", err)
+			}
+			watchlistService = service
+		}
+		authHandler := httpapi.NewAuthHandlerWithBrowserTickets(authService, rateLimiter, browserTicketService, cfg.BrowserAllowedOrigins)
+		authHandler.RegisterRoutes(router)
+		httpapi.NewWatchlistHandler(watchlistService, marketDataClient, rateLimiter).RegisterRoutes(router, authHandler)
 	}
 	if service == config.MarketData && cfg.Environment == config.Development {
 		httpapi.NewMarketFixturesHandler(time.Now).RegisterRoutes(router)

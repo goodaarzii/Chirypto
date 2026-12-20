@@ -13,6 +13,7 @@ var (
 	ErrInvalidInput = errors.New("invalid watchlist input")
 	ErrLimitReached = errors.New("watchlist limit reached")
 	ErrInvalidOrder = errors.New("watchlist item order is invalid")
+	ErrUnavailable  = errors.New("watchlist dependency is unavailable")
 )
 
 const (
@@ -40,7 +41,7 @@ type Repository interface {
 	ListWatchlists(context.Context, uuid.UUID) ([]Watchlist, error)
 	CreateWatchlist(context.Context, uuid.UUID, string, time.Time) (Watchlist, error)
 	RenameWatchlist(context.Context, uuid.UUID, uuid.UUID, string, time.Time) (Watchlist, bool, error)
-	DeleteWatchlist(context.Context, uuid.UUID, uuid.UUID) (bool, error)
+	DeleteWatchlist(context.Context, uuid.UUID, uuid.UUID, time.Time) (bool, error)
 	AddAsset(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, time.Time) (Item, bool, error)
 	RemoveAsset(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, time.Time) (bool, error)
 	ReorderAssets(context.Context, uuid.UUID, uuid.UUID, []uuid.UUID, time.Time) ([]Item, bool, error)

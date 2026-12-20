@@ -30,7 +30,7 @@ func (s *Service) List(ctx context.Context, ownerID uuid.UUID) ([]Watchlist, err
 	}
 	watchlists, err := s.repository.ListWatchlists(ctx, ownerID)
 	if err != nil {
-		return nil, fmt.Errorf("list watchlists: %w", err)
+		return nil, repositoryFailure("list watchlists", err)
 	}
 	return watchlists, nil
 }
@@ -45,7 +45,7 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, name string) (W
 	}
 	watchlist, err := s.repository.CreateWatchlist(ctx, ownerID, name, s.now().UTC())
 	if err != nil {
-		return Watchlist{}, fmt.Errorf("create watchlist: %w", err)
+		return Watchlist{}, repositoryFailure("create watchlist", err)
 	}
 	return watchlist, nil
 }
@@ -60,7 +60,7 @@ func (s *Service) Rename(ctx context.Context, ownerID, watchlistID uuid.UUID, na
 	}
 	watchlist, changed, err := s.repository.RenameWatchlist(ctx, ownerID, watchlistID, name, s.now().UTC())
 	if err != nil {
-		return Watchlist{}, false, fmt.Errorf("rename watchlist: %w", err)
+		return Watchlist{}, false, repositoryFailure("rename watchlist", err)
 	}
 	return watchlist, changed, nil
 }
@@ -69,9 +69,9 @@ func (s *Service) Delete(ctx context.Context, ownerID, watchlistID uuid.UUID) (b
 	if ownerID == uuid.Nil || watchlistID == uuid.Nil {
 		return false, ErrInvalidInput
 	}
-	changed, err := s.repository.DeleteWatchlist(ctx, ownerID, watchlistID)
+	changed, err := s.repository.DeleteWatchlist(ctx, ownerID, watchlistID, s.now().UTC())
 	if err != nil {
-		return false, fmt.Errorf("delete watchlist: %w", err)
+		return false, repositoryFailure("delete watchlist", err)
 	}
 	return changed, nil
 }
@@ -82,7 +82,7 @@ func (s *Service) AddAsset(ctx context.Context, ownerID, watchlistID, assetID uu
 	}
 	item, changed, err := s.repository.AddAsset(ctx, ownerID, watchlistID, assetID, s.now().UTC())
 	if err != nil {
-		return Item{}, false, fmt.Errorf("add watchlist asset: %w", err)
+		return Item{}, false, repositoryFailure("add watchlist asset", err)
 	}
 	return item, changed, nil
 }
@@ -93,7 +93,7 @@ func (s *Service) RemoveAsset(ctx context.Context, ownerID, watchlistID, assetID
 	}
 	changed, err := s.repository.RemoveAsset(ctx, ownerID, watchlistID, assetID, s.now().UTC())
 	if err != nil {
-		return false, fmt.Errorf("remove watchlist asset: %w", err)
+		return false, repositoryFailure("remove watchlist asset", err)
 	}
 	return changed, nil
 }
@@ -114,7 +114,7 @@ func (s *Service) ReorderAssets(ctx context.Context, ownerID, watchlistID uuid.U
 	}
 	items, changed, err := s.repository.ReorderAssets(ctx, ownerID, watchlistID, assetIDs, s.now().UTC())
 	if err != nil {
-		return nil, false, fmt.Errorf("reorder watchlist assets: %w", err)
+		return nil, false, repositoryFailure("reorder watchlist assets", err)
 	}
 	return items, changed, nil
 }
@@ -133,4 +133,8 @@ func normalizeName(name string) (string, error) {
 		}
 	}
 	return name, nil
+}
+
+func repositoryFailure(operation string, err error) error {
+	return fmt.Errorf("%s: %w", operation, errors.Join(ErrUnavailable, err))
 }

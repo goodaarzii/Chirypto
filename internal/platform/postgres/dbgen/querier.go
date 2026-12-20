@@ -36,6 +36,7 @@ type Querier interface {
 	LockWatchlistForOwner(ctx context.Context, arg LockWatchlistForOwnerParams) (Watchlist, error)
 	LockWatchlistOwner(ctx context.Context, ownerID pgtype.UUID) (pgtype.UUID, error)
 	RecordAuthAuditEvent(ctx context.Context, arg RecordAuthAuditEventParams) error
+	RecordWatchlistAuditEvent(ctx context.Context, arg RecordWatchlistAuditEventParams) error
 	RenameWatchlist(ctx context.Context, arg RenameWatchlistParams) (Watchlist, error)
 	ReorderWatchlistItems(ctx context.Context, arg ReorderWatchlistItemsParams) (int64, error)
 	RevokeSession(ctx context.Context, arg RevokeSessionParams) (int64, error)

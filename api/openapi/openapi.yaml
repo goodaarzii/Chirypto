@@ -3,7 +3,7 @@ info:
   title: Chirypto Public API
   version: 1.0.0
   description: >-
-    Password registration, session, profile, and initial preference endpoints for the Public API.
+    Password registration, session, profile, initial preference, and watchlist endpoints for the Public API.
     Browser-cookie sessions, display and notification preferences, email verification, password recovery,
     and MFA are not implemented. Market read responses expose USD data with provider attribution and freshness;
     production display remains disabled until provider terms have been reviewed and the owner explicitly enables it.
@@ -195,6 +195,259 @@ paths:
           description: Preflight accepted for an allowlisted Origin
         '403':
           $ref: '#/components/responses/Forbidden'
+  /me/watchlists:
+    get:
+      operationId: listMyWatchlists
+      summary: Read the current watchlist snapshot
+      description: Returns the persisted watchlist snapshot for the authenticated principal. Clients should fetch this REST snapshot after refresh or reconnect; watchlist changes are not pushed over WebSocket. The collection is bounded to 20 watchlists per user.
+      security:
+        - AccessToken: []
+      responses:
+        '200':
+          description: Current watchlist snapshot; response is not cacheable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WatchlistCollection'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    post:
+      operationId: createMyWatchlist
+      summary: Create a watchlist
+      description: Creates an owned watchlist. Names are trimmed, non-empty, and limited to 64 Unicode code points; the owner may have at most 20 watchlists.
+      security:
+        - AccessToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WatchlistNameRequest'
+      responses:
+        '201':
+          description: Created watchlist
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Watchlist'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /me/watchlists/{watchlist_id}:
+    parameters:
+      - name: watchlist_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    patch:
+      operationId: renameMyWatchlist
+      summary: Rename an owned watchlist
+      description: Only the authenticated owner's watchlist can be changed; missing and other-owner resources return the same 404 response.
+      security:
+        - AccessToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WatchlistNameRequest'
+      responses:
+        '200':
+          description: Updated watchlist
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Watchlist'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    delete:
+      operationId: deleteMyWatchlist
+      summary: Delete an owned watchlist
+      security:
+        - AccessToken: []
+      responses:
+        '204':
+          description: Watchlist deleted
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /me/watchlists/{watchlist_id}/items:
+    parameters:
+      - name: watchlist_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    post:
+      operationId: addMyWatchlistAsset
+      summary: Add a canonical asset to an owned watchlist
+      description: The asset ID must identify an existing canonical Market Data asset. Duplicate adds return the existing item with 200 and do not change its position; a watchlist may contain at most 100 unique assets.
+      security:
+        - AccessToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddWatchlistAssetRequest'
+      responses:
+        '200':
+          description: Existing item returned for a duplicate add
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WatchlistItem'
+        '201':
+          description: Asset added
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WatchlistItem'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /me/watchlists/{watchlist_id}/items/order:
+    parameters:
+      - name: watchlist_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    put:
+      operationId: reorderMyWatchlistAssets
+      summary: Reorder all assets in an owned watchlist
+      description: The request must contain each current asset ID exactly once; positions are assigned contiguously from zero in the submitted order.
+      security:
+        - AccessToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReorderWatchlistAssetsRequest'
+      responses:
+        '200':
+          description: Items in their persisted order
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WatchlistItems'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /me/watchlists/{watchlist_id}/items/{asset_id}:
+    parameters:
+      - name: watchlist_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: asset_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    delete:
+      operationId: removeMyWatchlistAsset
+      summary: Remove an asset from an owned watchlist
+      description: Removing an absent item is an idempotent no-op; missing and other-owner watchlists return the same 404 response.
+      security:
+        - AccessToken: []
+      responses:
+        '204':
+          description: Asset removed or already absent
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /users/{user_id}/profile:
     get:
       operationId: getUserProfile
@@ -862,6 +1115,95 @@ components:
           format: date-time
         current:
           type: boolean
+    WatchlistNameRequest:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Trimmed by the API; control characters and names that are blank after trimming are rejected.
+    AddWatchlistAssetRequest:
+      type: object
+      additionalProperties: false
+      required: [asset_id]
+      properties:
+        asset_id:
+          type: string
+          format: uuid
+          description: Stable canonical Market Data asset ID, not a symbol.
+    ReorderWatchlistAssetsRequest:
+      type: object
+      additionalProperties: false
+      required: [asset_ids]
+      properties:
+        asset_ids:
+          type: array
+          maxItems: 100
+          uniqueItems: true
+          items:
+            type: string
+            format: uuid
+    WatchlistCollection:
+      type: object
+      additionalProperties: false
+      required: [watchlists]
+      properties:
+        watchlists:
+          type: array
+          maxItems: 20
+          items:
+            $ref: '#/components/schemas/Watchlist'
+    Watchlist:
+      type: object
+      additionalProperties: false
+      required: [id, name, items, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        items:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/WatchlistItem'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    WatchlistItems:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/WatchlistItem'
+    WatchlistItem:
+      type: object
+      additionalProperties: false
+      required: [asset_id, position, added_at]
+      properties:
+        asset_id:
+          type: string
+          format: uuid
+        position:
+          type: integer
+          minimum: 0
+          maximum: 99
+        added_at:
+          type: string
+          format: date-time
     MarketOverview:
       type: object
       additionalProperties: false
@@ -1164,7 +1506,7 @@ components:
           schema:
             $ref: '#/components/schemas/ErrorEnvelope'
     Conflict:
-      description: Registration conflicts with an existing account
+      description: The request conflicts with an existing account or a watchlist limit
       content:
         application/json:
           schema:
@@ -1200,7 +1542,7 @@ components:
           schema:
             $ref: '#/components/schemas/ErrorEnvelope'
     ServiceUnavailable:
-      description: Authentication dependency is unavailable
+      description: A required API, database, or Market Data dependency is unavailable
       content:
         application/json:
           schema:

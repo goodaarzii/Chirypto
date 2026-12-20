@@ -19,6 +19,15 @@ type Repository struct {
 	pool *pgxpool.Pool
 }
 
+const (
+	auditWatchlistCreated        = "watchlist_created"
+	auditWatchlistRenamed        = "watchlist_renamed"
+	auditWatchlistDeleted        = "watchlist_deleted"
+	auditWatchlistAssetAdded     = "watchlist_asset_added"
+	auditWatchlistAssetRemoved   = "watchlist_asset_removed"
+	auditWatchlistItemsReordered = "watchlist_items_reordered"
+)
+
 var _ watchlist.Repository = (*Repository)(nil)
 
 func New(pool *pgxpool.Pool) (*Repository, error) {
@@ -115,7 +124,10 @@ func (r *Repository) CreateWatchlist(ctx context.Context, ownerID uuid.UUID, nam
 			return fmt.Errorf("insert watchlist: %w", err)
 		}
 		result, err = watchlistFromDB(row)
-		return err
+		if err != nil {
+			return err
+		}
+		return recordAuditEvent(ctx, queries, ownerID, id, auditWatchlistCreated, now)
 	})
 	if err != nil {
 		return watchlist.Watchlist{}, err
@@ -160,6 +172,9 @@ func (r *Repository) RenameWatchlist(ctx context.Context, ownerID, watchlistID u
 		if err != nil {
 			return err
 		}
+		if err := recordAuditEvent(ctx, queries, ownerID, watchlistID, auditWatchlistRenamed, now); err != nil {
+			return err
+		}
 		changed = true
 		return nil
 	})
@@ -169,7 +184,7 @@ func (r *Repository) RenameWatchlist(ctx context.Context, ownerID, watchlistID u
 	return result, changed, nil
 }
 
-func (r *Repository) DeleteWatchlist(ctx context.Context, ownerID, watchlistID uuid.UUID) (changed bool, resultErr error) {
+func (r *Repository) DeleteWatchlist(ctx context.Context, ownerID, watchlistID uuid.UUID, now time.Time) (changed bool, resultErr error) {
 	err := r.transact(ctx, "delete watchlist", func(queries *dbgen.Queries) error {
 		if err := lockOwner(ctx, queries, ownerID); err != nil {
 			return err
@@ -186,6 +201,9 @@ func (r *Repository) DeleteWatchlist(ctx context.Context, ownerID, watchlistID u
 		}
 		if count != 1 {
 			return watchlist.ErrNotFound
+		}
+		if err := recordAuditEvent(ctx, queries, ownerID, watchlistID, auditWatchlistDeleted, now); err != nil {
+			return err
 		}
 		changed = true
 		return nil
@@ -235,6 +253,9 @@ func (r *Repository) AddAsset(ctx context.Context, ownerID, watchlistID, assetID
 		if err := touchWatchlist(ctx, queries, ownerID, watchlistID, now); err != nil {
 			return err
 		}
+		if err := recordAuditEvent(ctx, queries, ownerID, watchlistID, auditWatchlistAssetAdded, now); err != nil {
+			return err
+		}
 		changed = true
 		return nil
 	})
@@ -266,6 +287,9 @@ func (r *Repository) RemoveAsset(ctx context.Context, ownerID, watchlistID, asse
 			return fmt.Errorf("compact watchlist positions: %w", err)
 		}
 		if err := touchWatchlist(ctx, queries, ownerID, watchlistID, now); err != nil {
+			return err
+		}
+		if err := recordAuditEvent(ctx, queries, ownerID, watchlistID, auditWatchlistAssetRemoved, now); err != nil {
 			return err
 		}
 		changed = true
@@ -326,6 +350,9 @@ func (r *Repository) ReorderAssets(ctx context.Context, ownerID, watchlistID uui
 			return watchlist.ErrInvalidOrder
 		}
 		if err := touchWatchlist(ctx, queries, ownerID, watchlistID, now); err != nil {
+			return err
+		}
+		if err := recordAuditEvent(ctx, queries, ownerID, watchlistID, auditWatchlistItemsReordered, now); err != nil {
 			return err
 		}
 		return nil
@@ -444,6 +471,23 @@ func touchWatchlist(ctx context.Context, queries *dbgen.Queries, ownerID, watchl
 		OwnerID:     uuidValue(ownerID),
 	}); err != nil {
 		return fmt.Errorf("update watchlist timestamp: %w", err)
+	}
+	return nil
+}
+
+func recordAuditEvent(ctx context.Context, queries *dbgen.Queries, ownerID, watchlistID uuid.UUID, eventType string, occurredAt time.Time) error {
+	eventID, err := uuid.NewRandom()
+	if err != nil {
+		return fmt.Errorf("generate watchlist audit event ID: %w", err)
+	}
+	if err := queries.RecordWatchlistAuditEvent(ctx, dbgen.RecordWatchlistAuditEventParams{
+		ID:          uuidValue(eventID),
+		OwnerID:     uuidValue(ownerID),
+		WatchlistID: uuidValue(watchlistID),
+		EventType:   eventType,
+		OccurredAt:  timestampValue(occurredAt),
+	}); err != nil {
+		return fmt.Errorf("insert watchlist audit event: %w", err)
 	}
 	return nil
 }

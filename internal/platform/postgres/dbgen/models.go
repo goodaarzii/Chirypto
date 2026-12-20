@@ -59,6 +59,14 @@ type Watchlist struct {
 	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
 }
 
+type WatchlistAuditEvent struct {
+	ID          pgtype.UUID        `json:"id"`
+	OwnerID     pgtype.UUID        `json:"owner_id"`
+	WatchlistID pgtype.UUID        `json:"watchlist_id"`
+	EventType   string             `json:"event_type"`
+	OccurredAt  pgtype.Timestamptz `json:"occurred_at"`
+}
+
 type WatchlistItem struct {
 	WatchlistID pgtype.UUID        `json:"watchlist_id"`
 	AssetID     pgtype.UUID        `json:"asset_id"`

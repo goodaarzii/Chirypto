@@ -31,7 +31,7 @@ func TestWatchlistRepositoryEnforcesOwnershipLimitsAndOrdering(t *testing.T) {
 		t.Fatalf("ping integration database: %v", err)
 	}
 	var schemaReady bool
-	if err := pool.QueryRow(ctx, `SELECT to_regclass('users') IS NOT NULL AND to_regclass('watchlists') IS NOT NULL AND to_regclass('watchlist_items') IS NOT NULL`).Scan(&schemaReady); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('users') IS NOT NULL AND to_regclass('watchlists') IS NOT NULL AND to_regclass('watchlist_items') IS NOT NULL AND to_regclass('watchlist_audit_events') IS NOT NULL`).Scan(&schemaReady); err != nil {
 		t.Fatalf("check watchlist schema: %v", err)
 	}
 	if !schemaReady {
@@ -97,8 +97,14 @@ func TestWatchlistRepositoryEnforcesOwnershipLimitsAndOrdering(t *testing.T) {
 	if _, _, err := repository.RenameWatchlist(ctx, otherOwnerID, listID, "forbidden", time.Now().UTC()); !errors.Is(err, watchlist.ErrNotFound) {
 		t.Fatalf("cross-owner rename error=%v, want ErrNotFound", err)
 	}
-	if _, err := repository.DeleteWatchlist(ctx, otherOwnerID, listID); !errors.Is(err, watchlist.ErrNotFound) {
+	if _, err := repository.DeleteWatchlist(ctx, otherOwnerID, listID, time.Now().UTC()); !errors.Is(err, watchlist.ErrNotFound) {
 		t.Fatalf("cross-owner delete error=%v, want ErrNotFound", err)
+	}
+	if _, changed, err := repository.RenameWatchlist(ctx, ownerID, listID, "Renamed", time.Now().UTC()); err != nil || !changed {
+		t.Fatalf("rename watchlist changed=%t error=%v", changed, err)
+	}
+	if _, changed, err := repository.RenameWatchlist(ctx, ownerID, listID, "Renamed", time.Now().UTC()); err != nil || changed {
+		t.Fatalf("unchanged rename changed=%t error=%v; want no-op", changed, err)
 	}
 
 	const addAttempts = watchlist.MaximumAssetsPerWatchlist + 5
@@ -192,8 +198,41 @@ func TestWatchlistRepositoryEnforcesOwnershipLimitsAndOrdering(t *testing.T) {
 			t.Fatalf("compacted item at index %d has position %d", position, item.Position)
 		}
 	}
-	if deleted, err := repository.DeleteWatchlist(ctx, ownerID, listID); err != nil || !deleted {
+	if deleted, err := repository.DeleteWatchlist(ctx, ownerID, listID, time.Now().UTC()); err != nil || !deleted {
 		t.Fatalf("delete watchlist changed=%t error=%v", deleted, err)
+	}
+	auditRows, err := pool.Query(ctx, `SELECT event_type, count(*) FROM watchlist_audit_events WHERE owner_id = $1 GROUP BY event_type`, ownerID)
+	if err != nil {
+		t.Fatalf("query watchlist audit events: %v", err)
+	}
+	defer auditRows.Close()
+	auditCounts := make(map[string]int64)
+	for auditRows.Next() {
+		var eventType string
+		var count int64
+		if err := auditRows.Scan(&eventType, &count); err != nil {
+			t.Fatalf("scan watchlist audit event counts: %v", err)
+		}
+		auditCounts[eventType] = count
+	}
+	if err := auditRows.Err(); err != nil {
+		t.Fatalf("read watchlist audit event counts: %v", err)
+	}
+	wantAuditCounts := map[string]int64{
+		"watchlist_created":         watchlist.MaximumWatchlistsPerUser,
+		"watchlist_renamed":         1,
+		"watchlist_deleted":         1,
+		"watchlist_asset_added":     watchlist.MaximumAssetsPerWatchlist,
+		"watchlist_asset_removed":   1,
+		"watchlist_items_reordered": 1,
+	}
+	if len(auditCounts) != len(wantAuditCounts) {
+		t.Fatalf("watchlist audit counts=%v, want event types %v", auditCounts, wantAuditCounts)
+	}
+	for eventType, count := range wantAuditCounts {
+		if auditCounts[eventType] != count {
+			t.Errorf("watchlist audit count for %s=%d, want %d", eventType, auditCounts[eventType], count)
+		}
 	}
 }
 

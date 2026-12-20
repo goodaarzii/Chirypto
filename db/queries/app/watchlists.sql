@@ -113,3 +113,13 @@ UPDATE watchlists
 SET updated_at = sqlc.arg(updated_at)
 WHERE id = sqlc.arg(watchlist_id)
   AND owner_id = sqlc.arg(owner_id);
+
+-- name: RecordWatchlistAuditEvent :exec
+INSERT INTO watchlist_audit_events (id, owner_id, watchlist_id, event_type, occurred_at)
+VALUES (
+    sqlc.arg(id),
+    sqlc.arg(owner_id),
+    sqlc.arg(watchlist_id),
+    sqlc.arg(event_type),
+    sqlc.arg(occurred_at)
+);

@@ -87,6 +87,18 @@ func TestLimitErrorsArePreserved(t *testing.T) {
 	}
 }
 
+func TestRepositoryFailuresAreMarkedUnavailable(t *testing.T) {
+	cause := errors.New("database connection failed")
+	repository := &repositoryStub{listErr: cause}
+	service, err := NewService(repository, time.Now)
+	if err != nil {
+		t.Fatalf("create service: %v", err)
+	}
+	if _, err := service.List(context.Background(), uuid.New()); !errors.Is(err, ErrUnavailable) || !errors.Is(err, cause) {
+		t.Fatalf("repository failure = %v, want unavailable and original cause", err)
+	}
+}
+
 func TestReorderRejectsDuplicateAndInvalidAssetIDs(t *testing.T) {
 	service, err := NewService(&repositoryStub{}, time.Now)
 	if err != nil {
@@ -105,6 +117,7 @@ func TestReorderRejectsDuplicateAndInvalidAssetIDs(t *testing.T) {
 }
 
 type repositoryStub struct {
+	listErr     error
 	createdName string
 	createdAt   time.Time
 	createErr   error
@@ -114,6 +127,9 @@ type repositoryStub struct {
 }
 
 func (r *repositoryStub) ListWatchlists(context.Context, uuid.UUID) ([]Watchlist, error) {
+	if r.listErr != nil {
+		return nil, r.listErr
+	}
 	return []Watchlist{}, nil
 }
 
@@ -130,7 +146,7 @@ func (r *repositoryStub) RenameWatchlist(_ context.Context, ownerID, watchlistID
 	return Watchlist{ID: watchlistID, OwnerID: ownerID, Name: name, UpdatedAt: now}, true, nil
 }
 
-func (*repositoryStub) DeleteWatchlist(context.Context, uuid.UUID, uuid.UUID) (bool, error) {
+func (*repositoryStub) DeleteWatchlist(context.Context, uuid.UUID, uuid.UUID, time.Time) (bool, error) {
 	return true, nil
 }
 
