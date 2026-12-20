@@ -369,7 +369,7 @@ Deliver normal quote updates without pretending to provide tick-level trading fe
 6. Add heartbeat, idle timeout and write deadlines.
 7. Add bounded outbound queues and slow-client disconnect.
 8. Consume quote events from NATS using per-gateway broadcast semantics.
-9. Add reconnect/re-authentication policy.
+9. Add reconnect/re-authentication policy (documented in [the WebSocket protocol](websocket-protocol.md)).
 10. Add client snapshot recovery requirements.
 11. Add WebSocket metrics and trace correlation.
 12. Add integration tests for duplicate events, slow client and gateway restart.
