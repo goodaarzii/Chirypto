@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -367,6 +368,7 @@ func TestRevokeUserSessionOnlyRevokesOwnedSession(t *testing.T) {
 }
 
 type fakeRepository struct {
+	mu                     sync.Mutex
 	users                  map[string]User
 	refreshByHash          map[string]*fakeRefreshRecord
 	sessions               map[uuid.UUID]bool
@@ -407,6 +409,8 @@ func newFakeRepository() *fakeRepository {
 }
 
 func (r *fakeRepository) Register(_ context.Context, user NewUser, session SessionRecord) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	key := strings.ToLower(user.Email)
 	if _, exists := r.users[key]; exists {
 		return ErrEmailTaken
@@ -589,18 +593,24 @@ func (h *blockingHasher) Verify(value []byte, encoded string) bool {
 }
 
 type fakeAccessTokens struct {
+	mu     sync.Mutex
 	issued map[string]AccessClaims
 	next   int
 }
 
 func (f *fakeAccessTokens) Issue(userID, sessionID uuid.UUID, issuedAt time.Time) (string, time.Time, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.next++
 	token := fmt.Sprintf("access-token-%d", f.next)
-	f.issued[token] = AccessClaims{UserID: userID, SessionID: sessionID}
-	return token, issuedAt.Add(AccessTokenLifetime), nil
+	expiresAt := issuedAt.Add(AccessTokenLifetime)
+	f.issued[token] = AccessClaims{UserID: userID, SessionID: sessionID, ExpiresAt: expiresAt}
+	return token, expiresAt, nil
 }
 
 func (f *fakeAccessTokens) Verify(token string, _ time.Time) (AccessClaims, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	claims, ok := f.issued[token]
 	if !ok {
 		return AccessClaims{}, ErrInvalidToken
