@@ -35,8 +35,8 @@ func TestIssueAndVerifyAccessToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("verify access token: %v", err)
 	}
-	if claims.UserID != userID || claims.SessionID != sessionID {
-		t.Fatalf("claims = %+v, want user %s and session %s", claims, userID, sessionID)
+	if claims.UserID != userID || claims.SessionID != sessionID || !claims.ExpiresAt.Equal(expiresAt) {
+		t.Fatalf("claims = %+v, want user %s, session %s, expiry %s", claims, userID, sessionID, expiresAt)
 	}
 	if _, err := manager.Verify(token, expiresAt.Add(time.Second)); err == nil {
 		t.Fatal("Verify accepted an expired token")

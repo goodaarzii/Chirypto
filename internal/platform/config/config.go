@@ -48,6 +48,7 @@ type Config struct {
 	MarketDataPollInterval         time.Duration
 	AuthJWT                        JWTKeyConfig
 	RealtimeJWTVerificationKeys    map[string]ed25519.PublicKey
+	BrowserAllowedOrigins          []string
 	RefreshTokenKeys               RefreshTokenKeyConfig
 }
 
@@ -150,6 +151,10 @@ func loadFor(lookupEnv func(string) (string, bool), service Service) (Config, er
 		}
 	}
 	if service == API || service == Realtime {
+		cfg.BrowserAllowedOrigins, err = loadBrowserAllowedOrigins(lookupEnv, cfg.Environment)
+		if err != nil {
+			return Config{}, err
+		}
 		grpcAddress, err := marketDataGRPCTarget(lookupEnv, cfg.Environment)
 		if err != nil {
 			return Config{}, err
@@ -204,6 +209,70 @@ func loadFor(lookupEnv func(string) (string, bool), service Service) (Config, er
 		}
 	}
 	return cfg, nil
+}
+
+func loadBrowserAllowedOrigins(lookupEnv func(string) (string, bool), environment Environment) ([]string, error) {
+	const envName = "CHIRYPTO_BROWSER_ALLOWED_ORIGINS"
+	rawOrigins, exists := lookupEnv(envName)
+	if !exists || strings.TrimSpace(rawOrigins) == "" {
+		return nil, nil
+	}
+	parts := strings.Split(rawOrigins, ",")
+	if len(parts) > 32 {
+		return nil, errors.New(envName + " must contain at most 32 origins")
+	}
+	origins := make([]string, 0, len(parts))
+	seen := make(map[string]struct{}, len(parts))
+	for _, part := range parts {
+		origin := strings.TrimSpace(part)
+		if !validBrowserOrigin(origin, environment) {
+			return nil, errors.New(envName + " contains an invalid origin")
+		}
+		if _, exists := seen[origin]; exists {
+			return nil, errors.New(envName + " contains a duplicate origin")
+		}
+		seen[origin] = struct{}{}
+		origins = append(origins, origin)
+	}
+	return origins, nil
+}
+
+func validBrowserOrigin(origin string, environment Environment) bool {
+	if origin == "" || len(origin) > 512 || strings.Contains(origin, "*") {
+		return false
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Opaque != "" || parsed.User != nil || parsed.Host == "" || parsed.Path != "" ||
+		parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || parsed.RawFragment != "" {
+		return false
+	}
+	if parsed.Scheme != "https" && parsed.Scheme != "http" {
+		return false
+	}
+	if parsed.Host != strings.ToLower(parsed.Host) || parsed.Hostname() == "" {
+		return false
+	}
+	port := parsed.Port()
+	if port != "" {
+		portNumber, err := strconv.Atoi(port)
+		if err != nil || portNumber < 1 || portNumber > 65535 {
+			return false
+		}
+	}
+	if port == "443" && parsed.Scheme == "https" || port == "80" && parsed.Scheme == "http" {
+		return false
+	}
+	if parsed.Scheme == "http" {
+		if environment == Production {
+			return false
+		}
+		host := parsed.Hostname()
+		ip := net.ParseIP(host)
+		if !strings.EqualFold(host, "localhost") && (ip == nil || !ip.IsLoopback()) {
+			return false
+		}
+	}
+	return parsed.String() == origin
 }
 
 func loadRefreshTokenKeyConfig(lookupEnv func(string) (string, bool), environment Environment) (RefreshTokenKeyConfig, error) {

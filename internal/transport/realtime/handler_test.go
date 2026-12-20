@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/trace"
 
+	realtimeapp "github.com/goodaarzii/Chirypto/internal/app/realtime"
 	"github.com/goodaarzii/Chirypto/internal/platform/authjwt"
 	"github.com/goodaarzii/Chirypto/internal/platform/httpmiddleware"
 	"github.com/goodaarzii/Chirypto/internal/platform/observability"
@@ -92,6 +93,94 @@ func TestHandshakeRejectsQueryCredentialsAndOrigin(t *testing.T) {
 				t.Fatal("rejected handshake included an upgrade response")
 			}
 		})
+	}
+}
+
+func TestBrowserTicketHandshakeRejectsInvalidOriginsAndCredentials(t *testing.T) {
+	origin := "https://app.example.test"
+	ticket := strings.Repeat("a", 43)
+	redeemer := &fakeBrowserTicketRedeemer{
+		ticket: ticket,
+		origin: origin,
+		value: realtimeapp.BrowserTicket{
+			UserID: uuid.New(), SessionID: uuid.New(), Origin: origin,
+			TicketExpiresAt: time.Now().UTC().Add(30 * time.Second), AccessExpires: time.Now().UTC().Add(5 * time.Minute),
+		},
+		found: true,
+	}
+	verifier, _ := newTestVerifier(t)
+	tests := []struct {
+		name       string
+		origin     string
+		protocols  []string
+		redeemer   BrowserTicketRedeemer
+		wantStatus int
+	}{
+		{name: "unlisted origin", origin: "https://attacker.example.test", protocols: []string{"chirypto.v1", "chirypto-ticket." + ticket}, redeemer: redeemer, wantStatus: http.StatusForbidden},
+		{name: "missing ticket protocol", origin: origin, protocols: []string{"chirypto.v1"}, redeemer: redeemer, wantStatus: http.StatusUnauthorized},
+		{name: "wrong ticket protocol", origin: origin, protocols: []string{"chirypto.v1", "chirypto-ticket." + ticket}, redeemer: &fakeBrowserTicketRedeemer{origin: origin}, wantStatus: http.StatusUnauthorized},
+		{name: "Redis unavailable", origin: origin, protocols: []string{"chirypto.v1", "chirypto-ticket." + ticket}, redeemer: &fakeBrowserTicketRedeemer{err: errors.New("private Redis error")}, wantStatus: http.StatusServiceUnavailable},
+		{name: "bearer and ticket mixed", origin: origin, protocols: []string{"chirypto.v1", "chirypto-ticket." + ticket}, redeemer: redeemer, wantStatus: http.StatusUnauthorized},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodGet, "/ws", nil)
+			request.Header.Set("Origin", tt.origin)
+			for _, protocol := range tt.protocols {
+				request.Header.Add("Sec-WebSocket-Protocol", protocol)
+			}
+			if tt.name == "bearer and ticket mixed" {
+				request.Header.Set("Authorization", "Bearer ignored")
+			}
+			caseHandler := NewHandlerWithBrowserTickets(context.Background(), verifier, apprealtime.NewHub(), nil, nil,
+				newTestUserAssetLimiter(), tt.redeemer, []string{origin})
+			response := httptest.NewRecorder()
+			caseHandler.ServeHTTP(response, request)
+			if response.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d: %s", response.Code, tt.wantStatus, response.Body.String())
+			}
+			if response.Header().Get("Upgrade") != "" {
+				t.Fatal("rejected browser handshake attempted an upgrade")
+			}
+		})
+	}
+}
+
+func TestBrowserTicketHandshakeNegotiatesOnlyTheWebSocketProtocol(t *testing.T) {
+	origin := "https://app.example.test"
+	ticket := strings.Repeat("b", 43)
+	userID, sessionID := uuid.New(), uuid.New()
+	redeemer := &fakeBrowserTicketRedeemer{
+		ticket: ticket,
+		origin: origin,
+		value: realtimeapp.BrowserTicket{
+			UserID: userID, SessionID: sessionID, Origin: origin,
+			TicketExpiresAt: time.Now().UTC().Add(30 * time.Second), AccessExpires: time.Now().UTC().Add(5 * time.Minute),
+		},
+		found: true,
+	}
+	handler := NewHandlerWithBrowserTickets(context.Background(), nil, apprealtime.NewHub(), nil, nil,
+		newTestUserAssetLimiter(), redeemer, []string{origin})
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/ws"
+	header := http.Header{"Origin": []string{origin}}
+	connection, _, err := websocket.Dial(context.Background(), wsURL, &websocket.DialOptions{
+		HTTPHeader:   header,
+		Subprotocols: []string{"chirypto.v1", "chirypto-ticket." + ticket},
+	})
+	if err != nil {
+		t.Fatalf("dial browser ticket WebSocket: %v", err)
+	}
+	if connection.Subprotocol() != "chirypto.v1" {
+		t.Fatalf("negotiated subprotocol = %q, want chirypto.v1", connection.Subprotocol())
+	}
+	calls, seenTicket, seenOrigin := redeemer.details()
+	if calls != 1 || seenTicket != ticket || seenOrigin != origin {
+		t.Fatalf("redeemer calls=%d ticket=%q origin=%q", calls, seenTicket, seenOrigin)
+	}
+	if err := connection.Close(websocket.StatusNormalClosure, "test complete"); err != nil {
+		t.Fatalf("close browser ticket socket: %v", err)
 	}
 }
 
@@ -1199,6 +1288,39 @@ func (m *blockingQuoteMetrics) RecordQuoteDelivery(outcome string) {
 type testAssetLookup struct {
 	existing map[string]bool
 	err      error
+}
+
+type fakeBrowserTicketRedeemer struct {
+	mu         sync.Mutex
+	ticket     string
+	origin     string
+	value      realtimeapp.BrowserTicket
+	found      bool
+	err        error
+	calls      int
+	seenTicket string
+	seenOrigin string
+}
+
+func (r *fakeBrowserTicketRedeemer) Redeem(_ context.Context, ticket, origin string) (realtimeapp.BrowserTicket, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls++
+	r.seenTicket = ticket
+	r.seenOrigin = origin
+	if r.err != nil {
+		return realtimeapp.BrowserTicket{}, false, r.err
+	}
+	if ticket != r.ticket || origin != r.origin {
+		return realtimeapp.BrowserTicket{}, false, nil
+	}
+	return r.value, r.found, nil
+}
+
+func (r *fakeBrowserTicketRedeemer) details() (int, string, string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls, r.seenTicket, r.seenOrigin
 }
 
 type testUserAssetLimiter struct {

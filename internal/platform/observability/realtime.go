@@ -103,7 +103,7 @@ func (m *Realtime) RecordQuoteDelivery(outcome string) {
 
 func boundedRealtimeHandshakeOutcome(value string) string {
 	switch value {
-	case "accepted", "query_rejected", "origin_rejected", "unauthorized", "unavailable", "upgrade_failed", "rate_limited", "rate_limit_unavailable":
+	case "accepted", "query_rejected", "origin_rejected", "unauthorized", "unavailable", "upgrade_failed", "rate_limited", "rate_limit_unavailable", "ticket_unavailable":
 		return value
 	default:
 		return "unknown"

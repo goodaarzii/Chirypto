@@ -134,6 +134,67 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /me/realtime/ticket:
+    post:
+      operationId: issueRealtimeWebSocketTicket
+      summary: Issue a one-time browser WebSocket ticket
+      description: Requires an active bearer-authenticated session and one exact allowlisted Origin. The ticket is single-use, expires within 30 seconds, and never outlives the access JWT. Browser clients pass it only in the Sec-WebSocket-Protocol handshake header.
+      security:
+        - AccessToken: []
+      parameters:
+        - name: Origin
+          in: header
+          required: true
+          schema:
+            type: string
+            format: uri
+      responses:
+        '200':
+          description: A short-lived WebSocket ticket; response is not cacheable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RealtimeWebSocketTicket'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    options:
+      operationId: preflightRealtimeWebSocketTicket
+      summary: Preflight the browser WebSocket-ticket request
+      security: []
+      parameters:
+        - name: Origin
+          in: header
+          required: true
+          schema:
+            type: string
+            format: uri
+        - name: Access-Control-Request-Method
+          in: header
+          required: true
+          schema:
+            type: string
+            const: POST
+        - name: Access-Control-Request-Headers
+          in: header
+          required: false
+          description: If present, may contain only Authorization.
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Preflight accepted for an allowlisted Origin
+        '403':
+          $ref: '#/components/responses/Forbidden'
   /users/{user_id}/profile:
     get:
       operationId: getUserProfile
@@ -664,6 +725,21 @@ components:
           maxLength: 43
           pattern: '^[A-Za-z0-9_-]{43}$'
           writeOnly: true
+    RealtimeWebSocketTicket:
+      type: object
+      additionalProperties: false
+      required: [ticket, expires_at]
+      properties:
+        ticket:
+          type: string
+          minLength: 43
+          maxLength: 43
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          description: Opaque 256-bit one-time value; do not log or place in a URL.
+        expires_at:
+          type: string
+          format: date-time
+          description: Expiry is at most 30 seconds after issuance and never later than the access JWT expiry.
     TokenResponse:
       type: object
       additionalProperties: false
@@ -1077,6 +1153,12 @@ components:
             $ref: '#/components/schemas/ErrorEnvelope'
     Unauthenticated:
       description: Authentication failed
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    Forbidden:
+      description: Origin is not allowed for this browser operation
       content:
         application/json:
           schema:

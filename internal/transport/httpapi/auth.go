@@ -17,7 +17,9 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/goodaarzii/Chirypto/internal/app/identity"
+	apprealtime "github.com/goodaarzii/Chirypto/internal/app/realtime"
 	"github.com/goodaarzii/Chirypto/internal/platform/apierror"
+	"github.com/goodaarzii/Chirypto/internal/platform/httpmiddleware"
 )
 
 const maximumRequestBody = 8 * 1024
@@ -39,9 +41,15 @@ type RateLimiter interface {
 	Allow(context.Context, string, int64, time.Duration) (bool, error)
 }
 
+type BrowserTicketIssuer interface {
+	Issue(context.Context, apprealtime.BrowserTicketPrincipal, string) (string, time.Time, error)
+}
+
 type AuthHandler struct {
-	service AuthService
-	limiter RateLimiter
+	service               AuthService
+	limiter               RateLimiter
+	ticketIssuer          BrowserTicketIssuer
+	allowedBrowserOrigins []string
 }
 
 type credentialsRequest struct {
@@ -93,10 +101,24 @@ type sessionPageResponse struct {
 	HasMore  bool              `json:"has_more"`
 }
 
+type browserTicketResponse struct {
+	Ticket    string    `json:"ticket"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
 type principalContextKey struct{}
 
 func NewAuthHandler(service AuthService, limiter RateLimiter) *AuthHandler {
 	return &AuthHandler{service: service, limiter: limiter}
+}
+
+func NewAuthHandlerWithBrowserTickets(service AuthService, limiter RateLimiter, ticketIssuer BrowserTicketIssuer, allowedOrigins []string) *AuthHandler {
+	return &AuthHandler{
+		service:               service,
+		limiter:               limiter,
+		ticketIssuer:          ticketIssuer,
+		allowedBrowserOrigins: append([]string(nil), allowedOrigins...),
+	}
 }
 
 func (h *AuthHandler) RegisterRoutes(mux *http.ServeMux) {
@@ -105,6 +127,87 @@ func (h *AuthHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/auth/refresh", h.refresh)
 	mux.HandleFunc("/api/v1/auth/logout", h.logout)
 	mux.Handle("/api/v1/users/", h.RequireAuthentication(http.HandlerFunc(h.userResource)))
+	mux.Handle("/api/v1/me/realtime/ticket", h.browserTicketOriginGate(h.RequireAuthentication(http.HandlerFunc(h.issueRealtimeTicket))))
+}
+
+func (h *AuthHandler) issueRealtimeTicket(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeFault(w, r, apierror.MethodNotAllowed, nil)
+		return
+	}
+	principal, ok := PrincipalFromContext(r.Context())
+	if !ok {
+		writeBearerFault(w, r, apierror.Unauthenticated, identity.ErrInvalidToken)
+		return
+	}
+	if h.ticketIssuer == nil {
+		writeFault(w, r, apierror.ServiceUnavailable, identity.ErrUnavailable)
+		return
+	}
+	if !h.allow(w, r, "realtime-ticket-user", principal.UserID.String(), 20, time.Minute) {
+		return
+	}
+	origin, ok := httpmiddleware.AllowedOrigin(r.Header.Values("Origin"), h.allowedBrowserOrigins)
+	if !ok {
+		writeFault(w, r, apierror.Forbidden, nil)
+		return
+	}
+	ticket, expiresAt, err := h.ticketIssuer.Issue(r.Context(), apprealtime.BrowserTicketPrincipal{
+		UserID: principal.UserID, SessionID: principal.SessionID, AccessExpires: principal.ExpiresAt,
+	}, origin)
+	if err != nil {
+		switch {
+		case errors.Is(err, apprealtime.ErrInvalidBrowserTicket), errors.Is(err, identity.ErrInvalidToken):
+			writeBearerFault(w, r, apierror.Unauthenticated, err)
+		case errors.Is(err, apprealtime.ErrBrowserTicketUnavailable), errors.Is(err, identity.ErrUnavailable):
+			writeFault(w, r, apierror.ServiceUnavailable, err)
+		default:
+			writeFault(w, r, apierror.InternalError, err)
+		}
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(browserTicketResponse{Ticket: ticket, ExpiresAt: expiresAt.UTC()}); err != nil {
+		return
+	}
+}
+
+func (h *AuthHandler) browserTicketOriginGate(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin, ok := httpmiddleware.AllowedOrigin(r.Header.Values("Origin"), h.allowedBrowserOrigins)
+		if !ok {
+			writeFault(w, r, apierror.Forbidden, nil)
+			return
+		}
+		w.Header().Add("Vary", "Origin")
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Access-Control-Allow-Methods", http.MethodPost)
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization")
+		w.Header().Set("Access-Control-Max-Age", "300")
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method == http.MethodOptions {
+			if r.Header.Get("Access-Control-Request-Method") != http.MethodPost || !validBrowserTicketPreflightHeaders(r.Header.Get("Access-Control-Request-Headers")) {
+				writeFault(w, r, apierror.Forbidden, nil)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func validBrowserTicketPreflightHeaders(raw string) bool {
+	if raw == "" {
+		return true
+	}
+	for _, header := range strings.Split(raw, ",") {
+		if !strings.EqualFold(strings.TrimSpace(header), "authorization") {
+			return false
+		}
+	}
+	return true
 }
 
 func (h *AuthHandler) register(w http.ResponseWriter, r *http.Request) {

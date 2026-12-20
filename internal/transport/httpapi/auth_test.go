@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/goodaarzii/Chirypto/internal/app/identity"
+	apprealtime "github.com/goodaarzii/Chirypto/internal/app/realtime"
 )
 
 func TestRegisterReturnsNoStoreBearerTokenResponse(t *testing.T) {
@@ -34,6 +35,168 @@ func TestRegisterReturnsNoStoreBearerTokenResponse(t *testing.T) {
 	}
 	if service.registerCalls != 1 {
 		t.Fatalf("register calls = %d, want 1", service.registerCalls)
+	}
+}
+
+func TestRealtimeTicketRequiresActiveBearerAndReturnsNoStoreTicket(t *testing.T) {
+	userID, sessionID := uuid.New(), uuid.New()
+	claims := identity.AccessClaims{UserID: userID, SessionID: sessionID, ExpiresAt: time.Now().UTC().Add(10 * time.Minute)}
+	service := &fakeAuthService{claims: claims}
+	limiter := &fakeRateLimiter{allowed: true}
+	ticketExpiry := time.Now().UTC().Add(20 * time.Second)
+	issuer := &fakeBrowserTicketIssuer{ticket: "short-lived-secret", expiresAt: ticketExpiry}
+	mux := newBrowserTicketTestMux(service, limiter, issuer, []string{"https://app.example.test"})
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/me/realtime/ticket", nil)
+	request.Header.Set("Authorization", "Bearer access-token")
+	request.Header.Set("Origin", "https://app.example.test")
+	response := httptest.NewRecorder()
+	mux.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d: %s", response.Code, http.StatusOK, response.Body.String())
+	}
+	if response.Header().Get("Cache-Control") != "no-store" || response.Header().Get("Access-Control-Allow-Origin") != "https://app.example.test" {
+		t.Fatalf("ticket response headers = %v", response.Header())
+	}
+	var body browserTicketResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode ticket response: %v", err)
+	}
+	if body.Ticket != issuer.ticket || !body.ExpiresAt.Equal(ticketExpiry) {
+		t.Fatalf("ticket response = %+v, want ticket %q expiring at %s", body, issuer.ticket, ticketExpiry)
+	}
+	wantClaims := apprealtime.BrowserTicketPrincipal{UserID: userID, SessionID: sessionID, AccessExpires: claims.ExpiresAt}
+	if issuer.calls != 1 || issuer.claims != wantClaims || issuer.origin != "https://app.example.test" {
+		t.Fatalf("issuer calls=%d claims=%+v origin=%q", issuer.calls, issuer.claims, issuer.origin)
+	}
+	if service.validatedToken != "access-token" || len(limiter.keys) != 1 {
+		t.Fatalf("validated token=%q limiter keys=%v", service.validatedToken, limiter.keys)
+	}
+}
+
+func TestRealtimeTicketOriginGateHandlesPreflightAndRejectsUntrustedRequests(t *testing.T) {
+	issuer := &fakeBrowserTicketIssuer{ticket: "ticket", expiresAt: time.Now().UTC().Add(time.Second)}
+	mux := newBrowserTicketTestMux(&fakeAuthService{}, &fakeRateLimiter{allowed: true}, issuer, []string{"https://app.example.test"})
+
+	preflight := httptest.NewRequest(http.MethodOptions, "/api/v1/me/realtime/ticket", nil)
+	preflight.Header.Set("Origin", "https://app.example.test")
+	preflight.Header.Set("Access-Control-Request-Method", http.MethodPost)
+	preflight.Header.Set("Access-Control-Request-Headers", "Authorization")
+	response := httptest.NewRecorder()
+	mux.ServeHTTP(response, preflight)
+	if response.Code != http.StatusNoContent || response.Header().Get("Access-Control-Allow-Origin") != "https://app.example.test" {
+		t.Fatalf("preflight status=%d headers=%v body=%s", response.Code, response.Header(), response.Body.String())
+	}
+	if issuer.calls != 0 {
+		t.Fatalf("preflight issued %d tickets", issuer.calls)
+	}
+
+	for _, tt := range []struct {
+		name    string
+		origin  string
+		headers http.Header
+	}{
+		{name: "missing origin"},
+		{name: "unlisted origin", origin: "https://attacker.example.test"},
+		{name: "unapproved preflight header", origin: "https://app.example.test", headers: http.Header{
+			"Access-Control-Request-Method":  []string{http.MethodPost},
+			"Access-Control-Request-Headers": []string{"Authorization, X-Anything"},
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			method := http.MethodPost
+			if tt.headers != nil {
+				method = http.MethodOptions
+			}
+			request := httptest.NewRequest(method, "/api/v1/me/realtime/ticket", nil)
+			if tt.origin != "" {
+				request.Header.Set("Origin", tt.origin)
+			}
+			for name, values := range tt.headers {
+				for _, value := range values {
+					request.Header.Add(name, value)
+				}
+			}
+			response := httptest.NewRecorder()
+			mux.ServeHTTP(response, request)
+			if response.Code != http.StatusForbidden {
+				t.Fatalf("status = %d, want %d: %s", response.Code, http.StatusForbidden, response.Body.String())
+			}
+		})
+	}
+}
+
+func TestRealtimeTicketFailsClosedWhenIssuerOrSessionIsUnavailable(t *testing.T) {
+	origin := "https://app.example.test"
+	for _, tt := range []struct {
+		name         string
+		service      *fakeAuthService
+		issuer       *fakeBrowserTicketIssuer
+		wantStatus   int
+		wantIssuance int
+	}{
+		{
+			name:       "inactive session",
+			service:    &fakeAuthService{claims: identity.AccessClaims{UserID: uuid.New(), SessionID: uuid.New()}, validateErr: identity.ErrInvalidToken},
+			issuer:     &fakeBrowserTicketIssuer{},
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:         "redis unavailable",
+			service:      &fakeAuthService{claims: identity.AccessClaims{UserID: uuid.New(), SessionID: uuid.New(), ExpiresAt: time.Now().Add(time.Minute)}},
+			issuer:       &fakeBrowserTicketIssuer{err: apprealtime.ErrBrowserTicketUnavailable},
+			wantStatus:   http.StatusServiceUnavailable,
+			wantIssuance: 1,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			mux := newBrowserTicketTestMux(tt.service, &fakeRateLimiter{allowed: true}, tt.issuer, []string{origin})
+			request := httptest.NewRequest(http.MethodPost, "/api/v1/me/realtime/ticket", nil)
+			request.Header.Set("Authorization", "Bearer access-token")
+			request.Header.Set("Origin", origin)
+			response := httptest.NewRecorder()
+			mux.ServeHTTP(response, request)
+			if response.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d: %s", response.Code, tt.wantStatus, response.Body.String())
+			}
+			if tt.name == "redis unavailable" && strings.Contains(response.Body.String(), "Redis") {
+				t.Fatalf("service response exposed dependency details: %s", response.Body.String())
+			}
+			if tt.issuer.calls != tt.wantIssuance {
+				t.Fatalf("issuer calls = %d, want %d", tt.issuer.calls, tt.wantIssuance)
+			}
+		})
+	}
+}
+
+func TestRealtimeTicketRateLimitStopsIssuance(t *testing.T) {
+	origin := "https://app.example.test"
+	for _, tt := range []struct {
+		name       string
+		limiter    *fakeRateLimiter
+		wantStatus int
+	}{
+		{name: "limit exceeded", limiter: &fakeRateLimiter{allowed: false}, wantStatus: http.StatusTooManyRequests},
+		{name: "limiter unavailable", limiter: &fakeRateLimiter{err: identity.ErrUnavailable}, wantStatus: http.StatusServiceUnavailable},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			service := &fakeAuthService{claims: identity.AccessClaims{UserID: uuid.New(), SessionID: uuid.New(), ExpiresAt: time.Now().Add(time.Minute)}}
+			issuer := &fakeBrowserTicketIssuer{ticket: "unused", expiresAt: time.Now().Add(time.Second)}
+			mux := newBrowserTicketTestMux(service, tt.limiter, issuer, []string{origin})
+			request := httptest.NewRequest(http.MethodPost, "/api/v1/me/realtime/ticket", nil)
+			request.Header.Set("Authorization", "Bearer access-token")
+			request.Header.Set("Origin", origin)
+			response := httptest.NewRecorder()
+			mux.ServeHTTP(response, request)
+			if response.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d: %s", response.Code, tt.wantStatus, response.Body.String())
+			}
+			if issuer.calls != 0 {
+				t.Fatalf("ticket issuer calls = %d, want 0", issuer.calls)
+			}
+			if len(tt.limiter.keys) != 1 || !strings.Contains(tt.limiter.keys[0], "realtime-ticket-user") {
+				t.Fatalf("ticket rate-limit keys = %v", tt.limiter.keys)
+			}
+		})
 	}
 }
 
@@ -542,6 +705,22 @@ type fakeRateLimiter struct {
 	keys    []string
 }
 
+type fakeBrowserTicketIssuer struct {
+	ticket    string
+	expiresAt time.Time
+	claims    apprealtime.BrowserTicketPrincipal
+	origin    string
+	calls     int
+	err       error
+}
+
+func (i *fakeBrowserTicketIssuer) Issue(_ context.Context, claims apprealtime.BrowserTicketPrincipal, origin string) (string, time.Time, error) {
+	i.calls++
+	i.claims = claims
+	i.origin = origin
+	return i.ticket, i.expiresAt, i.err
+}
+
 func (l *fakeRateLimiter) Allow(_ context.Context, key string, _ int64, _ time.Duration) (bool, error) {
 	l.keys = append(l.keys, key)
 	return l.allowed, l.err
@@ -567,6 +746,12 @@ func serveAuthRequest(t *testing.T, service AuthService, limiter RateLimiter, me
 func newTestMux(service AuthService, limiter RateLimiter) http.Handler {
 	mux := http.NewServeMux()
 	NewAuthHandler(service, limiter).RegisterRoutes(mux)
+	return mux
+}
+
+func newBrowserTicketTestMux(service AuthService, limiter RateLimiter, issuer BrowserTicketIssuer, allowedOrigins []string) http.Handler {
+	mux := http.NewServeMux()
+	NewAuthHandlerWithBrowserTickets(service, limiter, issuer, allowedOrigins).RegisterRoutes(mux)
 	return mux
 }
 

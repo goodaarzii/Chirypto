@@ -362,7 +362,7 @@ Deliver normal quote updates without pretending to provide tick-level trading fe
 
 ### Tasks
 1. Build WSS server and handshake authentication.
-2. Origin allowlist for browser clients.
+2. Origin allowlist and one-time browser-ticket handoff (implemented; see [ADR 0025](decisions/0025-realtime-browser-ticket-authentication.md)).
 3. Subscription and unsubscribe protocol.
 4. Validate canonical asset IDs and quote currencies.
 5. Enforce max subscriptions per connection/user (implemented: 100 active asset entries per user across replicas; see [ADR 0022](decisions/0022-realtime-per-user-subscription-budget.md)).

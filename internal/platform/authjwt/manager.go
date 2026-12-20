@@ -106,7 +106,7 @@ func (m *Manager) Verify(raw string, now time.Time) (identity.AccessClaims, erro
 	if err != nil {
 		return identity.AccessClaims{}, err
 	}
-	return identity.AccessClaims{UserID: verified.UserID, SessionID: verified.SessionID}, nil
+	return identity.AccessClaims{UserID: verified.UserID, SessionID: verified.SessionID, ExpiresAt: verified.ExpiresAt}, nil
 }
 
 func (v *Verifier) Verify(raw string, now time.Time) (VerifiedClaims, error) {

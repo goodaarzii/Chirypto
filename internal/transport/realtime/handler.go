@@ -14,6 +14,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
 
+	realtimeapp "github.com/goodaarzii/Chirypto/internal/app/realtime"
 	"github.com/goodaarzii/Chirypto/internal/platform/authjwt"
 	"github.com/goodaarzii/Chirypto/internal/platform/httpmiddleware"
 	apprealtime "github.com/goodaarzii/Chirypto/internal/realtime"
@@ -145,6 +146,10 @@ type UserAssetLimiter interface {
 	ReleaseConnection(context.Context, uuid.UUID, uuid.UUID) error
 }
 
+type BrowserTicketRedeemer interface {
+	Redeem(context.Context, string, string) (realtimeapp.BrowserTicket, bool, error)
+}
+
 type MetricsObserver interface {
 	RecordHandshake(string)
 	ConnectionOpened()
@@ -173,6 +178,13 @@ func NewHandlerWithHubAndAssetLookupAndMetricsAndUserAssetLimiter(ctx context.Co
 	return newHandlerWithDependencies(ctx, verifier, hub, assetLookup, websocketHeartbeatInterval, websocketHeartbeatTimeout, metrics, userAssetLimiter)
 }
 
+func NewHandlerWithBrowserTickets(ctx context.Context, verifier *authjwt.Verifier, hub *apprealtime.Hub, assetLookup AssetLookup, metrics MetricsObserver, userAssetLimiter UserAssetLimiter, ticketRedeemer BrowserTicketRedeemer, allowedOrigins []string) http.Handler {
+	return newHandlerWithBrowserTicketPolicy(
+		ctx, verifier, hub, assetLookup, websocketHeartbeatInterval, websocketHeartbeatTimeout,
+		metrics, userAssetLimiter, ticketRedeemer, allowedOrigins, inboundMessageRatePerSecond, inboundMessageBurst,
+	)
+}
+
 func newHandlerWithHeartbeatPolicy(ctx context.Context, verifier *authjwt.Verifier, hub *apprealtime.Hub, assetLookup AssetLookup, heartbeatInterval, heartbeatTimeout time.Duration) http.Handler {
 	return newHandlerWithMetricsAndHeartbeatPolicy(ctx, verifier, hub, assetLookup, heartbeatInterval, heartbeatTimeout, nil)
 }
@@ -189,10 +201,17 @@ func newHandlerWithDependencies(ctx context.Context, verifier *authjwt.Verifier,
 }
 
 func newHandlerWithMessageRatePolicy(ctx context.Context, verifier *authjwt.Verifier, hub *apprealtime.Hub, assetLookup AssetLookup, heartbeatInterval, heartbeatTimeout time.Duration, metrics MetricsObserver, userAssetLimiter UserAssetLimiter, messageRatePerSecond, messageBurst int) http.Handler {
+	return newHandlerWithBrowserTicketPolicy(
+		ctx, verifier, hub, assetLookup, heartbeatInterval, heartbeatTimeout, metrics, userAssetLimiter,
+		nil, nil, messageRatePerSecond, messageBurst,
+	)
+}
+
+func newHandlerWithBrowserTicketPolicy(ctx context.Context, verifier *authjwt.Verifier, hub *apprealtime.Hub, assetLookup AssetLookup, heartbeatInterval, heartbeatTimeout time.Duration, metrics MetricsObserver, userAssetLimiter UserAssetLimiter, ticketRedeemer BrowserTicketRedeemer, allowedOrigins []string, messageRatePerSecond, messageBurst int) http.Handler {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if verifier == nil || hub == nil {
+	if hub == nil {
 		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			if metrics != nil {
 				metrics.RecordHandshake("unavailable")
@@ -209,23 +228,84 @@ func newHandlerWithMessageRatePolicy(ctx context.Context, verifier *authjwt.Veri
 			http.Error(w, "query parameters are not supported", http.StatusBadRequest)
 			return
 		}
-		if len(r.Header.Values("Origin")) > 0 {
-			if metrics != nil {
-				metrics.RecordHandshake("origin_rejected")
+		var verified authjwt.VerifiedClaims
+		originValues := r.Header.Values("Origin")
+		if len(originValues) > 0 {
+			origin, allowed := httpmiddleware.AllowedOrigin(originValues, allowedOrigins)
+			if !allowed {
+				if metrics != nil {
+					metrics.RecordHandshake("origin_rejected")
+				}
+				http.Error(w, "origin is not allowed", http.StatusForbidden)
+				return
 			}
-			http.Error(w, "origin is not allowed", http.StatusForbidden)
-			return
-		}
-		rawToken, ok := bearerToken(r)
-		if !ok {
-			if metrics != nil {
-				metrics.RecordHandshake("unauthorized")
+			rawTicket, validTicketProtocol := browserTicketFromSubprotocol(r.Header.Values("Sec-WebSocket-Protocol"))
+			if len(r.Header.Values("Authorization")) > 0 || !validTicketProtocol {
+				if metrics != nil {
+					metrics.RecordHandshake("unauthorized")
+				}
+				writeUnauthorized(w)
+				return
 			}
-			writeUnauthorized(w)
-			return
+			if ticketRedeemer == nil {
+				if metrics != nil {
+					metrics.RecordHandshake("ticket_unavailable")
+				}
+				http.Error(w, "realtime service is temporarily unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			ticketContext, cancelTicket := context.WithTimeout(r.Context(), handshakeRateLimitTimeout)
+			ticket, found, ticketErr := ticketRedeemer.Redeem(ticketContext, rawTicket, origin)
+			cancelTicket()
+			if ticketErr != nil {
+				if metrics != nil {
+					metrics.RecordHandshake("ticket_unavailable")
+				}
+				http.Error(w, "realtime service is temporarily unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			if !found || ticket.UserID == uuid.Nil || ticket.SessionID == uuid.Nil || !ticket.AccessExpires.After(time.Now().UTC()) {
+				if metrics != nil {
+					metrics.RecordHandshake("unauthorized")
+				}
+				writeUnauthorized(w)
+				return
+			}
+			verified = authjwt.VerifiedClaims{UserID: ticket.UserID, SessionID: ticket.SessionID, ExpiresAt: ticket.AccessExpires}
+		} else {
+			if hasBrowserTicketSubprotocol(r.Header.Values("Sec-WebSocket-Protocol")) {
+				if metrics != nil {
+					metrics.RecordHandshake("unauthorized")
+				}
+				writeUnauthorized(w)
+				return
+			}
+			if verifier == nil {
+				if metrics != nil {
+					metrics.RecordHandshake("unavailable")
+				}
+				http.Error(w, "realtime service is not configured", http.StatusServiceUnavailable)
+				return
+			}
+			rawToken, ok := bearerToken(r)
+			if !ok {
+				if metrics != nil {
+					metrics.RecordHandshake("unauthorized")
+				}
+				writeUnauthorized(w)
+				return
+			}
+			var err error
+			verified, err = verifier.Verify(rawToken, time.Now().UTC())
+			if err != nil {
+				if metrics != nil {
+					metrics.RecordHandshake("unauthorized")
+				}
+				writeUnauthorized(w)
+				return
+			}
 		}
-		verified, err := verifier.Verify(rawToken, time.Now().UTC())
-		if err != nil || !verified.ExpiresAt.After(time.Now().UTC()) {
+		if !verified.ExpiresAt.After(time.Now().UTC()) {
 			if metrics != nil {
 				metrics.RecordHandshake("unauthorized")
 			}
@@ -260,7 +340,10 @@ func newHandlerWithMessageRatePolicy(ctx context.Context, verifier *authjwt.Veri
 			return
 		}
 
-		connection, err := websocket.Accept(w, r, nil)
+		connection, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+			OriginPatterns: allowedOrigins,
+			Subprotocols:   []string{"chirypto.v1"},
+		})
 		if err != nil {
 			if metrics != nil {
 				metrics.RecordHandshake("upgrade_failed")
@@ -727,6 +810,49 @@ func bearerToken(r *http.Request) (string, bool) {
 		return "", false
 	}
 	return parts[1], true
+}
+
+func browserTicketFromSubprotocol(values []string) (string, bool) {
+	if len(values) == 0 || len(values) > 2 {
+		return "", false
+	}
+	var ticket string
+	protocolSeen := false
+	ticketSeen := false
+	totalLength := 0
+	for _, headerValue := range values {
+		totalLength += len(headerValue)
+		if totalLength > 1024 {
+			return "", false
+		}
+		for _, raw := range strings.Split(headerValue, ",") {
+			value := strings.TrimSpace(raw)
+			switch {
+			case value == "chirypto.v1" && !protocolSeen:
+				protocolSeen = true
+			case strings.HasPrefix(value, "chirypto-ticket.") && !ticketSeen:
+				ticket = strings.TrimPrefix(value, "chirypto-ticket.")
+				ticketSeen = true
+			default:
+				return "", false
+			}
+		}
+	}
+	if !protocolSeen || !ticketSeen || len(ticket) != 43 {
+		return "", false
+	}
+	return ticket, true
+}
+
+func hasBrowserTicketSubprotocol(values []string) bool {
+	for _, value := range values {
+		for _, raw := range strings.Split(value, ",") {
+			if strings.HasPrefix(strings.TrimSpace(raw), "chirypto-ticket.") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func writeUnauthorized(w http.ResponseWriter) {

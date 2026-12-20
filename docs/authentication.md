@@ -10,6 +10,7 @@ The current backend slice provides:
 | `POST` | `/api/v1/auth/login` | Verify credentials and create a session |
 | `POST` | `/api/v1/auth/refresh` | Rotate or recover the matching idempotent refresh result |
 | `POST` | `/api/v1/auth/logout` | Revoke the session family identified by the bearer access token |
+| `POST` | `/api/v1/me/realtime/ticket` | Issue a short-lived, single-use browser WebSocket ticket |
 | `GET` | `/api/v1/users/{user_id}/profile` | Read the authenticated user's account profile |
 | `GET` | `/api/v1/users/{user_id}/preferences` | Read the authenticated user's preferences |
 | `PUT` | `/api/v1/users/{user_id}/preferences` | Update the default quote currency preference |
@@ -25,6 +26,12 @@ Before a frontend builds account/profile, preference, or session flows against t
 Administrative operations on other users are a separate future capability: use a clearly administrative route boundary and explicit server-side role/permission checks, with audit coverage. Do not add admin endpoints or roles without a concrete requirement, and never rely on a user ID in the request as proof of authorization.
 
 Registration and login return a short-lived access JWT and an opaque refresh token in a `Cache-Control: no-store` JSON response. Logout requires `Authorization: Bearer <access-token>`. Refresh requires a JSON `refresh_token` and an `Idempotency-Key` header containing a client-generated UUID v4. A client must persist and reuse the same idempotency key when retrying that refresh attempt.
+
+### Browser WebSocket ticket handoff
+
+`POST /api/v1/me/realtime/ticket` requires an active bearer-authenticated session and exactly one `Origin` from `CHIRYPTO_BROWSER_ALLOWED_ORIGINS`. The endpoint applies a shared 20-per-user-per-minute limit and returns a no-store, 256-bit random ticket; Redis stores only its SHA-256 digest, with a maximum 30-second lifetime. The ticket is single-use and bound to the authenticated user/session, exact Origin, and access JWT expiry. API and Realtime must use the same comma-separated allowlist; empty configuration disables this flow. Production entries must be exact HTTPS origins; no wildcard or path is accepted.
+
+The browser presents the ticket as `chirypto-ticket.<ticket>` alongside `chirypto.v1` in the WebSocket `Sec-WebSocket-Protocol` header. The gateway consumes it atomically, enforces the same Origin, and returns only `chirypto.v1`. Never put tickets in URLs or logs; redact `Sec-WebSocket-Protocol` at any proxy that records request headers. This handoff is not cookie login/refresh: the browser needs an access JWT held only in memory and must not persist the refresh token from the current JSON login response. Full browser session cookies remain a separate client-authentication milestone.
 
 Profile reads require a valid bearer access token and an active PostgreSQL session. The requested `user_id` must match the user in the token; the application service rejects mismatched owner IDs before persistence, and the repository query also constrains both IDs. Missing and cross-user profiles return the same `404`. The response is `Cache-Control: no-store`. This is a read-only account profile (ID, email, creation time); email remains unverified.
 

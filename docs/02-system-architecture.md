@@ -62,7 +62,7 @@ Ingress exposes only the intended HTTPS and WSS entry points. PostgreSQL, Redis 
 
 ### 3.1 Public API
 
-**Owns:** users, credentials, sessions, profile/preferences, watchlists, alert rule definitions, device registrations, and API idempotency records.
+**Owns:** users, credentials, sessions, profile/preferences, watchlists, alert rule definitions, device registrations, API idempotency records, and short-lived browser WebSocket tickets.
 
 **Responsibilities:** versioned REST API (`/api/v1`); authentication and authorization; request validation and pagination; watchlist and alert management; market read aggregation through internal Market Data gRPC; cache-friendly response shaping; transactional outbox for events such as alert rule changes; API rate limits and request budgets.
 
@@ -78,9 +78,9 @@ The query and collector roles may be separate Kubernetes Deployments built from 
 
 ### 3.3 Realtime Gateway
 
-**Owns:** no durable business database. Connection state is process-local; shared per-user handshake-rate counters and subscription reservations use Redis.
+**Owns:** no durable business database. Connection state is process-local; one-time browser tickets, shared per-user handshake-rate counters, and subscription reservations use Redis.
 
-**Responsibilities:** WSS handshake and authentication; shared per-user limit of 20 authenticated handshake attempts per minute; canonical asset validation through the internal Market Data query API; per-connection limits and a shared 100 active-asset-entry budget per authenticated user; quote update fan-out; heartbeat, idle timeout, write deadline and slow-client handling; bounded outbound buffers; connection metrics; graceful shutdown and reconnect semantics.
+**Responsibilities:** WSS handshake and authentication; single-use browser-ticket redemption bound to an exact Origin; shared per-user limit of 20 authenticated handshake attempts per minute; canonical asset validation through the internal Market Data query API; per-connection limits and a shared 100 active-asset-entry budget per authenticated user; quote update fan-out; heartbeat, idle timeout, write deadline and slow-client handling; bounded outbound buffers; connection metrics; graceful shutdown and reconnect semantics.
 
 Realtime is a delivery layer, not a source of truth. If a client misses an event, it fetches the latest snapshot through REST.
 
@@ -98,9 +98,10 @@ The API owns authoritative alert configuration. The worker maintains an event-dr
 |---|---|---|---|
 | Mobile/web | Public API | HTTPS REST | User data and market read façade |
 | Mobile/web | Realtime Gateway | WSS | Normal quote updates |
+| Public API | Redis | Authenticated internal connection | Auth rate limits and hashed, short-lived WebSocket ticket issuance |
 | Public API | Market Data | Internal gRPC | Market overview, asset quote, candles |
 | Realtime Gateway | Market Data | Internal gRPC | Canonical asset validation for subscriptions |
-| Realtime Gateway | Redis | Authenticated internal connection | Atomic per-user handshake-attempt limit and active asset-subscription budget |
+| Realtime Gateway | Redis | Authenticated internal connection | Atomic ticket redemption, per-user handshake-attempt limit and active asset-subscription budget |
 | Public API | NATS JetStream | Event publish via outbox relay | Alert rule lifecycle |
 | Market Data | NATS JetStream | Event publish via outbox relay | Normalized market observations |
 | Realtime Gateway | NATS | Independent consumer per gateway replica | Broadcast market updates |
@@ -154,7 +155,7 @@ No service reads another service's tables. Use an API or an event-fed projection
 |---|---|
 | Provider slow/unavailable | Circuit breaker, backoff, last-known quote with stale state |
 | Market DB unavailable | Market query degraded; ingestion stops safely; readiness fails |
-| Redis unavailable | Bypass cache where safe with DB protection; API rate-limited actions fail closed; Realtime rejects authenticated handshakes and new asset reservations, continues existing delivery and local unsubscribe, and expires stale reservations at JWT expiry plus one minute |
+| Redis unavailable | Bypass cache where safe with DB protection; API rate-limited actions and browser ticket issuance fail closed; Realtime rejects ticket redemption, authenticated handshakes, and new asset reservations, while existing delivery and local unsubscribe continue |
 | NATS unavailable | Outbox rows remain pending; durable events publish after recovery |
 | Alert Worker unavailable | Events remain in stream; lag increases and is observable |
 | Realtime Gateway pod restarts | Clients reconnect, authenticate, fetch snapshot, resubscribe |

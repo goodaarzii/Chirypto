@@ -17,6 +17,7 @@ Use OWASP API Security Top 10 as a review baseline, not a claim of certification
 
 - User password hashes and session records.
 - Access/refresh credentials.
+- Short-lived WebSocket tickets and their Origin/session binding.
 - Provider API keys.
 - Notification device tokens and push-provider credentials.
 - User preferences, watchlists and alert definitions.
@@ -59,7 +60,7 @@ Trust boundaries:
 - Never log credential values.
 
 ### Browser
-Use Secure, HttpOnly, SameSite cookies for browser refresh credentials; never persist long-lived bearer tokens in `localStorage`. Add CSRF controls and strict Origin checking for state-changing requests. The proposed browser contract and its current implementation boundary are documented in [ADR 0005](decisions/0005-client-credential-storage.md) and [authentication.md](authentication.md).
+Use Secure, HttpOnly, SameSite cookies for browser refresh credentials; never persist long-lived bearer tokens in `localStorage`. Add CSRF controls and strict Origin checking for state-changing requests. The Realtime Gateway separately supports one-time WebSocket tickets issued after active-session validation and bound to a strict exact Origin allowlist; this does not implement browser login/refresh cookies. See [ADR 0005](decisions/0005-client-credential-storage.md), [ADR 0025](decisions/0025-realtime-browser-ticket-authentication.md), and [authentication.md](authentication.md).
 
 ### Mobile
 Use Android Keystore-backed secure storage and iOS Keychain through an approved platform library. Do not place refresh tokens in ordinary preferences, logs, backups or analytics events. The proposed native-client behavior is recorded in [ADR 0005](decisions/0005-client-credential-storage.md); no mobile integration exists yet.
@@ -123,7 +124,7 @@ The initial product does not fetch arbitrary user-supplied URLs. Keep it that wa
 - API cannot write Market Data tables.
 - Market Data cannot read user credentials.
 - Alert Worker accesses only its owned database and broker subjects required for evaluation.
-- Redis uses authentication/ACLs and private networking; Realtime uses it for the per-user handshake rate limit and bounded, expiring subscription reservations, and fails closed when Redis cannot enforce either control.
+- Redis uses authentication/ACLs and private networking; Realtime uses it for single-use browser-ticket redemption, the per-user handshake rate limit, and bounded, expiring subscription reservations, and fails closed when Redis cannot enforce a control.
 - NATS has authentication, authorization, TLS and subject-level permissions.
 - NATS clients do not use administrator credentials.
 - PostgreSQL, Redis and NATS are not public internet services.
@@ -147,7 +148,7 @@ The initial product does not fetch arbitrary user-supplied URLs. Keep it that wa
 
 ## 11. Logging, audit and privacy
 
-- Never log passwords, access tokens, refresh tokens, API keys, HMAC secrets or push tokens.
+- Never log passwords, access tokens, refresh tokens, WebSocket tickets, API keys, HMAC secrets or push tokens. Redact `Sec-WebSocket-Protocol` wherever request headers are logged because it can carry a one-time ticket.
 - Use structured logs with correlation IDs and service identity.
 - Audit changes to credentials, sessions, watchlists, alert rules, administrative settings and provider configuration. Authentication audit events must exclude raw credentials and unnecessary personal data; the initial auth audit records only event type, internal user/session IDs where available, and UTC time.
 - Redact or minimize personal data.
@@ -156,7 +157,7 @@ The initial product does not fetch arbitrary user-supplied URLs. Keep it that wa
 
 ## 12. Security test cases
 
-Required negative cases include: missing/expired/invalid token; refresh-token replay; access to another user's resource; role escalation by changing request payload; request body too large; malformed JSON/invalid decimal/extreme time range; rate-limit bypass attempts; WebSocket per-user handshake and subscription budget bypass across connections/replicas; Redis outage during handshake or reservation; WebSocket Origin not allowed; too many subscriptions or oversized WebSocket messages; provider redirect to private IP; database account lacks another service's table permissions; NATS identity cannot publish/subscribe outside allowed subjects; container runs as non-root and cannot write to root filesystem; pod cannot reach disallowed namespace/service.
+Required negative cases include: missing/expired/invalid token; refresh-token replay; access to another user's resource; role escalation by changing request payload; request body too large; malformed JSON/invalid decimal/extreme time range; rate-limit bypass attempts; WebSocket per-user handshake and subscription budget bypass across connections/replicas; Redis outage during handshake, ticket redemption, or reservation; ticket replay and Origin mismatch; WebSocket Origin not allowed; too many subscriptions or oversized WebSocket messages; provider redirect to private IP; database account lacks another service's table permissions; NATS identity cannot publish/subscribe outside allowed subjects; container runs as non-root and cannot write to root filesystem; pod cannot reach disallowed namespace/service.
 
 ## 13. Security review cadence
 

@@ -448,6 +448,48 @@ func TestRealtimeLoadsOnlyPublicJWTVerificationKeys(t *testing.T) {
 	}
 }
 
+func TestBrowserAllowedOriginsRequireCanonicalExplicitOrigins(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		env     Environment
+		want    []string
+		wantErr bool
+	}{
+		{name: "https origins", raw: "https://app.example.test,https://admin.example.test:8443", env: Production, want: []string{"https://app.example.test", "https://admin.example.test:8443"}},
+		{name: "development loopback", raw: "http://localhost:3000,http://127.0.0.1:4173", env: Development, want: []string{"http://localhost:3000", "http://127.0.0.1:4173"}},
+		{name: "production cleartext", raw: "http://app.example.test", env: Production, wantErr: true},
+		{name: "wildcard", raw: "https://*.example.test", env: Production, wantErr: true},
+		{name: "path", raw: "https://app.example.test/path", env: Production, wantErr: true},
+		{name: "invalid port", raw: "https://app.example.test:not-a-port", env: Production, wantErr: true},
+		{name: "oversized origin", raw: "https://" + strings.Repeat("a", 513) + ".test", env: Production, wantErr: true},
+		{name: "default port", raw: "https://app.example.test:443", env: Production, wantErr: true},
+		{name: "duplicate", raw: "https://app.example.test,https://app.example.test", env: Production, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			origins, err := loadBrowserAllowedOrigins(lookup(map[string]string{"CHIRYPTO_BROWSER_ALLOWED_ORIGINS": tt.raw}), tt.env)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("loadBrowserAllowedOrigins succeeded, want validation error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("loadBrowserAllowedOrigins: %v", err)
+			}
+			if len(origins) != len(tt.want) {
+				t.Fatalf("origins = %v, want %v", origins, tt.want)
+			}
+			for index := range tt.want {
+				if origins[index] != tt.want[index] {
+					t.Errorf("origin[%d] = %q, want %q", index, origins[index], tt.want[index])
+				}
+			}
+		})
+	}
+}
+
 func TestRealtimeLoadsDedicatedMarketDataGRPCClientCredentials(t *testing.T) {
 	values := testRealtimeGRPCClientTLSConfiguration()
 	values["CHIRYPTO_MARKETDATA_GRPC_TARGET"] = "marketdata.internal:9090"

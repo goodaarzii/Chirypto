@@ -14,6 +14,7 @@ import (
 	appidentity "github.com/goodaarzii/Chirypto/internal/app/identity"
 	"github.com/goodaarzii/Chirypto/internal/app/identity/password"
 	"github.com/goodaarzii/Chirypto/internal/app/marketread"
+	realtimeapp "github.com/goodaarzii/Chirypto/internal/app/realtime"
 	"github.com/goodaarzii/Chirypto/internal/market"
 	"github.com/goodaarzii/Chirypto/internal/market/coinlore"
 	"github.com/goodaarzii/Chirypto/internal/market/ingest"
@@ -74,6 +75,8 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 	var natsClient *messaging.Client
 	var realtimeMarketDataClient *marketgrpc.Client
 	var realtimeUserAssetLimiter transportrealtime.UserAssetLimiter
+	var browserTicketStore realtimeapp.BrowserTicketStore
+	var browserTicketService *realtimeapp.BrowserTicketService
 	var realtimeHub *apprealtime.Hub
 	var rateLimiter httpapi.RateLimiter
 	if service == config.Realtime {
@@ -165,13 +168,21 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 		checks = append(checks, health.Check{Name: "redis", Run: client.Check})
 		if service == config.API {
 			rateLimiter = client
+			browserTicketStore = client
 		} else if service == config.MarketData {
 			marketReadCache = client
 		} else if service == config.Realtime {
 			realtimeUserAssetLimiter = client
+			browserTicketStore = client
 		}
 	} else if service == config.API || service == config.MarketData || service == config.Realtime {
 		checks = append(checks, unconfiguredDependencyCheck("redis"))
+	}
+	if browserTicketStore != nil {
+		browserTicketService, err = realtimeapp.NewBrowserTicketService(browserTicketStore, time.Now)
+		if err != nil {
+			return fmt.Errorf("initialize browser WebSocket ticket service: %w", err)
+		}
 	}
 	if service == config.MarketData && marketOutboxRepository != nil {
 		marketReadService, err = marketread.New(marketOutboxRepository, time.Now, marketReadCache, marketMetrics)
@@ -264,7 +275,7 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 			}
 			authService = service
 		}
-		httpapi.NewAuthHandler(authService, rateLimiter).RegisterRoutes(router)
+		httpapi.NewAuthHandlerWithBrowserTickets(authService, rateLimiter, browserTicketService, cfg.BrowserAllowedOrigins).RegisterRoutes(router)
 	}
 	if service == config.MarketData && cfg.Environment == config.Development {
 		httpapi.NewMarketFixturesHandler(time.Now).RegisterRoutes(router)
@@ -277,8 +288,9 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 				return fmt.Errorf("initialize realtime JWT verifier: %w", err)
 			}
 		}
-		router.Handle("GET /ws", transportrealtime.NewHandlerWithHubAndAssetLookupAndMetricsAndUserAssetLimiter(
+		router.Handle("GET /ws", transportrealtime.NewHandlerWithBrowserTickets(
 			ctx, verifier, realtimeHub, realtimeMarketDataClient, realtimeMetrics, realtimeUserAssetLimiter,
+			browserTicketService, cfg.BrowserAllowedOrigins,
 		))
 	}
 	handler := otelhttp.NewHandler(httpmiddleware.Middleware(logger, router), "http.server")

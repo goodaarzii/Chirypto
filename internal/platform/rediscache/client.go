@@ -52,6 +52,19 @@ end
 return count
 `
 
+const consumeBrowserTicketScript = `
+local value = redis.call('GET', KEYS[1])
+if not value then
+  return ''
+end
+local ok, ticket = pcall(cjson.decode, value)
+if not ok or type(ticket) ~= 'table' or ticket.origin ~= ARGV[1] then
+  return ''
+end
+redis.call('DEL', KEYS[1])
+return value
+`
+
 func NewClient(ctx context.Context, connectionURL string, settings Settings) (*Client, error) {
 	if ctx == nil {
 		return nil, errors.New("Redis client context is required")

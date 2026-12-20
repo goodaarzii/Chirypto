@@ -145,6 +145,7 @@ type PasswordHasher interface {
 type AccessClaims struct {
 	UserID    uuid.UUID
 	SessionID uuid.UUID
+	ExpiresAt time.Time
 }
 
 type AccessTokens interface {
