@@ -26,6 +26,7 @@ const (
 	inboundMessageRatePerSecond    = 10
 	inboundMessageBurst            = 100
 	handshakeRateLimitAttempts     = 20
+	maxRealtimeConnectionsPerUser  = 5
 	maxAssetsPerConnection         = 100
 	maxAssetsPerUser               = 100
 	maxSubscriptionsPerConnection  = 100
@@ -33,6 +34,7 @@ const (
 	assetReservationTimeout        = 3 * time.Second
 	assetReservationCleanupTimeout = 2 * time.Second
 	handshakeRateLimitTimeout      = 2 * time.Second
+	connectionAdmissionTimeout     = 2 * time.Second
 	inboundMessageLimitTimeout     = 2 * time.Second
 	handshakeRateLimitWindow       = time.Minute
 	assetReservationLeaseGrace     = time.Minute
@@ -143,6 +145,8 @@ type AssetLookup interface {
 type UserAssetLimiter interface {
 	AllowRealtimeHandshake(context.Context, uuid.UUID, int64, time.Duration) (bool, error)
 	AllowRealtimeMessage(context.Context, uuid.UUID, int, int) (bool, error)
+	ReserveRealtimeConnection(context.Context, uuid.UUID, uuid.UUID, int, time.Time) (bool, error)
+	ReleaseRealtimeConnection(context.Context, uuid.UUID, uuid.UUID) error
 	Reserve(context.Context, uuid.UUID, uuid.UUID, []string, int, time.Time) (bool, error)
 	Release(context.Context, uuid.UUID, uuid.UUID, []string) error
 	ReleaseConnection(context.Context, uuid.UUID, uuid.UUID) error
@@ -341,6 +345,38 @@ func newHandlerWithBrowserTicketPolicy(ctx context.Context, verifier *authjwt.Ve
 			http.Error(w, "too many realtime connection attempts", http.StatusTooManyRequests)
 			return
 		}
+		connectionID := uuid.New()
+		connectionLeaseExpiresAt := verified.ExpiresAt.Add(assetReservationLeaseGrace)
+		connectionLogger := httpmiddleware.LoggerFromContext(r.Context(), nil)
+		releaseConnectionLease := func() {
+			cleanupContext, cancelCleanup := context.WithTimeout(context.Background(), assetReservationCleanupTimeout)
+			if err := userAssetLimiter.ReleaseRealtimeConnection(cleanupContext, verified.UserID, connectionID); err != nil {
+				connectionLogger.WarnContext(context.Background(), "release realtime connection admission failed", "error", err)
+			}
+			cancelCleanup()
+		}
+		connectionLimitContext, cancelConnectionLimit := context.WithTimeout(r.Context(), connectionAdmissionTimeout)
+		connectionAllowed, connectionLimitErr := userAssetLimiter.ReserveRealtimeConnection(
+			connectionLimitContext, verified.UserID, connectionID, maxRealtimeConnectionsPerUser, connectionLeaseExpiresAt,
+		)
+		cancelConnectionLimit()
+		if connectionLimitErr != nil {
+			releaseConnectionLease()
+			if metrics != nil {
+				metrics.RecordHandshake("connection_limit_unavailable")
+			}
+			http.Error(w, "realtime service is temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !connectionAllowed {
+			if metrics != nil {
+				metrics.RecordHandshake("connection_limited")
+			}
+			w.Header().Set("Retry-After", strconv.FormatInt(int64(handshakeRateLimitWindow/time.Second), 10))
+			http.Error(w, "too many active realtime connections", http.StatusTooManyRequests)
+			return
+		}
+		defer releaseConnectionLease()
 
 		connection, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 			OriginPatterns: allowedOrigins,
@@ -355,13 +391,11 @@ func newHandlerWithBrowserTicketPolicy(ctx context.Context, verifier *authjwt.Ve
 		if metrics != nil {
 			metrics.RecordHandshake("accepted")
 		}
-		connectionLogger := httpmiddleware.LoggerFromContext(r.Context(), nil)
 		connectionLogger.Info("realtime websocket connection opened")
 
 		connection.SetReadLimit(maxClientMessageBytes)
 		connectionContext, cancel := context.WithDeadline(ctx, verified.ExpiresAt)
 		defer cancel()
-		connectionID := uuid.New()
 		client := hub.Register()
 		if metrics != nil {
 			metrics.ConnectionOpened()

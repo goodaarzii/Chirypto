@@ -365,7 +365,7 @@ Deliver normal quote updates without pretending to provide tick-level trading fe
 2. Origin allowlist and one-time browser-ticket handoff (implemented; see [ADR 0025](decisions/0025-realtime-browser-ticket-authentication.md)).
 3. Subscription and unsubscribe protocol.
 4. Validate canonical asset IDs and quote currencies.
-5. Enforce max subscriptions per connection/user (implemented: 100 active asset entries per user across replicas; see [ADR 0022](decisions/0022-realtime-per-user-subscription-budget.md)).
+5. Enforce max subscriptions per connection/user (implemented: 100 active asset entries per user across replicas; see [ADR 0022](decisions/0022-realtime-per-user-subscription-budget.md)); bound simultaneous authenticated connections to five per user across replicas (see [ADR 0027](decisions/0027-realtime-active-connection-limit.md)).
 6. Add heartbeat, idle timeout and write deadlines.
 7. Add bounded outbound queues and slow-client disconnect.
 8. Consume quote events from NATS using per-gateway broadcast semantics.

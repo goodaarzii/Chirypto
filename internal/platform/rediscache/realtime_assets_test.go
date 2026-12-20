@@ -29,6 +29,17 @@ func TestRealtimeHandshakeRateLimitRequiresAuthenticatedUser(t *testing.T) {
 	}
 }
 
+func TestRealtimeConnectionAdmissionRequiresValidReservation(t *testing.T) {
+	var client *Client
+	leaseExpiry := time.Now().UTC().Add(time.Minute)
+	if _, err := client.ReserveRealtimeConnection(context.Background(), uuid.Nil, uuid.New(), 5, leaseExpiry); err == nil {
+		t.Fatal("connection admission accepted an uninitialized client and empty user ID")
+	}
+	if err := client.ReleaseRealtimeConnection(context.Background(), uuid.New(), uuid.Nil); err == nil {
+		t.Fatal("connection release accepted an empty connection ID")
+	}
+}
+
 func TestRealtimeUserMessageRateLimitRequiresValidSettings(t *testing.T) {
 	var client *Client
 	if _, err := client.AllowRealtimeMessage(context.Background(), uuid.Nil, 10, 100); err == nil {
@@ -141,6 +152,108 @@ func TestRealtimeHandshakeRateLimitIsSharedAcrossClients(t *testing.T) {
 	}
 	if allowed, err := replicaClient.AllowRealtimeHandshake(ctx, uuid.New(), 20, time.Minute); err != nil || !allowed {
 		t.Fatalf("handshake for different user = %t, %v; want allowed", allowed, err)
+	}
+}
+
+func TestRealtimeConnectionAdmissionIsSharedAcrossClients(t *testing.T) {
+	redisURL := os.Getenv("CHIRYPTO_TEST_REDIS_URL")
+	if redisURL == "" {
+		t.Skip("set CHIRYPTO_TEST_REDIS_URL to run the live Redis connection-admission integration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client, err := NewClient(ctx, redisURL, DefaultSettings())
+	if err != nil {
+		t.Fatalf("connect Redis integration client: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	replicaClient, err := NewClient(ctx, redisURL, DefaultSettings())
+	if err != nil {
+		t.Fatalf("connect second Redis integration client: %v", err)
+	}
+	t.Cleanup(func() { _ = replicaClient.Close() })
+
+	userID := uuid.New()
+	firstConnection := uuid.New()
+	secondConnection := uuid.New()
+	thirdConnection := uuid.New()
+	leaseExpiry := time.Now().UTC().Add(5 * time.Minute)
+	if allowed, err := client.ReserveRealtimeConnection(ctx, userID, firstConnection, 2, leaseExpiry); err != nil || !allowed {
+		t.Fatalf("reserve first active connection = %t, %v; want allowed", allowed, err)
+	}
+	if allowed, err := replicaClient.ReserveRealtimeConnection(ctx, userID, secondConnection, 2, leaseExpiry); err != nil || !allowed {
+		t.Fatalf("reserve second active connection across replica = %t, %v; want allowed", allowed, err)
+	}
+	if allowed, err := client.ReserveRealtimeConnection(ctx, userID, thirdConnection, 2, leaseExpiry); err != nil || allowed {
+		t.Fatalf("connection over shared limit = %t, %v; want denied", allowed, err)
+	}
+	if err := replicaClient.ReleaseRealtimeConnection(ctx, userID, firstConnection); err != nil {
+		t.Fatalf("release first active connection: %v", err)
+	}
+	if allowed, err := client.ReserveRealtimeConnection(ctx, userID, thirdConnection, 2, leaseExpiry); err != nil || !allowed {
+		t.Fatalf("reserve after disconnect release = %t, %v; want allowed", allowed, err)
+	}
+	if allowed, err := replicaClient.ReserveRealtimeConnection(ctx, uuid.New(), uuid.New(), 2, leaseExpiry); err != nil || !allowed {
+		t.Fatalf("different user's connection = %t, %v; want allowed", allowed, err)
+	}
+	if err := client.ReleaseRealtimeConnection(ctx, userID, secondConnection); err != nil {
+		t.Fatalf("release second active connection: %v", err)
+	}
+	if err := client.ReleaseRealtimeConnection(ctx, userID, thirdConnection); err != nil {
+		t.Fatalf("release third active connection: %v", err)
+	}
+
+	contentionUser := uuid.New()
+	const activeLimit = 3
+	const attempts = 12
+	type reservationResult struct {
+		connectionID uuid.UUID
+		allowed      bool
+		err          error
+	}
+	start := make(chan struct{})
+	results := make(chan reservationResult, attempts)
+	for index := 0; index < attempts; index++ {
+		reservationClient := client
+		if index%2 == 1 {
+			reservationClient = replicaClient
+		}
+		connectionID := uuid.New()
+		go func(reservationClient *Client, connectionID uuid.UUID) {
+			<-start
+			allowed, reserveErr := reservationClient.ReserveRealtimeConnection(
+				ctx, contentionUser, connectionID, activeLimit, leaseExpiry,
+			)
+			results <- reservationResult{connectionID: connectionID, allowed: allowed, err: reserveErr}
+		}(reservationClient, connectionID)
+	}
+	close(start)
+	allowedConnections := make([]uuid.UUID, 0, activeLimit)
+	for index := 0; index < attempts; index++ {
+		result := <-results
+		if result.err != nil {
+			t.Fatalf("concurrent connection reservation: %v", result.err)
+		}
+		if result.allowed {
+			allowedConnections = append(allowedConnections, result.connectionID)
+		}
+	}
+	if len(allowedConnections) != activeLimit {
+		t.Fatalf("concurrent connection reservations allowed %d callers, want %d", len(allowedConnections), activeLimit)
+	}
+	for _, connectionID := range allowedConnections {
+		if err := client.ReleaseRealtimeConnection(ctx, contentionUser, connectionID); err != nil {
+			t.Errorf("release concurrent connection reservation: %v", err)
+		}
+	}
+
+	expiringUser := uuid.New()
+	if allowed, err := client.ReserveRealtimeConnection(ctx, expiringUser, uuid.New(), 1, time.Now().UTC().Add(200*time.Millisecond)); err != nil || !allowed {
+		t.Fatalf("reserve expiring connection = %t, %v; want allowed", allowed, err)
+	}
+	time.Sleep(250 * time.Millisecond)
+	if allowed, err := replicaClient.ReserveRealtimeConnection(ctx, expiringUser, uuid.New(), 1, time.Now().UTC().Add(5*time.Minute)); err != nil || !allowed {
+		t.Fatalf("reserve after stale lease expiry = %t, %v; want allowed", allowed, err)
 	}
 }
 

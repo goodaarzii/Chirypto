@@ -96,6 +96,100 @@ func TestHandshakeRejectsQueryCredentialsAndOrigin(t *testing.T) {
 	}
 }
 
+func TestHandshakeEnforcesSharedActiveConnectionLimit(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestTokenForUser(t, privateKey, uuid.New(), issuedAt, issuedAt.Add(5*time.Minute))
+	limiter := newTestUserAssetLimiter()
+	limiter.connectionLimit = 2
+	limiter.connectionReleaseAttempted = make(chan struct{})
+	server := httptest.NewServer(NewHandlerWithHubAndAssetLookupAndMetricsAndUserAssetLimiter(
+		context.Background(), verifier, apprealtime.NewHub(), testAssetLookup{}, nil, limiter,
+	))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	dial := func() (*websocket.Conn, *http.Response, error) {
+		return websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer " + token}},
+		})
+	}
+	first, _, err := dial()
+	if err != nil {
+		t.Fatalf("dial first realtime websocket: %v", err)
+	}
+	defer first.CloseNow()
+	second, _, err := dial()
+	if err != nil {
+		t.Fatalf("dial second realtime websocket: %v", err)
+	}
+	defer second.CloseNow()
+	third, response, err := dial()
+	if err == nil {
+		_ = third.CloseNow()
+		t.Fatal("third realtime websocket exceeded the per-user active connection limit")
+	}
+	if response == nil || response.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("third handshake response = %v, error %v; want HTTP %d", response, err, http.StatusTooManyRequests)
+	}
+	first.CloseNow()
+	select {
+	case <-limiter.connectionReleaseAttempted:
+	case <-ctx.Done():
+		t.Fatal("connection admission was not released after disconnect")
+	}
+	reconnected, _, err := dial()
+	if err != nil {
+		t.Fatalf("dial after an active connection closed: %v", err)
+	}
+	defer reconnected.CloseNow()
+}
+
+func TestHandshakeFailsClosedWhenConnectionLimitUnavailable(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	limiter := newTestUserAssetLimiter()
+	limiter.connectionErr = errors.New("private Redis error")
+	handler := NewHandlerWithHubAndAssetLookupAndMetricsAndUserAssetLimiter(
+		context.Background(), verifier, apprealtime.NewHub(), testAssetLookup{}, nil, limiter,
+	)
+	request := httptest.NewRequest(http.MethodGet, "/ws", nil)
+	request.Header.Set("Authorization", "Bearer "+token)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want %d", response.Code, http.StatusServiceUnavailable)
+	}
+	if strings.Contains(response.Body.String(), "private Redis error") {
+		t.Fatalf("response exposed Redis error: %s", response.Body.String())
+	}
+}
+
+func TestHandshakeReleasesConnectionAdmissionWhenUpgradeFails(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	limiter := newTestUserAssetLimiter()
+	handler := NewHandlerWithHubAndAssetLookupAndMetricsAndUserAssetLimiter(
+		context.Background(), verifier, apprealtime.NewHub(), testAssetLookup{}, nil, limiter,
+	)
+	request := httptest.NewRequest(http.MethodGet, "/ws", nil)
+	request.Header.Set("Authorization", "Bearer "+token)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code == http.StatusSwitchingProtocols {
+		t.Fatal("handshake without WebSocket upgrade unexpectedly succeeded")
+	}
+	limiter.mu.Lock()
+	defer limiter.mu.Unlock()
+	for _, connections := range limiter.connections {
+		if len(connections) != 0 {
+			t.Fatalf("failed WebSocket upgrade retained %d connection reservations", len(connections))
+		}
+	}
+}
+
 func TestBrowserTicketHandshakeRejectsInvalidOriginsAndCredentials(t *testing.T) {
 	origin := "https://app.example.test"
 	ticket := strings.Repeat("a", 43)
@@ -1503,23 +1597,29 @@ func (r *fakeBrowserTicketRedeemer) details() (int, string, string) {
 }
 
 type testUserAssetLimiter struct {
-	mu                sync.Mutex
-	assets            map[uuid.UUID]map[uuid.UUID]map[string]struct{}
-	handshakeDenied   bool
-	handshakeErr      error
-	handshakeAttempts map[uuid.UUID]int
-	messageAttempts   map[uuid.UUID]int
-	messageLimit      int
-	messageErr        error
-	reserveErr        error
-	releaseErr        error
-	releaseAttempted  chan struct{}
-	releaseOnce       sync.Once
+	mu                         sync.Mutex
+	assets                     map[uuid.UUID]map[uuid.UUID]map[string]struct{}
+	connections                map[uuid.UUID]map[uuid.UUID]time.Time
+	connectionLimit            int
+	connectionErr              error
+	connectionReleaseAttempted chan struct{}
+	connectionReleaseOnce      sync.Once
+	handshakeDenied            bool
+	handshakeErr               error
+	handshakeAttempts          map[uuid.UUID]int
+	messageAttempts            map[uuid.UUID]int
+	messageLimit               int
+	messageErr                 error
+	reserveErr                 error
+	releaseErr                 error
+	releaseAttempted           chan struct{}
+	releaseOnce                sync.Once
 }
 
 func newTestUserAssetLimiter() *testUserAssetLimiter {
 	return &testUserAssetLimiter{
 		assets:            make(map[uuid.UUID]map[uuid.UUID]map[string]struct{}),
+		connections:       make(map[uuid.UUID]map[uuid.UUID]time.Time),
 		handshakeAttempts: make(map[uuid.UUID]int),
 		messageAttempts:   make(map[uuid.UUID]int),
 	}
@@ -1549,6 +1649,52 @@ func (l *testUserAssetLimiter) AllowRealtimeMessage(ctx context.Context, userID 
 		return false, l.messageErr
 	}
 	return l.messageLimit == 0 || l.messageAttempts[userID] <= l.messageLimit, nil
+}
+
+func (l *testUserAssetLimiter) ReserveRealtimeConnection(ctx context.Context, userID, connectionID uuid.UUID, limit int, leaseExpiresAt time.Time) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.connectionErr != nil {
+		return false, l.connectionErr
+	}
+	if l.connectionLimit > 0 {
+		limit = l.connectionLimit
+	}
+	connections := l.connections[userID]
+	if connections == nil {
+		connections = make(map[uuid.UUID]time.Time)
+		l.connections[userID] = connections
+	}
+	now := time.Now()
+	for activeID, expiresAt := range connections {
+		if !expiresAt.After(now) {
+			delete(connections, activeID)
+		}
+	}
+	if _, exists := connections[connectionID]; !exists && len(connections) >= limit {
+		return false, nil
+	}
+	connections[connectionID] = leaseExpiresAt
+	return true, nil
+}
+
+func (l *testUserAssetLimiter) ReleaseRealtimeConnection(ctx context.Context, userID, connectionID uuid.UUID) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.connectionReleaseAttempted != nil {
+		l.connectionReleaseOnce.Do(func() { close(l.connectionReleaseAttempted) })
+	}
+	delete(l.connections[userID], connectionID)
+	if len(l.connections[userID]) == 0 {
+		delete(l.connections, userID)
+	}
+	return nil
 }
 
 func (l *testUserAssetLimiter) Reserve(ctx context.Context, userID, connectionID uuid.UUID, assetIDs []string, limit int, _ time.Time) (bool, error) {

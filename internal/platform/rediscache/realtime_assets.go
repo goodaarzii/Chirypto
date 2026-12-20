@@ -9,8 +9,9 @@ import (
 )
 
 const (
-	maxRealtimeUserAssets = 100
-	maxRealtimeAssetLease = 17 * time.Minute
+	maxRealtimeUserAssets  = 100
+	maxRealtimeConnections = 100
+	maxRealtimeAssetLease  = 17 * time.Minute
 )
 
 func (c *Client) AllowRealtimeHandshake(ctx context.Context, userID uuid.UUID, limit int64, window time.Duration) (bool, error) {
@@ -18,6 +19,110 @@ func (c *Client) AllowRealtimeHandshake(ctx context.Context, userID uuid.UUID, l
 		return false, errors.New("invalid realtime handshake rate limit")
 	}
 	return c.Allow(ctx, realtimeHandshakeKey(userID), limit, window)
+}
+
+const reserveRealtimeConnectionScript = `
+local nowParts = redis.call('TIME')
+local now = tonumber(nowParts[1]) * 1000 + math.floor(tonumber(nowParts[2]) / 1000)
+local leaseExpiresAt = tonumber(ARGV[1])
+local connectionID = ARGV[2]
+local limit = tonumber(ARGV[3])
+if not leaseExpiresAt or leaseExpiresAt <= now or not limit or limit < 1 then
+  return -1
+end
+
+local fields = redis.call('HGETALL', KEYS[1])
+local activeCount = 0
+local maxExpiry = 0
+local alreadyReserved = false
+for index = 1, #fields, 2 do
+  local expiry = tonumber(fields[index + 1])
+  if not expiry or expiry <= now then
+    redis.call('HDEL', KEYS[1], fields[index])
+  else
+    activeCount = activeCount + 1
+    if expiry > maxExpiry then
+      maxExpiry = expiry
+    end
+    if fields[index] == connectionID then
+      alreadyReserved = true
+    end
+  end
+end
+if not alreadyReserved and activeCount >= limit then
+  if maxExpiry > now then
+    redis.call('PEXPIRE', KEYS[1], maxExpiry - now)
+  else
+    redis.call('DEL', KEYS[1])
+  end
+  return 0
+end
+
+redis.call('HSET', KEYS[1], connectionID, leaseExpiresAt)
+if leaseExpiresAt > maxExpiry then
+  maxExpiry = leaseExpiresAt
+end
+redis.call('PEXPIRE', KEYS[1], maxExpiry - now)
+return 1
+`
+
+const releaseRealtimeConnectionScript = `
+local nowParts = redis.call('TIME')
+local now = tonumber(nowParts[1]) * 1000 + math.floor(tonumber(nowParts[2]) / 1000)
+redis.call('HDEL', KEYS[1], ARGV[1])
+local fields = redis.call('HGETALL', KEYS[1])
+local maxExpiry = 0
+for index = 1, #fields, 2 do
+  local expiry = tonumber(fields[index + 1])
+  if not expiry or expiry <= now then
+    redis.call('HDEL', KEYS[1], fields[index])
+  elseif expiry > maxExpiry then
+    maxExpiry = expiry
+  end
+end
+if maxExpiry <= now then
+  redis.call('DEL', KEYS[1])
+else
+  redis.call('PEXPIRE', KEYS[1], maxExpiry - now)
+end
+return 1
+`
+
+func (c *Client) ReserveRealtimeConnection(ctx context.Context, userID, connectionID uuid.UUID, limit int, leaseExpiresAt time.Time) (bool, error) {
+	if c == nil || c.client == nil || ctx == nil || userID == uuid.Nil || connectionID == uuid.Nil ||
+		limit < 1 || limit > maxRealtimeConnections {
+		return false, errors.New("invalid realtime connection reservation")
+	}
+	now := time.Now().UTC()
+	if !leaseExpiresAt.After(now) || leaseExpiresAt.After(now.Add(maxRealtimeAssetLease)) {
+		return false, errors.New("invalid realtime connection reservation lease")
+	}
+	result, err := c.client.Eval(ctx, reserveRealtimeConnectionScript,
+		[]string{realtimeUserConnectionsKey(userID)}, leaseExpiresAt.UTC().UnixMilli(), connectionID.String(), limit,
+	).Int64()
+	if err != nil {
+		return false, errors.New("Redis realtime connection reservation failed")
+	}
+	switch result {
+	case 0:
+		return false, nil
+	case 1:
+		return true, nil
+	default:
+		return false, errors.New("Redis realtime connection reservation lease expired")
+	}
+}
+
+func (c *Client) ReleaseRealtimeConnection(ctx context.Context, userID, connectionID uuid.UUID) error {
+	if c == nil || c.client == nil || ctx == nil || userID == uuid.Nil || connectionID == uuid.Nil {
+		return errors.New("invalid realtime connection release")
+	}
+	if err := c.client.Eval(ctx, releaseRealtimeConnectionScript,
+		[]string{realtimeUserConnectionsKey(userID)}, connectionID.String(),
+	).Err(); err != nil {
+		return errors.New("Redis realtime connection release failed")
+	}
+	return nil
 }
 
 const consumeRealtimeUserMessageTokenScript = `
@@ -258,4 +363,8 @@ func realtimeHandshakeKey(userID uuid.UUID) string {
 
 func realtimeUserMessagesKey(userID uuid.UUID) string {
 	return "chirypto:realtime:user-messages:v1:" + userID.String()
+}
+
+func realtimeUserConnectionsKey(userID uuid.UUID) string {
+	return "chirypto:realtime:user-connections:v1:" + userID.String()
 }
