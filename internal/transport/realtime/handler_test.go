@@ -234,6 +234,53 @@ func TestBrowserTicketServiceAuthenticatesWebSocketHandshakeOnlyOnce(t *testing.
 	}
 }
 
+func TestBrowserTicketOriginMismatchDoesNotConsumeTicket(t *testing.T) {
+	origin := "https://app.example.test"
+	otherOrigin := "https://other.example.test"
+	store := &testBrowserTicketStore{tickets: make(map[string]realtimeapp.BrowserTicket)}
+	ticketService, err := realtimeapp.NewBrowserTicketService(store, time.Now)
+	if err != nil {
+		t.Fatalf("create browser ticket service: %v", err)
+	}
+	ticket, _, err := ticketService.Issue(context.Background(), realtimeapp.BrowserTicketPrincipal{
+		UserID: uuid.New(), SessionID: uuid.New(), AccessExpires: time.Now().UTC().Add(5 * time.Minute),
+	}, origin)
+	if err != nil {
+		t.Fatalf("issue browser ticket: %v", err)
+	}
+
+	handler := NewHandlerWithBrowserTickets(context.Background(), nil, apprealtime.NewHub(), nil, nil,
+		newTestUserAssetLimiter(), ticketService, []string{origin, otherOrigin})
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/ws"
+	dial := func(requestOrigin string) (*websocket.Conn, *http.Response, error) {
+		return websocket.Dial(context.Background(), wsURL, &websocket.DialOptions{
+			HTTPHeader:   http.Header{"Origin": []string{requestOrigin}},
+			Subprotocols: []string{"chirypto.v1", "chirypto-ticket." + ticket},
+		})
+	}
+
+	connection, response, err := dial(otherOrigin)
+	if err == nil {
+		if connection != nil {
+			_ = connection.Close(websocket.StatusNormalClosure, "unexpected origin")
+		}
+		t.Fatal("browser ticket authenticated from a different allowed Origin")
+	}
+	if response == nil || response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("mismatched-Origin handshake response = %v, error = %v; want HTTP %d", response, err, http.StatusUnauthorized)
+	}
+
+	connection, _, err = dial(origin)
+	if err != nil {
+		t.Fatalf("ticket was consumed by mismatched-Origin handshake: %v", err)
+	}
+	if err := connection.Close(websocket.StatusNormalClosure, "test complete"); err != nil {
+		t.Fatalf("close browser ticket socket: %v", err)
+	}
+}
+
 func TestHandshakeUnavailableWithoutVerifier(t *testing.T) {
 	request := httptest.NewRequest(http.MethodGet, "/ws", nil)
 	response := httptest.NewRecorder()
