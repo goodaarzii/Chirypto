@@ -20,3 +20,13 @@ sql:
         sql_package: "pgx/v5"
         emit_json_tags: true
         emit_interface: true
+  - engine: "postgresql"
+    schema: "db/migrations/alert"
+    queries: "db/queries/alert"
+    gen:
+      go:
+        package: "alertdbgen"
+        out: "internal/platform/postgres/alertdbgen"
+        sql_package: "pgx/v5"
+        emit_json_tags: true
+        emit_interface: true
