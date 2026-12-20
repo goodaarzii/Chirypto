@@ -403,6 +403,8 @@ Create useful personalized market views.
 - Authorization is enforced in API and data access.
 - Limits and duplicate behavior are deterministic.
 
+**Phase 10 implementation (2026-12-20): Delivered; acceptance verification pending.** Durable owner-scoped watchlists, REST snapshot synchronization, typed preferences, and value-free transactional audit events are implemented with unit and handler coverage. The PostgreSQL integration tests and clean/upgrade migration execution still need to run against a disposable app database; `CHIRYPTO_TEST_DATABASE_URL` was not configured in the implementation environment.
+
 ## Phase 11 — Alerts and notifications
 
 ### Goal
@@ -437,7 +439,7 @@ Implement durable event-driven price alert evaluation.
 
 Begin the web client when roughly 60% of the planned API scope is implemented and the core contracts are stable enough to support real client work. This is a planning checkpoint, not a precise metric or a phase exit criterion; web and backend work can continue in parallel. Mobile remains a later phase.
 
-Before frontend account/profile, preference, or session flows consume the API, resolve the self-service identity contract described in [ADR 0006](decisions/0006-self-service-api-identity.md). The proposed contract uses `/api/v1/me/...` routes and derives the caller from the validated token; implement and document compatible routes before wiring those frontend flows. This does not block unrelated frontend setup or public market-data screens.
+Self-service watchlist and preference routes derive the caller from the validated token. Before frontend profile or session flows consume the API, resolve the remaining self-service identity contract described in [ADR 0006](decisions/0006-self-service-api-identity.md); this does not block unrelated frontend setup or public market-data screens.
 
 ### Goal
 Deliver a polished responsive web market terminal.

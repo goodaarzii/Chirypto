@@ -33,7 +33,7 @@ func TestRefreshRotationIsIdempotentAndRevokesOnReplay(t *testing.T) {
 		t.Fatalf("ping integration database: %v", err)
 	}
 	var schemaReady bool
-	if err := pool.QueryRow(ctx, `SELECT to_regclass('users') IS NOT NULL AND to_regclass('sessions') IS NOT NULL AND to_regclass('refresh_tokens') IS NOT NULL AND to_regclass('auth_audit_events') IS NOT NULL AND to_regclass('user_preferences') IS NOT NULL`).Scan(&schemaReady); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('users') IS NOT NULL AND to_regclass('sessions') IS NOT NULL AND to_regclass('refresh_tokens') IS NOT NULL AND to_regclass('auth_audit_events') IS NOT NULL AND to_regclass('user_preferences') IS NOT NULL AND to_regclass('user_preference_audit_events') IS NOT NULL`).Scan(&schemaReady); err != nil {
 		t.Fatalf("check identity schema: %v", err)
 	}
 	if !schemaReady {
@@ -82,6 +82,9 @@ func TestRefreshRotationIsIdempotentAndRevokesOnReplay(t *testing.T) {
 		if _, err := pool.Exec(cleanupCtx, `DELETE FROM user_preferences WHERE user_id = $1`, userID); err != nil {
 			t.Errorf("delete integration user preferences: %v", err)
 		}
+		if _, err := pool.Exec(cleanupCtx, `DELETE FROM user_preference_audit_events WHERE owner_id = $1`, userID); err != nil {
+			t.Errorf("delete integration preference audit events: %v", err)
+		}
 		if _, err := pool.Exec(cleanupCtx, `DELETE FROM auth_audit_events WHERE user_id = $1`, userID); err != nil {
 			t.Errorf("delete integration audit events: %v", err)
 		}
@@ -99,23 +102,52 @@ func TestRefreshRotationIsIdempotentAndRevokesOnReplay(t *testing.T) {
 		t.Fatalf("register integration identity: %v", err)
 	}
 	preferences, err := repository.UserPreferences(ctx, userID, userID)
-	if err != nil || preferences.UserID != userID || preferences.DefaultQuoteCurrency != "USD" || preferences.UpdatedAt.IsZero() {
+	if err != nil || preferences.UserID != userID || preferences.DefaultQuoteCurrency != identity.DefaultQuoteCurrency ||
+		preferences.Theme != identity.DefaultDisplayTheme || preferences.CompactMode != identity.DefaultCompactMode ||
+		preferences.NotificationsEnabled != identity.DefaultNotificationsEnabled ||
+		preferences.NotificationFrequency != identity.DefaultNotificationFrequency || preferences.UpdatedAt.IsZero() {
 		t.Fatalf("default owner preferences=%+v error=%v", preferences, err)
 	}
 	otherPreferences, err := repository.UserPreferences(ctx, userID, uuid.New())
 	if !errors.Is(err, identity.ErrNotFound) {
 		t.Fatalf("cross-user preferences=%+v error=%v, want ErrNotFound", otherPreferences, err)
 	}
-	updatedPreferences, err := repository.UpdateUserPreferences(ctx, userID, userID, "EUR", now.Add(time.Second))
-	if err != nil || updatedPreferences.DefaultQuoteCurrency != "EUR" || !updatedPreferences.UpdatedAt.Equal(now.Add(time.Second)) {
-		t.Fatalf("updated preferences=%+v error=%v", updatedPreferences, err)
+	settings := identity.PreferenceSettings{
+		DefaultQuoteCurrency: "CAD", Theme: identity.DisplayThemeDark, CompactMode: true,
+		NotificationsEnabled: true, NotificationFrequency: identity.NotificationFrequencyDaily,
+	}
+	updatedPreferences, err := repository.UpdateUserPreferenceSettings(ctx, userID, userID, settings, now.Add(time.Second))
+	if err != nil || updatedPreferences.DefaultQuoteCurrency != "CAD" || updatedPreferences.Theme != identity.DisplayThemeDark ||
+		!updatedPreferences.CompactMode || !updatedPreferences.NotificationsEnabled ||
+		updatedPreferences.NotificationFrequency != identity.NotificationFrequencyDaily || !updatedPreferences.UpdatedAt.Equal(now.Add(time.Second)) {
+		t.Fatalf("updated preference settings=%+v error=%v", updatedPreferences, err)
+	}
+	legacyUpdatedPreferences, err := repository.UpdateUserPreferences(ctx, userID, userID, "EUR", now.Add(2*time.Second))
+	if err != nil || legacyUpdatedPreferences.DefaultQuoteCurrency != "EUR" || legacyUpdatedPreferences.Theme != identity.DisplayThemeDark ||
+		!legacyUpdatedPreferences.CompactMode || !legacyUpdatedPreferences.NotificationsEnabled ||
+		legacyUpdatedPreferences.NotificationFrequency != identity.NotificationFrequencyDaily || !legacyUpdatedPreferences.UpdatedAt.Equal(now.Add(2*time.Second)) {
+		t.Fatalf("legacy quote-currency update changed other preference settings: %+v error=%v", legacyUpdatedPreferences, err)
 	}
 	if _, err := repository.UpdateUserPreferences(ctx, userID, uuid.New(), "CAD", now.Add(2*time.Second)); !errors.Is(err, identity.ErrNotFound) {
 		t.Fatalf("cross-user preference update error=%v, want ErrNotFound", err)
 	}
+	if _, err := repository.UpdateUserPreferenceSettings(ctx, userID, uuid.New(), settings, now.Add(3*time.Second)); !errors.Is(err, identity.ErrNotFound) {
+		t.Fatalf("cross-user typed preference update error=%v, want ErrNotFound", err)
+	}
 	preferences, err = repository.UserPreferences(ctx, userID, userID)
-	if err != nil || preferences.DefaultQuoteCurrency != "EUR" {
+	if err != nil || preferences.DefaultQuoteCurrency != "EUR" || preferences.Theme != identity.DisplayThemeDark || !preferences.CompactMode ||
+		!preferences.NotificationsEnabled || preferences.NotificationFrequency != identity.NotificationFrequencyDaily {
 		t.Fatalf("persisted owner preferences=%+v error=%v", preferences, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE user_preferences SET theme = 'sepia' WHERE user_id = $1`, userID); err == nil {
+		t.Fatal("database accepted an invalid display theme")
+	}
+	var preferenceAuditCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM user_preference_audit_events WHERE owner_id = $1 AND event_type = 'preferences_updated'`, userID).Scan(&preferenceAuditCount); err != nil {
+		t.Fatalf("count preference audit events: %v", err)
+	}
+	if preferenceAuditCount != 2 {
+		t.Fatalf("preference audit event count=%d, want 2 successful updates", preferenceAuditCount)
 	}
 	profile, err := repository.UserProfile(ctx, userID, userID)
 	if err != nil || profile.ID != userID || profile.Email != user.Email || profile.CreatedAt.IsZero() {

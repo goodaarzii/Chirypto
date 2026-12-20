@@ -133,37 +133,137 @@ func (r *Repository) UserPreferences(ctx context.Context, ownerID, targetID uuid
 		return identity.Preferences{}, errors.New("database preferences update time is null")
 	}
 	return identity.Preferences{
-		UserID:               userID,
-		DefaultQuoteCurrency: row.DefaultQuoteCurrency,
-		UpdatedAt:            row.UpdatedAt.Time.UTC(),
+		UserID:                userID,
+		DefaultQuoteCurrency:  row.DefaultQuoteCurrency,
+		Theme:                 identity.DisplayTheme(row.Theme),
+		CompactMode:           row.CompactMode,
+		NotificationsEnabled:  row.NotificationsEnabled,
+		NotificationFrequency: identity.NotificationFrequency(row.NotificationFrequency),
+		UpdatedAt:             row.UpdatedAt.Time.UTC(),
 	}, nil
 }
 
 func (r *Repository) UpdateUserPreferences(ctx context.Context, ownerID, targetID uuid.UUID, currency string, updatedAt time.Time) (identity.Preferences, error) {
-	row, err := dbgen.New(r.pool).UpsertUserPreferences(ctx, dbgen.UpsertUserPreferencesParams{
+	tx, queries, err := r.begin(ctx)
+	if err != nil {
+		return identity.Preferences{}, fmt.Errorf("begin preference update transaction: %w", err)
+	}
+	row, err := queries.UpsertUserPreferences(ctx, dbgen.UpsertUserPreferencesParams{
 		OwnerID:              uuidValue(ownerID),
 		TargetID:             uuidValue(targetID),
 		DefaultQuoteCurrency: currency,
 		UpdatedAt:            timestampValue(updatedAt),
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
+		if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+			return identity.Preferences{}, errors.Join(identity.ErrNotFound, rollbackErr)
+		}
 		return identity.Preferences{}, identity.ErrNotFound
 	}
 	if err != nil {
+		if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+			return identity.Preferences{}, fmt.Errorf("upsert user preferences: %w", errors.Join(err, rollbackErr))
+		}
 		return identity.Preferences{}, fmt.Errorf("upsert user preferences: %w", err)
 	}
-	userID, err := uuidValueFromDB(row.UserID)
+	preferences, err := preferencesFromDB(row.UserID, row.DefaultQuoteCurrency, row.Theme, row.CompactMode, row.NotificationsEnabled, row.NotificationFrequency, row.UpdatedAt)
+	if err != nil {
+		if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+			return identity.Preferences{}, errors.Join(err, rollbackErr)
+		}
+		return identity.Preferences{}, err
+	}
+	if err := recordUserPreferenceAuditEvent(ctx, queries, ownerID, updatedAt); err != nil {
+		if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+			return identity.Preferences{}, fmt.Errorf("record preference audit event: %w", errors.Join(err, rollbackErr))
+		}
+		return identity.Preferences{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return identity.Preferences{}, fmt.Errorf("commit preference update transaction: %w", err)
+	}
+	return preferences, nil
+}
+
+func (r *Repository) UpdateUserPreferenceSettings(ctx context.Context, ownerID, targetID uuid.UUID, settings identity.PreferenceSettings, updatedAt time.Time) (identity.Preferences, error) {
+	tx, queries, err := r.begin(ctx)
+	if err != nil {
+		return identity.Preferences{}, fmt.Errorf("begin preference settings transaction: %w", err)
+	}
+	row, err := queries.UpsertUserPreferenceSettings(ctx, dbgen.UpsertUserPreferenceSettingsParams{
+		OwnerID:               uuidValue(ownerID),
+		TargetID:              uuidValue(targetID),
+		DefaultQuoteCurrency:  settings.DefaultQuoteCurrency,
+		Theme:                 string(settings.Theme),
+		CompactMode:           settings.CompactMode,
+		NotificationsEnabled:  settings.NotificationsEnabled,
+		NotificationFrequency: string(settings.NotificationFrequency),
+		UpdatedAt:             timestampValue(updatedAt),
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+			return identity.Preferences{}, errors.Join(identity.ErrNotFound, rollbackErr)
+		}
+		return identity.Preferences{}, identity.ErrNotFound
+	}
+	if err != nil {
+		if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+			return identity.Preferences{}, fmt.Errorf("upsert user preference settings: %w", errors.Join(err, rollbackErr))
+		}
+		return identity.Preferences{}, fmt.Errorf("upsert user preference settings: %w", err)
+	}
+	preferences, err := preferencesFromDB(row.UserID, row.DefaultQuoteCurrency, row.Theme, row.CompactMode, row.NotificationsEnabled, row.NotificationFrequency, row.UpdatedAt)
+	if err != nil {
+		if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+			return identity.Preferences{}, errors.Join(err, rollbackErr)
+		}
+		return identity.Preferences{}, err
+	}
+	if err := recordUserPreferenceAuditEvent(ctx, queries, ownerID, updatedAt); err != nil {
+		if rollbackErr := rollback(ctx, tx); rollbackErr != nil {
+			return identity.Preferences{}, fmt.Errorf("record preference audit event: %w", errors.Join(err, rollbackErr))
+		}
+		return identity.Preferences{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return identity.Preferences{}, fmt.Errorf("commit preference settings transaction: %w", err)
+	}
+	return preferences, nil
+}
+
+func preferencesFromDB(userID pgtype.UUID, currency, theme string, compactMode, notificationsEnabled bool, notificationFrequency string, updatedAt pgtype.Timestamptz) (identity.Preferences, error) {
+	decodedUserID, err := uuidValueFromDB(userID)
 	if err != nil {
 		return identity.Preferences{}, fmt.Errorf("decode preferences user ID: %w", err)
 	}
-	if !row.UpdatedAt.Valid {
+	if !updatedAt.Valid {
 		return identity.Preferences{}, errors.New("database preferences update time is null")
 	}
 	return identity.Preferences{
-		UserID:               userID,
-		DefaultQuoteCurrency: row.DefaultQuoteCurrency,
-		UpdatedAt:            row.UpdatedAt.Time.UTC(),
+		UserID:                decodedUserID,
+		DefaultQuoteCurrency:  currency,
+		Theme:                 identity.DisplayTheme(theme),
+		CompactMode:           compactMode,
+		NotificationsEnabled:  notificationsEnabled,
+		NotificationFrequency: identity.NotificationFrequency(notificationFrequency),
+		UpdatedAt:             updatedAt.Time.UTC(),
 	}, nil
+}
+
+func recordUserPreferenceAuditEvent(ctx context.Context, queries *dbgen.Queries, ownerID uuid.UUID, occurredAt time.Time) error {
+	eventID, err := uuid.NewRandom()
+	if err != nil {
+		return fmt.Errorf("generate preference audit event ID: %w", err)
+	}
+	if err := queries.RecordUserPreferenceAuditEvent(ctx, dbgen.RecordUserPreferenceAuditEventParams{
+		ID:         uuidValue(eventID),
+		OwnerID:    uuidValue(ownerID),
+		EventType:  string(identity.AuditPreferencesUpdated),
+		OccurredAt: timestampValue(occurredAt),
+	}); err != nil {
+		return fmt.Errorf("insert preference audit event: %w", err)
+	}
+	return nil
 }
 
 func (r *Repository) ListActiveSessions(ctx context.Context, ownerID, targetID uuid.UUID, asOf time.Time, limit, offset int32) ([]identity.Session, error) {

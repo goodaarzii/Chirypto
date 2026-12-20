@@ -384,6 +384,11 @@ func TestPreferencesRoutesRequireAuthentication(t *testing.T) {
 		if response.Code != http.StatusUnauthorized || response.Header().Get("WWW-Authenticate") == "" {
 			t.Errorf("unauthenticated preferences %s status=%d challenge=%q", method, response.Code, response.Header().Get("WWW-Authenticate"))
 		}
+		response = serveAuthRequest(t, &fakeAuthService{}, &fakeRateLimiter{allowed: true}, method,
+			"/api/v1/me/preferences", `{"default_quote_currency":"EUR"}`, "application/json", nil)
+		if response.Code != http.StatusUnauthorized || response.Header().Get("WWW-Authenticate") == "" {
+			t.Errorf("unauthenticated self preferences %s status=%d challenge=%q", method, response.Code, response.Header().Get("WWW-Authenticate"))
+		}
 	}
 }
 
@@ -393,9 +398,13 @@ func TestPreferencesRoutesReadAndUpdateOnlyOwnPreferences(t *testing.T) {
 	service := &fakeAuthService{
 		claims: identity.AccessClaims{UserID: ownerID, SessionID: uuid.New()},
 		preferencesResult: identity.Preferences{
-			UserID:               ownerID,
-			DefaultQuoteCurrency: "USD",
-			UpdatedAt:            updatedAt,
+			UserID:                ownerID,
+			DefaultQuoteCurrency:  identity.DefaultQuoteCurrency,
+			Theme:                 identity.DefaultDisplayTheme,
+			CompactMode:           identity.DefaultCompactMode,
+			NotificationsEnabled:  identity.DefaultNotificationsEnabled,
+			NotificationFrequency: identity.DefaultNotificationFrequency,
+			UpdatedAt:             updatedAt,
 		},
 	}
 	headers := http.Header{"Authorization": []string{"Bearer access-secret"}}
@@ -408,7 +417,9 @@ func TestPreferencesRoutesReadAndUpdateOnlyOwnPreferences(t *testing.T) {
 	if err := json.Unmarshal(read.Body.Bytes(), &readBody); err != nil {
 		t.Fatalf("decode preferences response: %v", err)
 	}
-	if readBody.UserID != ownerID.String() || readBody.DefaultQuoteCurrency != "USD" || !readBody.UpdatedAt.Equal(updatedAt) {
+	if readBody.UserID != ownerID.String() || readBody.DefaultQuoteCurrency != identity.DefaultQuoteCurrency ||
+		readBody.Theme != identity.DefaultDisplayTheme || readBody.CompactMode || readBody.NotificationsEnabled ||
+		readBody.NotificationFrequency != identity.DefaultNotificationFrequency || !readBody.UpdatedAt.Equal(updatedAt) {
 		t.Fatalf("unexpected preferences response: %+v", readBody)
 	}
 	if service.preferencesOwnerID != ownerID || service.preferencesTargetID != ownerID {
@@ -424,7 +435,9 @@ func TestPreferencesRoutesReadAndUpdateOnlyOwnPreferences(t *testing.T) {
 	if err := json.Unmarshal(write.Body.Bytes(), &writeBody); err != nil {
 		t.Fatalf("decode updated preferences response: %v", err)
 	}
-	if writeBody.DefaultQuoteCurrency != "EUR" || service.updatedCurrency != "EUR" || service.updatePreferencesCalls != 1 {
+	if writeBody.DefaultQuoteCurrency != "EUR" || writeBody.Theme != identity.DefaultDisplayTheme || writeBody.CompactMode ||
+		writeBody.NotificationsEnabled || writeBody.NotificationFrequency != identity.DefaultNotificationFrequency ||
+		service.updatedCurrency != "EUR" || service.updatePreferencesCalls != 1 {
 		t.Fatalf("unexpected updated preferences=%+v currency=%q calls=%d", writeBody, service.updatedCurrency, service.updatePreferencesCalls)
 	}
 
@@ -432,6 +445,85 @@ func TestPreferencesRoutesReadAndUpdateOnlyOwnPreferences(t *testing.T) {
 		"/api/v1/users/"+otherID.String()+"/preferences", `{"default_quote_currency":"EUR"}`, "application/json", headers)
 	if crossUser.Code != http.StatusNotFound || service.preferencesOwnerID != ownerID || service.preferencesTargetID != otherID {
 		t.Fatalf("cross-user preferences status=%d owner/target=%s/%s body=%s", crossUser.Code, service.preferencesOwnerID, service.preferencesTargetID, crossUser.Body.String())
+	}
+}
+
+func TestSelfPreferencesRouteUsesPrincipalAndPersistsTypedSettings(t *testing.T) {
+	userID := uuid.New()
+	updatedAt := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	service := &fakeAuthService{
+		claims: identity.AccessClaims{UserID: userID, SessionID: uuid.New()},
+		preferencesResult: identity.Preferences{
+			UserID: userID, DefaultQuoteCurrency: identity.DefaultQuoteCurrency,
+			Theme: identity.DefaultDisplayTheme, NotificationFrequency: identity.DefaultNotificationFrequency,
+			UpdatedAt: updatedAt,
+		},
+	}
+	limiter := &fakeRateLimiter{allowed: true}
+	headers := http.Header{"Authorization": []string{"Bearer access-secret"}}
+	read := serveAuthRequest(t, service, limiter, http.MethodGet, "/api/v1/me/preferences", "", "", headers)
+	if read.Code != http.StatusOK || read.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("self preferences GET status=%d cache-control=%q body=%s", read.Code, read.Header().Get("Cache-Control"), read.Body.String())
+	}
+	var readBody preferencesResponse
+	if err := json.Unmarshal(read.Body.Bytes(), &readBody); err != nil {
+		t.Fatalf("decode self preferences: %v", err)
+	}
+	if readBody.UserID != userID.String() || readBody.DefaultQuoteCurrency != identity.DefaultQuoteCurrency ||
+		readBody.Theme != identity.DefaultDisplayTheme || readBody.CompactMode || readBody.NotificationsEnabled ||
+		readBody.NotificationFrequency != identity.DefaultNotificationFrequency {
+		t.Fatalf("unexpected self preference defaults: %+v", readBody)
+	}
+	if service.preferencesOwnerID != userID || service.preferencesTargetID != userID {
+		t.Fatalf("self preference read owner/target=%s/%s, want principal %s", service.preferencesOwnerID, service.preferencesTargetID, userID)
+	}
+
+	body := `{"default_quote_currency":" eur ","theme":"dark","compact_mode":true,"notifications_enabled":true,"notification_frequency":"daily"}`
+	write := serveAuthRequest(t, service, limiter, http.MethodPut, "/api/v1/me/preferences", body, "application/json", headers)
+	if write.Code != http.StatusOK || write.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("self preferences PUT status=%d cache-control=%q body=%s", write.Code, write.Header().Get("Cache-Control"), write.Body.String())
+	}
+	var writeBody preferencesResponse
+	if err := json.Unmarshal(write.Body.Bytes(), &writeBody); err != nil {
+		t.Fatalf("decode updated self preferences: %v", err)
+	}
+	if writeBody.DefaultQuoteCurrency != "EUR" || writeBody.Theme != identity.DisplayThemeDark || !writeBody.CompactMode ||
+		!writeBody.NotificationsEnabled || writeBody.NotificationFrequency != identity.NotificationFrequencyDaily {
+		t.Fatalf("unexpected updated self preferences: %+v", writeBody)
+	}
+	wantSettings := identity.PreferenceSettings{
+		DefaultQuoteCurrency: " eur ", Theme: identity.DisplayThemeDark, CompactMode: true,
+		NotificationsEnabled: true, NotificationFrequency: identity.NotificationFrequencyDaily,
+	}
+	if service.updatePreferenceSettingsCalls != 1 || service.updatedSettings != wantSettings ||
+		service.preferencesOwnerID != userID || service.preferencesTargetID != userID {
+		t.Fatalf("settings calls=%d settings=%+v owner/target=%s/%s", service.updatePreferenceSettingsCalls, service.updatedSettings, service.preferencesOwnerID, service.preferencesTargetID)
+	}
+	if len(limiter.keys) != 2 || strings.Contains(limiter.keys[0], userID.String()) {
+		t.Fatalf("self preference rate-limit keys=%v", limiter.keys)
+	}
+}
+
+func TestSelfPreferencesRejectsIncompleteInvalidAndClientOwnedUpdates(t *testing.T) {
+	userID := uuid.New()
+	service := &fakeAuthService{
+		claims:                      identity.AccessClaims{UserID: userID, SessionID: uuid.New()},
+		updatePreferenceSettingsErr: identity.ErrInvalidInput,
+	}
+	headers := http.Header{"Authorization": []string{"Bearer access-secret"}}
+	path := "/api/v1/me/preferences"
+	for _, body := range []string{
+		`{"default_quote_currency":"USD","theme":"system","compact_mode":false,"notification_frequency":"immediate"}`,
+		`{"default_quote_currency":"USD","theme":"sepia","compact_mode":false,"notifications_enabled":false,"notification_frequency":"immediate"}`,
+		`{"user_id":"` + uuid.NewString() + `","default_quote_currency":"USD","theme":"system","compact_mode":false,"notifications_enabled":false,"notification_frequency":"immediate"}`,
+	} {
+		response := serveAuthRequest(t, service, &fakeRateLimiter{allowed: true}, http.MethodPut, path, body, "application/json", headers)
+		if response.Code != http.StatusBadRequest {
+			t.Errorf("invalid self preference body status=%d body=%s", response.Code, response.Body.String())
+		}
+	}
+	if service.updatePreferenceSettingsCalls != 1 {
+		t.Fatalf("settings update calls=%d, want only complete typed request to reach service", service.updatePreferenceSettingsCalls)
 	}
 }
 
@@ -560,46 +652,49 @@ func TestUnsupportedMethodUsesStableError(t *testing.T) {
 }
 
 type fakeAuthService struct {
-	registerPair           identity.TokenPair
-	registerErr            error
-	registerCalls          int
-	loginPair              identity.TokenPair
-	loginErr               error
-	loginCalls             int
-	refreshPair            identity.TokenPair
-	refreshErr             error
-	refreshCalls           int
-	refreshKey             uuid.UUID
-	logoutErr              error
-	logoutCalls            int
-	logoutToken            string
-	claims                 identity.AccessClaims
-	validateErr            error
-	validatedToken         string
-	profileResult          identity.Profile
-	profileErr             error
-	profileOwnerID         uuid.UUID
-	profileTargetID        uuid.UUID
-	preferencesResult      identity.Preferences
-	preferencesErr         error
-	preferencesOwnerID     uuid.UUID
-	preferencesTargetID    uuid.UUID
-	getPreferencesCalls    int
-	updatedCurrency        string
-	updatePreferencesErr   error
-	updatePreferencesCalls int
-	sessionPage            identity.SessionPage
-	listSessionsErr        error
-	listSessionCalls       int
-	sessionOwnerID         uuid.UUID
-	sessionTargetID        uuid.UUID
-	sessionLimit           int
-	sessionOffset          int
-	revokeSessionsErr      error
-	revokeSessionCalls     int
-	revokeOwnerID          uuid.UUID
-	revokeTargetID         uuid.UUID
-	revokeSessionID        uuid.UUID
+	registerPair                  identity.TokenPair
+	registerErr                   error
+	registerCalls                 int
+	loginPair                     identity.TokenPair
+	loginErr                      error
+	loginCalls                    int
+	refreshPair                   identity.TokenPair
+	refreshErr                    error
+	refreshCalls                  int
+	refreshKey                    uuid.UUID
+	logoutErr                     error
+	logoutCalls                   int
+	logoutToken                   string
+	claims                        identity.AccessClaims
+	validateErr                   error
+	validatedToken                string
+	profileResult                 identity.Profile
+	profileErr                    error
+	profileOwnerID                uuid.UUID
+	profileTargetID               uuid.UUID
+	preferencesResult             identity.Preferences
+	preferencesErr                error
+	preferencesOwnerID            uuid.UUID
+	preferencesTargetID           uuid.UUID
+	getPreferencesCalls           int
+	updatedCurrency               string
+	updatePreferencesErr          error
+	updatePreferencesCalls        int
+	updatedSettings               identity.PreferenceSettings
+	updatePreferenceSettingsErr   error
+	updatePreferenceSettingsCalls int
+	sessionPage                   identity.SessionPage
+	listSessionsErr               error
+	listSessionCalls              int
+	sessionOwnerID                uuid.UUID
+	sessionTargetID               uuid.UUID
+	sessionLimit                  int
+	sessionOffset                 int
+	revokeSessionsErr             error
+	revokeSessionCalls            int
+	revokeOwnerID                 uuid.UUID
+	revokeTargetID                uuid.UUID
+	revokeSessionID               uuid.UUID
 }
 
 func (s *fakeAuthService) Register(_ context.Context, _, _ string) (identity.TokenPair, error) {
@@ -667,6 +762,23 @@ func (s *fakeAuthService) UpdatePreferences(_ context.Context, ownerID, targetID
 	}
 	s.preferencesResult.UserID = targetID
 	s.preferencesResult.DefaultQuoteCurrency = strings.ToUpper(strings.TrimSpace(currency))
+	return s.preferencesResult, nil
+}
+
+func (s *fakeAuthService) UpdatePreferenceSettings(_ context.Context, ownerID uuid.UUID, settings identity.PreferenceSettings) (identity.Preferences, error) {
+	s.updatePreferenceSettingsCalls++
+	s.preferencesOwnerID = ownerID
+	s.preferencesTargetID = ownerID
+	s.updatedSettings = settings
+	if s.updatePreferenceSettingsErr != nil {
+		return identity.Preferences{}, s.updatePreferenceSettingsErr
+	}
+	s.preferencesResult.UserID = ownerID
+	s.preferencesResult.DefaultQuoteCurrency = strings.ToUpper(strings.TrimSpace(settings.DefaultQuoteCurrency))
+	s.preferencesResult.Theme = settings.Theme
+	s.preferencesResult.CompactMode = settings.CompactMode
+	s.preferencesResult.NotificationsEnabled = settings.NotificationsEnabled
+	s.preferencesResult.NotificationFrequency = settings.NotificationFrequency
 	return s.preferencesResult, nil
 }
 

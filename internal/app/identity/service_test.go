@@ -303,6 +303,49 @@ func TestUpdatePreferencesNormalizesCurrencyAndRejectsInvalidInput(t *testing.T)
 	}
 }
 
+func TestUpdatePreferenceSettingsValidatesTypedChoicesAndUsesUTC(t *testing.T) {
+	service, repository, _, now := newTestService(t)
+	ownerID := uuid.New()
+	settings := PreferenceSettings{
+		DefaultQuoteCurrency:  " eur ",
+		Theme:                 DisplayThemeDark,
+		CompactMode:           true,
+		NotificationsEnabled:  true,
+		NotificationFrequency: NotificationFrequencyDaily,
+	}
+	preferences, err := service.UpdatePreferenceSettings(context.Background(), ownerID, settings)
+	if err != nil {
+		t.Fatalf("UpdatePreferenceSettings: %v", err)
+	}
+	if preferences.UserID != ownerID || preferences.DefaultQuoteCurrency != "EUR" || preferences.Theme != DisplayThemeDark ||
+		!preferences.CompactMode || !preferences.NotificationsEnabled || preferences.NotificationFrequency != NotificationFrequencyDaily ||
+		!preferences.UpdatedAt.Equal(now) {
+		t.Fatalf("unexpected updated preference settings: %+v", preferences)
+	}
+	if repository.updatedSettings.DefaultQuoteCurrency != "EUR" || repository.updatedSettings.Theme != DisplayThemeDark ||
+		!repository.updatedSettings.CompactMode || !repository.updatedSettings.NotificationsEnabled ||
+		repository.updatedSettings.NotificationFrequency != NotificationFrequencyDaily ||
+		repository.preferencesOwnerID != ownerID || repository.preferencesTargetID != ownerID {
+		t.Fatalf("repository settings/owner/target = %+v/%s/%s", repository.updatedSettings, repository.preferencesOwnerID, repository.preferencesTargetID)
+	}
+
+	for _, invalid := range []PreferenceSettings{
+		{DefaultQuoteCurrency: "US", Theme: DisplayThemeSystem, NotificationFrequency: NotificationFrequencyImmediate},
+		{DefaultQuoteCurrency: "USD", Theme: "sepia", NotificationFrequency: NotificationFrequencyImmediate},
+		{DefaultQuoteCurrency: "USD", Theme: DisplayThemeSystem, NotificationFrequency: "weekly"},
+	} {
+		if _, err := service.UpdatePreferenceSettings(context.Background(), ownerID, invalid); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("UpdatePreferenceSettings(%+v) error = %v, want ErrInvalidInput", invalid, err)
+		}
+	}
+	if _, err := service.UpdatePreferenceSettings(context.Background(), uuid.Nil, settings); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("zero owner preference update error = %v, want ErrNotFound", err)
+	}
+	if repository.updatePreferenceSettingsCalls != 1 {
+		t.Fatalf("repository settings update calls=%d, want 1", repository.updatePreferenceSettingsCalls)
+	}
+}
+
 func TestListSessionsUsesBoundedOwnerScopedPagination(t *testing.T) {
 	service, repository, _, now := newTestService(t)
 	ownerID := uuid.New()
@@ -368,31 +411,34 @@ func TestRevokeUserSessionOnlyRevokesOwnedSession(t *testing.T) {
 }
 
 type fakeRepository struct {
-	mu                     sync.Mutex
-	users                  map[string]User
-	refreshByHash          map[string]*fakeRefreshRecord
-	sessions               map[uuid.UUID]bool
-	registeredUser         NewUser
-	session                SessionRecord
-	profile                Profile
-	profileOwnerID         uuid.UUID
-	profileTargetID        uuid.UUID
-	profileErr             error
-	preferences            Preferences
-	preferencesOwnerID     uuid.UUID
-	preferencesTargetID    uuid.UUID
-	preferencesErr         error
-	updatedCurrency        string
-	updatePreferencesCalls int
-	updatePreferencesErr   error
-	activeSessions         []Session
-	listOwnerID            uuid.UUID
-	listTargetID           uuid.UUID
-	listLimit              int32
-	listOffset             int32
-	listCalls              int
-	loginFailureCalls      int
-	loginFailureErr        error
+	mu                            sync.Mutex
+	users                         map[string]User
+	refreshByHash                 map[string]*fakeRefreshRecord
+	sessions                      map[uuid.UUID]bool
+	registeredUser                NewUser
+	session                       SessionRecord
+	profile                       Profile
+	profileOwnerID                uuid.UUID
+	profileTargetID               uuid.UUID
+	profileErr                    error
+	preferences                   Preferences
+	preferencesOwnerID            uuid.UUID
+	preferencesTargetID           uuid.UUID
+	preferencesErr                error
+	updatedCurrency               string
+	updatePreferencesCalls        int
+	updatePreferencesErr          error
+	updatedSettings               PreferenceSettings
+	updatePreferenceSettingsCalls int
+	updatePreferenceSettingsErr   error
+	activeSessions                []Session
+	listOwnerID                   uuid.UUID
+	listTargetID                  uuid.UUID
+	listLimit                     int32
+	listOffset                    int32
+	listCalls                     int
+	loginFailureCalls             int
+	loginFailureErr               error
 }
 
 type fakeRefreshRecord struct {
@@ -469,7 +515,32 @@ func (r *fakeRepository) UpdateUserPreferences(_ context.Context, ownerID, targe
 	if ownerID != targetID {
 		return Preferences{}, ErrNotFound
 	}
-	r.preferences = Preferences{UserID: targetID, DefaultQuoteCurrency: currency, UpdatedAt: updatedAt}
+	r.preferences.UserID = targetID
+	r.preferences.DefaultQuoteCurrency = currency
+	r.preferences.UpdatedAt = updatedAt
+	return r.preferences, nil
+}
+
+func (r *fakeRepository) UpdateUserPreferenceSettings(_ context.Context, ownerID, targetID uuid.UUID, settings PreferenceSettings, updatedAt time.Time) (Preferences, error) {
+	r.updatePreferenceSettingsCalls++
+	r.preferencesOwnerID = ownerID
+	r.preferencesTargetID = targetID
+	r.updatedSettings = settings
+	if r.updatePreferenceSettingsErr != nil {
+		return Preferences{}, r.updatePreferenceSettingsErr
+	}
+	if ownerID != targetID {
+		return Preferences{}, ErrNotFound
+	}
+	r.preferences = Preferences{
+		UserID:                targetID,
+		DefaultQuoteCurrency:  settings.DefaultQuoteCurrency,
+		Theme:                 settings.Theme,
+		CompactMode:           settings.CompactMode,
+		NotificationsEnabled:  settings.NotificationsEnabled,
+		NotificationFrequency: settings.NotificationFrequency,
+		UpdatedAt:             updatedAt,
+	}
 	return r.preferences, nil
 }
 

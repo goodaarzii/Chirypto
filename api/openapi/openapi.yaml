@@ -3,8 +3,8 @@ info:
   title: Chirypto Public API
   version: 1.0.0
   description: >-
-    Password registration, session, profile, initial preference, and watchlist endpoints for the Public API.
-    Browser-cookie sessions, display and notification preferences, email verification, password recovery,
+    Password registration, session, profile, preference, and watchlist endpoints for the Public API.
+    Browser-cookie sessions, email verification, password recovery,
     and MFA are not implemented. Market read responses expose USD data with provider attribution and freshness;
     production display remains disabled until provider terms have been reviewed and the owner explicitly enables it.
 jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
@@ -479,11 +479,74 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /me/preferences:
+    get:
+      operationId: getMyPreferences
+      summary: Read the authenticated user's preferences
+      description: Returns the full preference snapshot for the authenticated principal with documented defaults; response is not cacheable.
+      security:
+        - AccessToken: []
+      responses:
+        '200':
+          description: Current typed preferences
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserPreferences'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    put:
+      operationId: updateMyPreferences
+      summary: Replace the authenticated user's typed preferences
+      description: Replaces all preference fields for the authenticated principal. The quote currency is normalized to uppercase and must contain exactly three ASCII letters; this syntax does not guarantee provider support. Notifications are stored choices only; delivery is not implemented.
+      security:
+        - AccessToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateMyPreferencesRequest'
+      responses:
+        '200':
+          description: Updated typed preferences
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserPreferences'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /users/{user_id}/preferences:
     get:
       operationId: getUserPreferences
       summary: Read the authenticated user's preferences
-      description: Returns only the authenticated user's preferences; a missing or other user's record returns the same 404 response. A user without a stored preference receives USD as the default quote currency.
+      description: Returns only the authenticated user's preferences; a missing or other user's record returns the same 404 response. Users without a stored preference receive the documented defaults.
       security:
         - AccessToken: []
       parameters:
@@ -513,7 +576,7 @@ paths:
     put:
       operationId: updateUserPreferences
       summary: Update the authenticated user's preferences
-      description: Updates the authenticated user's default quote currency. The value is normalized to uppercase and must contain exactly three ASCII letters; this syntax does not guarantee the currency is supported by a market-data provider.
+      description: Updates only the authenticated user's default quote currency, preserving any stored display and notification choices. The value is normalized to uppercase and must contain exactly three ASCII letters; this syntax does not guarantee the currency is supported by a market-data provider.
       security:
         - AccessToken: []
       parameters:
@@ -1050,12 +1113,37 @@ components:
           type: string
           pattern: '^[A-Za-z]{3}$'
           description: Three ASCII letters; normalized to uppercase. Provider support is not implied.
+    UpdateMyPreferencesRequest:
+      type: object
+      additionalProperties: false
+      required: [default_quote_currency, theme, compact_mode, notifications_enabled, notification_frequency]
+      properties:
+        default_quote_currency:
+          type: string
+          pattern: '^[A-Za-z]{3}$'
+          description: Three ASCII letters; normalized to uppercase. Provider support is not implied.
+        theme:
+          type: string
+          enum: [system, light, dark]
+        compact_mode:
+          type: boolean
+        notifications_enabled:
+          type: boolean
+          description: Stored opt-in setting only; notification delivery is not implemented.
+        notification_frequency:
+          type: string
+          enum: [immediate, daily, never]
+          description: Stored preference only; no notification delivery or alert evaluation is performed.
     UserPreferences:
       type: object
       additionalProperties: false
       required:
         - user_id
         - default_quote_currency
+        - theme
+        - compact_mode
+        - notifications_enabled
+        - notification_frequency
         - updated_at
       properties:
         user_id:
@@ -1065,6 +1153,22 @@ components:
           type: string
           pattern: '^[A-Z]{3}$'
           default: USD
+        theme:
+          type: string
+          enum: [system, light, dark]
+          default: system
+        compact_mode:
+          type: boolean
+          default: false
+        notifications_enabled:
+          type: boolean
+          default: false
+          description: Stored opt-in setting only; notification delivery is not implemented.
+        notification_frequency:
+          type: string
+          enum: [immediate, daily, never]
+          default: immediate
+          description: Stored preference only; no notification delivery or alert evaluation is performed.
         updated_at:
           type: string
           format: date-time

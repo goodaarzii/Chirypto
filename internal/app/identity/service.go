@@ -180,6 +180,46 @@ func (s *Service) UpdatePreferences(ctx context.Context, ownerID, targetID uuid.
 	return preferences, nil
 }
 
+func (s *Service) UpdatePreferenceSettings(ctx context.Context, ownerID uuid.UUID, settings PreferenceSettings) (Preferences, error) {
+	if err := requireOwner(ownerID, ownerID); err != nil {
+		return Preferences{}, err
+	}
+	currency, err := normalizeQuoteCurrency(settings.DefaultQuoteCurrency)
+	if err != nil {
+		return Preferences{}, err
+	}
+	if !validDisplayTheme(settings.Theme) || !validNotificationFrequency(settings.NotificationFrequency) {
+		return Preferences{}, ErrInvalidInput
+	}
+	settings.DefaultQuoteCurrency = currency
+	preferences, err := s.repository.UpdateUserPreferenceSettings(ctx, ownerID, ownerID, settings, s.now().UTC())
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return Preferences{}, ErrNotFound
+		}
+		return Preferences{}, dependencyError("update user preference settings", err)
+	}
+	return preferences, nil
+}
+
+func validDisplayTheme(theme DisplayTheme) bool {
+	switch theme {
+	case DisplayThemeSystem, DisplayThemeLight, DisplayThemeDark:
+		return true
+	default:
+		return false
+	}
+}
+
+func validNotificationFrequency(frequency NotificationFrequency) bool {
+	switch frequency {
+	case NotificationFrequencyImmediate, NotificationFrequencyDaily, NotificationFrequencyNever:
+		return true
+	default:
+		return false
+	}
+}
+
 func normalizeQuoteCurrency(value string) (string, error) {
 	currency := strings.ToUpper(strings.TrimSpace(value))
 	if len(currency) != 3 {
@@ -409,19 +449,19 @@ func (s *Service) newSession(userID uuid.UUID, email string, now time.Time) (Tok
 		return TokenPair{}, SessionRecord{}, fmt.Errorf("issue access token: %w", err)
 	}
 	return TokenPair{
-		UserID:       userID,
-		Email:        email,
-		AccessToken:  accessToken,
-		RefreshToken: refreshToken,
-		ExpiresIn:    int64(accessExpiresAt.Sub(now).Seconds()),
-	}, SessionRecord{
-		ID:               sessionID,
-		UserID:           userID,
-		CreatedAt:        now,
-		ExpiresAt:        now.Add(SessionLifetime),
-		RefreshTokenID:   refreshRecord.ID,
-		RefreshTokenHash: refreshRecord.Hash,
-	}, nil
+			UserID:       userID,
+			Email:        email,
+			AccessToken:  accessToken,
+			RefreshToken: refreshToken,
+			ExpiresIn:    int64(accessExpiresAt.Sub(now).Seconds()),
+		}, SessionRecord{
+			ID:               sessionID,
+			UserID:           userID,
+			CreatedAt:        now,
+			ExpiresAt:        now.Add(SessionLifetime),
+			RefreshTokenID:   refreshRecord.ID,
+			RefreshTokenHash: refreshRecord.Hash,
+		}, nil
 }
 
 func newRefreshToken(sessionID uuid.UUID, now time.Time) (string, RefreshTokenRecord, error) {

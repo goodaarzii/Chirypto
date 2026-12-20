@@ -18,8 +18,9 @@ var (
 )
 
 const (
-	AccessTokenLifetime = 15 * time.Minute
-	SessionLifetime     = 30 * 24 * time.Hour
+	AccessTokenLifetime  = 15 * time.Minute
+	SessionLifetime      = 30 * 24 * time.Hour
+	DefaultQuoteCurrency = "USD"
 
 	DefaultSessionPageSize = 50
 	MaximumSessionPageSize = 100
@@ -35,6 +36,7 @@ const (
 	AuditRefreshRotated        AuditEventType = "refresh_rotated"
 	AuditRefreshReuseDetected  AuditEventType = "refresh_reuse_detected"
 	AuditSessionRevoked        AuditEventType = "session_revoked"
+	AuditPreferencesUpdated    AuditEventType = "preferences_updated"
 )
 
 type User struct {
@@ -50,10 +52,45 @@ type Profile struct {
 	CreatedAt time.Time
 }
 
+type DisplayTheme string
+
+const (
+	DisplayThemeSystem DisplayTheme = "system"
+	DisplayThemeLight  DisplayTheme = "light"
+	DisplayThemeDark   DisplayTheme = "dark"
+)
+
+type NotificationFrequency string
+
+const (
+	NotificationFrequencyImmediate NotificationFrequency = "immediate"
+	NotificationFrequencyDaily     NotificationFrequency = "daily"
+	NotificationFrequencyNever     NotificationFrequency = "never"
+)
+
+const (
+	DefaultDisplayTheme          = DisplayThemeSystem
+	DefaultCompactMode           = false
+	DefaultNotificationsEnabled  = false
+	DefaultNotificationFrequency = NotificationFrequencyImmediate
+)
+
 type Preferences struct {
-	UserID               uuid.UUID
-	DefaultQuoteCurrency string
-	UpdatedAt            time.Time
+	UserID                uuid.UUID
+	DefaultQuoteCurrency  string
+	Theme                 DisplayTheme
+	CompactMode           bool
+	NotificationsEnabled  bool
+	NotificationFrequency NotificationFrequency
+	UpdatedAt             time.Time
+}
+
+type PreferenceSettings struct {
+	DefaultQuoteCurrency  string
+	Theme                 DisplayTheme
+	CompactMode           bool
+	NotificationsEnabled  bool
+	NotificationFrequency NotificationFrequency
 }
 
 type Session struct {
@@ -129,6 +166,7 @@ type Repository interface {
 	UserProfile(context.Context, uuid.UUID, uuid.UUID) (Profile, error)
 	UserPreferences(context.Context, uuid.UUID, uuid.UUID) (Preferences, error)
 	UpdateUserPreferences(context.Context, uuid.UUID, uuid.UUID, string, time.Time) (Preferences, error)
+	UpdateUserPreferenceSettings(context.Context, uuid.UUID, uuid.UUID, PreferenceSettings, time.Time) (Preferences, error)
 	ListActiveSessions(context.Context, uuid.UUID, uuid.UUID, time.Time, int32, int32) ([]Session, error)
 	CreateSession(context.Context, SessionRecord) error
 	RefreshTokenByHash(context.Context, []byte) (RefreshTokenState, error)

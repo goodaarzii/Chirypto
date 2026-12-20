@@ -36,6 +36,7 @@ type Querier interface {
 	LockWatchlistForOwner(ctx context.Context, arg LockWatchlistForOwnerParams) (Watchlist, error)
 	LockWatchlistOwner(ctx context.Context, ownerID pgtype.UUID) (pgtype.UUID, error)
 	RecordAuthAuditEvent(ctx context.Context, arg RecordAuthAuditEventParams) error
+	RecordUserPreferenceAuditEvent(ctx context.Context, arg RecordUserPreferenceAuditEventParams) error
 	RecordWatchlistAuditEvent(ctx context.Context, arg RecordWatchlistAuditEventParams) error
 	RenameWatchlist(ctx context.Context, arg RenameWatchlistParams) (Watchlist, error)
 	ReorderWatchlistItems(ctx context.Context, arg ReorderWatchlistItemsParams) (int64, error)
@@ -43,7 +44,8 @@ type Querier interface {
 	RevokeSessionFamily(ctx context.Context, arg RevokeSessionFamilyParams) error
 	TouchWatchlist(ctx context.Context, arg TouchWatchlistParams) error
 	UpdateSessionLastUsed(ctx context.Context, arg UpdateSessionLastUsedParams) error
-	UpsertUserPreferences(ctx context.Context, arg UpsertUserPreferencesParams) (UserPreference, error)
+	UpsertUserPreferenceSettings(ctx context.Context, arg UpsertUserPreferenceSettingsParams) (UpsertUserPreferenceSettingsRow, error)
+	UpsertUserPreferences(ctx context.Context, arg UpsertUserPreferencesParams) (UpsertUserPreferencesRow, error)
 }
 
 var _ Querier = (*Queries)(nil)

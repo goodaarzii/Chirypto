@@ -46,9 +46,20 @@ type User struct {
 }
 
 type UserPreference struct {
-	UserID               pgtype.UUID        `json:"user_id"`
-	DefaultQuoteCurrency string             `json:"default_quote_currency"`
-	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+	UserID                pgtype.UUID        `json:"user_id"`
+	DefaultQuoteCurrency  string             `json:"default_quote_currency"`
+	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
+	Theme                 string             `json:"theme"`
+	CompactMode           bool               `json:"compact_mode"`
+	NotificationsEnabled  bool               `json:"notifications_enabled"`
+	NotificationFrequency string             `json:"notification_frequency"`
+}
+
+type UserPreferenceAuditEvent struct {
+	ID         pgtype.UUID        `json:"id"`
+	OwnerID    pgtype.UUID        `json:"owner_id"`
+	EventType  string             `json:"event_type"`
+	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
 }
 
 type Watchlist struct {

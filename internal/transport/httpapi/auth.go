@@ -33,6 +33,7 @@ type AuthService interface {
 	GetProfile(context.Context, uuid.UUID, uuid.UUID) (identity.Profile, error)
 	GetPreferences(context.Context, uuid.UUID, uuid.UUID) (identity.Preferences, error)
 	UpdatePreferences(context.Context, uuid.UUID, uuid.UUID, string) (identity.Preferences, error)
+	UpdatePreferenceSettings(context.Context, uuid.UUID, identity.PreferenceSettings) (identity.Preferences, error)
 	ListSessions(context.Context, uuid.UUID, uuid.UUID, int, int) (identity.SessionPage, error)
 	RevokeUserSession(context.Context, uuid.UUID, uuid.UUID, uuid.UUID) error
 }
@@ -80,10 +81,22 @@ type preferencesRequest struct {
 	DefaultQuoteCurrency string `json:"default_quote_currency"`
 }
 
+type preferenceSettingsRequest struct {
+	DefaultQuoteCurrency  string                         `json:"default_quote_currency"`
+	Theme                 identity.DisplayTheme          `json:"theme"`
+	CompactMode           *bool                          `json:"compact_mode"`
+	NotificationsEnabled  *bool                          `json:"notifications_enabled"`
+	NotificationFrequency identity.NotificationFrequency `json:"notification_frequency"`
+}
+
 type preferencesResponse struct {
-	UserID               string    `json:"user_id"`
-	DefaultQuoteCurrency string    `json:"default_quote_currency"`
-	UpdatedAt            time.Time `json:"updated_at"`
+	UserID                string                         `json:"user_id"`
+	DefaultQuoteCurrency  string                         `json:"default_quote_currency"`
+	Theme                 identity.DisplayTheme          `json:"theme"`
+	CompactMode           bool                           `json:"compact_mode"`
+	NotificationsEnabled  bool                           `json:"notifications_enabled"`
+	NotificationFrequency identity.NotificationFrequency `json:"notification_frequency"`
+	UpdatedAt             time.Time                      `json:"updated_at"`
 }
 
 type sessionResponse struct {
@@ -127,6 +140,7 @@ func (h *AuthHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/auth/refresh", h.refresh)
 	mux.HandleFunc("/api/v1/auth/logout", h.logout)
 	mux.Handle("/api/v1/users/", h.RequireAuthentication(http.HandlerFunc(h.userResource)))
+	mux.Handle("/api/v1/me/preferences", h.RequireAuthentication(http.HandlerFunc(h.selfPreferences)))
 	mux.Handle("/api/v1/me/realtime/ticket", h.browserTicketOriginGate(h.RequireAuthentication(http.HandlerFunc(h.issueRealtimeTicket))))
 }
 
@@ -449,12 +463,79 @@ func (h *AuthHandler) preferences(w http.ResponseWriter, r *http.Request, rawUse
 		}
 		return
 	}
+	writePreferencesResponse(w, preferences)
+}
+
+func (h *AuthHandler) selfPreferences(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPut {
+		writeFault(w, r, apierror.MethodNotAllowed, nil)
+		return
+	}
+	if r.URL.RawQuery != "" {
+		writeFault(w, r, apierror.BadRequest, errors.New("preferences endpoint does not accept query parameters"))
+		return
+	}
+	principal, ok := PrincipalFromContext(r.Context())
+	if !ok {
+		writeBearerFault(w, r, apierror.Unauthenticated, identity.ErrInvalidToken)
+		return
+	}
+	if !h.allow(w, r, "preferences-user", principal.UserID.String(), 60, time.Minute) {
+		return
+	}
+	var preferences identity.Preferences
+	var err error
+	if r.Method == http.MethodGet {
+		preferences, err = h.service.GetPreferences(r.Context(), principal.UserID, principal.UserID)
+	} else {
+		var request preferenceSettingsRequest
+		if err := decodeJSON(w, r, &request); err != nil {
+			writeDecodeError(w, r, err)
+			return
+		}
+		if request.CompactMode == nil || request.NotificationsEnabled == nil {
+			writeFault(w, r, apierror.BadRequest, identity.ErrInvalidInput)
+			return
+		}
+		preferences, err = h.service.UpdatePreferenceSettings(r.Context(), principal.UserID, identity.PreferenceSettings{
+			DefaultQuoteCurrency:  request.DefaultQuoteCurrency,
+			Theme:                 request.Theme,
+			CompactMode:           *request.CompactMode,
+			NotificationsEnabled:  *request.NotificationsEnabled,
+			NotificationFrequency: request.NotificationFrequency,
+		})
+	}
+	if err != nil {
+		writePreferenceFault(w, r, err)
+		return
+	}
+	writePreferencesResponse(w, preferences)
+}
+
+func writePreferenceFault(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, identity.ErrNotFound):
+		writeFault(w, r, apierror.NotFound, err)
+	case errors.Is(err, identity.ErrInvalidInput):
+		writeFault(w, r, apierror.BadRequest, err)
+	case errors.Is(err, identity.ErrUnavailable):
+		writeFault(w, r, apierror.ServiceUnavailable, err)
+	default:
+		writeFault(w, r, apierror.InternalError, err)
+	}
+}
+
+func writePreferencesResponse(w http.ResponseWriter, preferences identity.Preferences) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(preferencesResponse{
-		UserID:               preferences.UserID.String(),
-		DefaultQuoteCurrency: preferences.DefaultQuoteCurrency,
-		UpdatedAt:            preferences.UpdatedAt.UTC(),
+		UserID:                preferences.UserID.String(),
+		DefaultQuoteCurrency:  preferences.DefaultQuoteCurrency,
+		Theme:                 preferences.Theme,
+		CompactMode:           preferences.CompactMode,
+		NotificationsEnabled:  preferences.NotificationsEnabled,
+		NotificationFrequency: preferences.NotificationFrequency,
+		UpdatedAt:             preferences.UpdatedAt.UTC(),
 	}); err != nil {
 		return
 	}

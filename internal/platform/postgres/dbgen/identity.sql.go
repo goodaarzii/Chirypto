@@ -194,6 +194,10 @@ const findUserPreferences = `-- name: FindUserPreferences :one
 SELECT
     u.id,
     COALESCE(p.default_quote_currency, 'USD') AS default_quote_currency,
+    COALESCE(p.theme, 'system') AS theme,
+    COALESCE(p.compact_mode, false) AS compact_mode,
+    COALESCE(p.notifications_enabled, false) AS notifications_enabled,
+    COALESCE(p.notification_frequency, 'immediate') AS notification_frequency,
     COALESCE(p.updated_at, u.updated_at) AS updated_at
 FROM users AS u
 LEFT JOIN user_preferences AS p ON p.user_id = u.id
@@ -208,15 +212,27 @@ type FindUserPreferencesParams struct {
 }
 
 type FindUserPreferencesRow struct {
-	ID                   pgtype.UUID        `json:"id"`
-	DefaultQuoteCurrency string             `json:"default_quote_currency"`
-	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+	ID                    pgtype.UUID        `json:"id"`
+	DefaultQuoteCurrency  string             `json:"default_quote_currency"`
+	Theme                 string             `json:"theme"`
+	CompactMode           bool               `json:"compact_mode"`
+	NotificationsEnabled  bool               `json:"notifications_enabled"`
+	NotificationFrequency string             `json:"notification_frequency"`
+	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
 }
 
 func (q *Queries) FindUserPreferences(ctx context.Context, arg FindUserPreferencesParams) (FindUserPreferencesRow, error) {
 	row := q.db.QueryRow(ctx, findUserPreferences, arg.OwnerID, arg.TargetID)
 	var i FindUserPreferencesRow
-	err := row.Scan(&i.ID, &i.DefaultQuoteCurrency, &i.UpdatedAt)
+	err := row.Scan(
+		&i.ID,
+		&i.DefaultQuoteCurrency,
+		&i.Theme,
+		&i.CompactMode,
+		&i.NotificationsEnabled,
+		&i.NotificationFrequency,
+		&i.UpdatedAt,
+	)
 	return i, err
 }
 
@@ -408,6 +424,33 @@ func (q *Queries) RecordAuthAuditEvent(ctx context.Context, arg RecordAuthAuditE
 	return err
 }
 
+const recordUserPreferenceAuditEvent = `-- name: RecordUserPreferenceAuditEvent :exec
+INSERT INTO user_preference_audit_events (id, owner_id, event_type, occurred_at)
+VALUES (
+    $1,
+    $2,
+    $3,
+    $4
+)
+`
+
+type RecordUserPreferenceAuditEventParams struct {
+	ID         pgtype.UUID        `json:"id"`
+	OwnerID    pgtype.UUID        `json:"owner_id"`
+	EventType  string             `json:"event_type"`
+	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
+}
+
+func (q *Queries) RecordUserPreferenceAuditEvent(ctx context.Context, arg RecordUserPreferenceAuditEventParams) error {
+	_, err := q.db.Exec(ctx, recordUserPreferenceAuditEvent,
+		arg.ID,
+		arg.OwnerID,
+		arg.EventType,
+		arg.OccurredAt,
+	)
+	return err
+}
+
 const revokeSession = `-- name: RevokeSession :execrows
 UPDATE sessions
 SET revoked_at = $3
@@ -456,6 +499,83 @@ func (q *Queries) UpdateSessionLastUsed(ctx context.Context, arg UpdateSessionLa
 	return err
 }
 
+const upsertUserPreferenceSettings = `-- name: UpsertUserPreferenceSettings :one
+INSERT INTO user_preferences (
+    user_id,
+    default_quote_currency,
+    theme,
+    compact_mode,
+    notifications_enabled,
+    notification_frequency,
+    updated_at
+)
+SELECT
+    u.id,
+    $1,
+    $2,
+    $3,
+    $4,
+    $5,
+    $6
+FROM users AS u
+WHERE u.id = $7
+  AND u.id = $8
+  AND u.disabled_at IS NULL
+ON CONFLICT (user_id) DO UPDATE
+SET default_quote_currency = EXCLUDED.default_quote_currency,
+    theme = EXCLUDED.theme,
+    compact_mode = EXCLUDED.compact_mode,
+    notifications_enabled = EXCLUDED.notifications_enabled,
+    notification_frequency = EXCLUDED.notification_frequency,
+    updated_at = EXCLUDED.updated_at
+RETURNING user_id, default_quote_currency, theme, compact_mode, notifications_enabled, notification_frequency, updated_at
+`
+
+type UpsertUserPreferenceSettingsParams struct {
+	DefaultQuoteCurrency  string             `json:"default_quote_currency"`
+	Theme                 string             `json:"theme"`
+	CompactMode           bool               `json:"compact_mode"`
+	NotificationsEnabled  bool               `json:"notifications_enabled"`
+	NotificationFrequency string             `json:"notification_frequency"`
+	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
+	OwnerID               pgtype.UUID        `json:"owner_id"`
+	TargetID              pgtype.UUID        `json:"target_id"`
+}
+
+type UpsertUserPreferenceSettingsRow struct {
+	UserID                pgtype.UUID        `json:"user_id"`
+	DefaultQuoteCurrency  string             `json:"default_quote_currency"`
+	Theme                 string             `json:"theme"`
+	CompactMode           bool               `json:"compact_mode"`
+	NotificationsEnabled  bool               `json:"notifications_enabled"`
+	NotificationFrequency string             `json:"notification_frequency"`
+	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) UpsertUserPreferenceSettings(ctx context.Context, arg UpsertUserPreferenceSettingsParams) (UpsertUserPreferenceSettingsRow, error) {
+	row := q.db.QueryRow(ctx, upsertUserPreferenceSettings,
+		arg.DefaultQuoteCurrency,
+		arg.Theme,
+		arg.CompactMode,
+		arg.NotificationsEnabled,
+		arg.NotificationFrequency,
+		arg.UpdatedAt,
+		arg.OwnerID,
+		arg.TargetID,
+	)
+	var i UpsertUserPreferenceSettingsRow
+	err := row.Scan(
+		&i.UserID,
+		&i.DefaultQuoteCurrency,
+		&i.Theme,
+		&i.CompactMode,
+		&i.NotificationsEnabled,
+		&i.NotificationFrequency,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const upsertUserPreferences = `-- name: UpsertUserPreferences :one
 INSERT INTO user_preferences (user_id, default_quote_currency, updated_at)
 SELECT u.id, $1, $2
@@ -466,7 +586,7 @@ WHERE u.id = $3
 ON CONFLICT (user_id) DO UPDATE
 SET default_quote_currency = EXCLUDED.default_quote_currency,
     updated_at = EXCLUDED.updated_at
-RETURNING user_id, default_quote_currency, updated_at
+RETURNING user_id, default_quote_currency, theme, compact_mode, notifications_enabled, notification_frequency, updated_at
 `
 
 type UpsertUserPreferencesParams struct {
@@ -476,14 +596,32 @@ type UpsertUserPreferencesParams struct {
 	TargetID             pgtype.UUID        `json:"target_id"`
 }
 
-func (q *Queries) UpsertUserPreferences(ctx context.Context, arg UpsertUserPreferencesParams) (UserPreference, error) {
+type UpsertUserPreferencesRow struct {
+	UserID                pgtype.UUID        `json:"user_id"`
+	DefaultQuoteCurrency  string             `json:"default_quote_currency"`
+	Theme                 string             `json:"theme"`
+	CompactMode           bool               `json:"compact_mode"`
+	NotificationsEnabled  bool               `json:"notifications_enabled"`
+	NotificationFrequency string             `json:"notification_frequency"`
+	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) UpsertUserPreferences(ctx context.Context, arg UpsertUserPreferencesParams) (UpsertUserPreferencesRow, error) {
 	row := q.db.QueryRow(ctx, upsertUserPreferences,
 		arg.DefaultQuoteCurrency,
 		arg.UpdatedAt,
 		arg.OwnerID,
 		arg.TargetID,
 	)
-	var i UserPreference
-	err := row.Scan(&i.UserID, &i.DefaultQuoteCurrency, &i.UpdatedAt)
+	var i UpsertUserPreferencesRow
+	err := row.Scan(
+		&i.UserID,
+		&i.DefaultQuoteCurrency,
+		&i.Theme,
+		&i.CompactMode,
+		&i.NotificationsEnabled,
+		&i.NotificationFrequency,
+		&i.UpdatedAt,
+	)
 	return i, err
 }

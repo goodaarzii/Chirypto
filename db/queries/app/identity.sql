@@ -17,6 +17,10 @@ WHERE id = sqlc.arg(owner_id)
 SELECT
     u.id,
     COALESCE(p.default_quote_currency, 'USD') AS default_quote_currency,
+    COALESCE(p.theme, 'system') AS theme,
+    COALESCE(p.compact_mode, false) AS compact_mode,
+    COALESCE(p.notifications_enabled, false) AS notifications_enabled,
+    COALESCE(p.notification_frequency, 'immediate') AS notification_frequency,
     COALESCE(p.updated_at, u.updated_at) AS updated_at
 FROM users AS u
 LEFT JOIN user_preferences AS p ON p.user_id = u.id
@@ -34,7 +38,38 @@ WHERE u.id = sqlc.arg(owner_id)
 ON CONFLICT (user_id) DO UPDATE
 SET default_quote_currency = EXCLUDED.default_quote_currency,
     updated_at = EXCLUDED.updated_at
-RETURNING user_id, default_quote_currency, updated_at;
+RETURNING user_id, default_quote_currency, theme, compact_mode, notifications_enabled, notification_frequency, updated_at;
+
+-- name: UpsertUserPreferenceSettings :one
+INSERT INTO user_preferences (
+    user_id,
+    default_quote_currency,
+    theme,
+    compact_mode,
+    notifications_enabled,
+    notification_frequency,
+    updated_at
+)
+SELECT
+    u.id,
+    sqlc.arg(default_quote_currency),
+    sqlc.arg(theme),
+    sqlc.arg(compact_mode),
+    sqlc.arg(notifications_enabled),
+    sqlc.arg(notification_frequency),
+    sqlc.arg(updated_at)
+FROM users AS u
+WHERE u.id = sqlc.arg(owner_id)
+  AND u.id = sqlc.arg(target_id)
+  AND u.disabled_at IS NULL
+ON CONFLICT (user_id) DO UPDATE
+SET default_quote_currency = EXCLUDED.default_quote_currency,
+    theme = EXCLUDED.theme,
+    compact_mode = EXCLUDED.compact_mode,
+    notifications_enabled = EXCLUDED.notifications_enabled,
+    notification_frequency = EXCLUDED.notification_frequency,
+    updated_at = EXCLUDED.updated_at
+RETURNING user_id, default_quote_currency, theme, compact_mode, notifications_enabled, notification_frequency, updated_at;
 
 -- name: ListActiveSessions :many
 SELECT s.id, s.created_at, s.last_used_at, s.expires_at
@@ -119,6 +154,15 @@ VALUES (
     sqlc.arg(event_type),
     sqlc.narg(user_id)::uuid,
     sqlc.narg(session_id)::uuid,
+    sqlc.arg(occurred_at)
+);
+
+-- name: RecordUserPreferenceAuditEvent :exec
+INSERT INTO user_preference_audit_events (id, owner_id, event_type, occurred_at)
+VALUES (
+    sqlc.arg(id),
+    sqlc.arg(owner_id),
+    sqlc.arg(event_type),
     sqlc.arg(occurred_at)
 );
 
