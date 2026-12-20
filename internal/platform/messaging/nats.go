@@ -9,7 +9,13 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
-const MarketQuoteUpdatedSubject = "market.quote.updated.v1"
+const (
+	MarketQuoteUpdatedSubject   = "market.quote.updated.v1"
+	AlertRuleUpsertedSubject    = "app.alert_rule.upserted.v1"
+	AlertRuleDeletedSubject     = "app.alert_rule.deleted.v1"
+	AlertTriggeredSubject       = "alert.triggered.v1"
+	NotificationDeliverySubject = "notification.delivery.updated.v1"
+)
 
 type Settings struct {
 	ConnectTimeout time.Duration
@@ -65,7 +71,7 @@ func (c *Client) Publish(ctx context.Context, subject, messageID string, body []
 	if ctx == nil {
 		return errors.New("NATS publish context is required")
 	}
-	if subject != "market.quote.updated.v1" {
+	if !supportedPublishSubject(subject) {
 		return errors.New("NATS publish subject is unsupported")
 	}
 	id, err := uuid.Parse(messageID)
@@ -93,6 +99,16 @@ func (c *Client) Publish(ctx context.Context, subject, messageID string, body []
 		return errors.New("NATS JetStream publish failed")
 	}
 	return nil
+}
+
+func supportedPublishSubject(subject string) bool {
+	switch subject {
+	case MarketQuoteUpdatedSubject, AlertRuleUpsertedSubject, AlertRuleDeletedSubject,
+		AlertTriggeredSubject, NotificationDeliverySubject:
+		return true
+	default:
+		return false
+	}
 }
 
 // Subscribe registers an independent Core NATS subscription for one gateway replica.

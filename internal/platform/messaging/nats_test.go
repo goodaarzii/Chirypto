@@ -15,6 +15,7 @@ func TestPublishValidatesQuoteEventBeforeConnection(t *testing.T) {
 		body      []byte
 	}{
 		{name: "unsupported subject", subject: "market.anything.v1", messageID: uuid.NewString(), body: []byte(`{}`)},
+		{name: "unsupported alert subject", subject: "app.alert_rule.unknown.v1", messageID: uuid.NewString(), body: []byte(`{}`)},
 		{name: "invalid message ID", subject: "market.quote.updated.v1", messageID: "not-a-uuid", body: []byte(`{}`)},
 		{name: "empty body", subject: "market.quote.updated.v1", messageID: uuid.NewString()},
 		{name: "oversized body", subject: "market.quote.updated.v1", messageID: uuid.NewString(), body: make([]byte, 64*1024+1)},
@@ -26,6 +27,16 @@ func TestPublishValidatesQuoteEventBeforeConnection(t *testing.T) {
 				t.Fatal("expected invalid publish request to be rejected before connecting")
 			}
 		})
+	}
+}
+
+func TestPublishAllowsDocumentedAlertRuleSubjectsBeforeConnection(t *testing.T) {
+	client := &Client{}
+	for _, subject := range []string{AlertRuleUpsertedSubject, AlertRuleDeletedSubject} {
+		err := client.Publish(context.Background(), subject, uuid.NewString(), []byte(`{}`))
+		if err == nil || err.Error() != "NATS client is not initialized" {
+			t.Errorf("publish subject %q error=%v, want initialized client error", subject, err)
+		}
 	}
 }
 

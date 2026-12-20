@@ -26,16 +26,18 @@ const (
 )
 
 type Repository struct {
-	pool *pgxpool.Pool
+	pool    *pgxpool.Pool
+	queries *dbgen.Queries
 }
 
 var _ appalert.Repository = (*Repository)(nil)
+var _ appalert.RuleOutboxStore = (*Repository)(nil)
 
 func New(pool *pgxpool.Pool) (*Repository, error) {
 	if pool == nil {
 		return nil, errors.New("PostgreSQL pool is required")
 	}
-	return &Repository{pool: pool}, nil
+	return &Repository{pool: pool, queries: dbgen.New(pool)}, nil
 }
 
 func (r *Repository) List(ctx context.Context, ownerID uuid.UUID, limit, offset int32) ([]appalert.Rule, int64, error) {
@@ -118,7 +120,10 @@ func (r *Repository) Create(ctx context.Context, ownerID, idempotencyKey uuid.UU
 		if err != nil {
 			return err
 		}
-		return recordAuditEvent(ctx, queries, ownerID, id, auditRuleCreated, now)
+		if err := recordAuditEvent(ctx, queries, ownerID, id, auditRuleCreated, now); err != nil {
+			return err
+		}
+		return recordRuleUpsertedEvent(ctx, queries, result)
 	})
 	if err != nil {
 		return appalert.Rule{}, err
@@ -166,6 +171,9 @@ func (r *Repository) Update(ctx context.Context, ownerID, ruleID uuid.UUID, inpu
 		if err := recordAuditEvent(ctx, queries, ownerID, ruleID, auditRuleUpdated, now); err != nil {
 			return err
 		}
+		if err := recordRuleUpsertedEvent(ctx, queries, result); err != nil {
+			return err
+		}
 		changed = true
 		return nil
 	})
@@ -192,11 +200,15 @@ func (r *Repository) Delete(ctx context.Context, ownerID, ruleID uuid.UUID, now 
 		if err != nil {
 			return fmt.Errorf("soft-delete alert rule: %w", err)
 		}
-		if _, err := ruleFromDB(row.ID, row.OwnerID, row.AssetID, row.RuleType, row.Threshold, row.QuoteCurrency,
-			row.CooldownSeconds, row.Revision, row.CreatedAt, row.UpdatedAt, ownerID); err != nil {
+		deletedRule, err := ruleFromDB(row.ID, row.OwnerID, row.AssetID, row.RuleType, row.Threshold, row.QuoteCurrency,
+			row.CooldownSeconds, row.Revision, row.CreatedAt, row.UpdatedAt, ownerID)
+		if err != nil {
 			return err
 		}
 		if err := recordAuditEvent(ctx, queries, ownerID, ruleID, auditRuleDeleted, now); err != nil {
+			return err
+		}
+		if err := recordRuleDeletedEvent(ctx, queries, deletedRule); err != nil {
 			return err
 		}
 		deleted = true
@@ -258,6 +270,111 @@ func recordAuditEvent(ctx context.Context, queries *dbgen.Queries, ownerID, rule
 		EventType: eventType, OccurredAt: timestampValue(occurredAt),
 	}); err != nil {
 		return fmt.Errorf("insert alert rule audit event: %w", err)
+	}
+	return nil
+}
+
+func recordRuleUpsertedEvent(ctx context.Context, queries *dbgen.Queries, rule appalert.Rule) error {
+	eventID, err := uuid.NewRandom()
+	if err != nil {
+		return fmt.Errorf("generate alert rule outbox event ID: %w", err)
+	}
+	event, err := appalert.NewRuleUpsertedEvent(eventID, rule)
+	if err != nil {
+		return fmt.Errorf("build alert rule upsert event: %w", err)
+	}
+	return insertRuleOutboxEvent(ctx, queries, event)
+}
+
+func recordRuleDeletedEvent(ctx context.Context, queries *dbgen.Queries, rule appalert.Rule) error {
+	eventID, err := uuid.NewRandom()
+	if err != nil {
+		return fmt.Errorf("generate alert rule outbox event ID: %w", err)
+	}
+	event, err := appalert.NewRuleDeletedEvent(eventID, rule, rule.UpdatedAt)
+	if err != nil {
+		return fmt.Errorf("build alert rule deletion event: %w", err)
+	}
+	return insertRuleOutboxEvent(ctx, queries, event)
+}
+
+func insertRuleOutboxEvent(ctx context.Context, queries *dbgen.Queries, event appalert.RuleOutboxEvent) error {
+	if err := event.Validate(); err != nil {
+		return fmt.Errorf("validate alert rule outbox event: %w", err)
+	}
+	if err := queries.CreateAlertRuleOutboxEvent(ctx, dbgen.CreateAlertRuleOutboxEventParams{
+		ID: uuidValue(event.ID), EventType: event.EventType, OccurredAt: timestampValue(event.OccurredAt), EventBody: event.Body,
+	}); err != nil {
+		return fmt.Errorf("insert alert rule outbox event: %w", err)
+	}
+	return nil
+}
+
+func (r *Repository) ClaimPendingRuleEvents(ctx context.Context, claimID uuid.UUID, now, leaseUntil time.Time, limit int) ([]appalert.RuleOutboxEvent, error) {
+	if r == nil || r.queries == nil {
+		return nil, errors.New("PostgreSQL alert repository is not initialized")
+	}
+	if ctx == nil || claimID == uuid.Nil || now.IsZero() || !leaseUntil.After(now) || limit <= 0 || limit > 100 {
+		return nil, errors.New("alert rule outbox claim is invalid")
+	}
+	rows, err := r.queries.ClaimAlertRuleOutboxEvents(ctx, dbgen.ClaimAlertRuleOutboxEventsParams{
+		LeaseToken: uuidValue(claimID), LeaseExpiresAt: timestampValue(leaseUntil),
+		Now: timestampValue(now), BatchSize: int32(limit),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("claim pending alert rule events: %w", err)
+	}
+	events := make([]appalert.RuleOutboxEvent, 0, len(rows))
+	for _, row := range rows {
+		eventID, err := uuidValueFromDB(row.ID)
+		if err != nil {
+			return nil, fmt.Errorf("decode claimed alert rule event ID: %w", err)
+		}
+		if !row.OccurredAt.Valid || row.Attempts < 1 {
+			return nil, errors.New("claimed alert rule event metadata is invalid")
+		}
+		events = append(events, appalert.RuleOutboxEvent{
+			ID: eventID, EventType: row.EventType, OccurredAt: row.OccurredAt.Time.UTC(),
+			Body: append([]byte(nil), row.EventBody...), Attempts: row.Attempts,
+		})
+	}
+	return events, nil
+}
+
+func (r *Repository) MarkRuleEventPublished(ctx context.Context, eventID, claimID uuid.UUID, publishedAt time.Time) error {
+	if r == nil || r.queries == nil {
+		return errors.New("PostgreSQL alert repository is not initialized")
+	}
+	if ctx == nil || eventID == uuid.Nil || claimID == uuid.Nil || publishedAt.IsZero() {
+		return errors.New("alert rule outbox published acknowledgement is invalid")
+	}
+	rowsAffected, err := r.queries.MarkAlertRuleOutboxEventPublished(ctx, dbgen.MarkAlertRuleOutboxEventPublishedParams{
+		PublishedAt: timestampValue(publishedAt), ID: uuidValue(eventID), LeaseToken: uuidValue(claimID),
+	})
+	if err != nil {
+		return fmt.Errorf("mark alert rule event published: %w", err)
+	}
+	if rowsAffected != 1 {
+		return errors.New("alert rule outbox claim lease was lost")
+	}
+	return nil
+}
+
+func (r *Repository) ScheduleRuleEventRetry(ctx context.Context, eventID, claimID uuid.UUID, nextAttemptAt time.Time) error {
+	if r == nil || r.queries == nil {
+		return errors.New("PostgreSQL alert repository is not initialized")
+	}
+	if ctx == nil || eventID == uuid.Nil || claimID == uuid.Nil || nextAttemptAt.IsZero() {
+		return errors.New("alert rule retry schedule is invalid")
+	}
+	rowsAffected, err := r.queries.ScheduleAlertRuleOutboxEventRetry(ctx, dbgen.ScheduleAlertRuleOutboxEventRetryParams{
+		NextAttemptAt: timestampValue(nextAttemptAt), ID: uuidValue(eventID), LeaseToken: uuidValue(claimID),
+	})
+	if err != nil {
+		return fmt.Errorf("schedule alert rule event retry: %w", err)
+	}
+	if rowsAffected != 1 {
+		return errors.New("alert rule outbox claim lease was lost")
 	}
 	return nil
 }

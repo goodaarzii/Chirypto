@@ -433,6 +433,15 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 			return httpserver.Run(metricsCtx, cfg.MetricsAddress, metricsRouter, logger)
 		})
 	}
+	if service == config.API && alertRepository != nil && natsClient != nil {
+		relay, err := appalert.NewRuleOutboxRelay(alertRepository, natsClient, appalert.DefaultRuleOutboxRelayConfig(), func(err error) {
+			logger.ErrorContext(ctx, "alert rule outbox relay iteration failed", "error", err)
+		})
+		if err != nil {
+			return fmt.Errorf("initialize alert rule outbox relay: %w", err)
+		}
+		servers = append(servers, relay.Run)
+	}
 	return serveConcurrently(ctx, servers)
 }
 

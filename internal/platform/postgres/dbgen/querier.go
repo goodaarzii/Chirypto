@@ -11,12 +11,14 @@ import (
 )
 
 type Querier interface {
+	ClaimAlertRuleOutboxEvents(ctx context.Context, arg ClaimAlertRuleOutboxEventsParams) ([]ClaimAlertRuleOutboxEventsRow, error)
 	CompactWatchlistItems(ctx context.Context, watchlistID pgtype.UUID) error
 	ConsumeRefreshToken(ctx context.Context, arg ConsumeRefreshTokenParams) (int64, error)
 	CountActiveAlertRulesForOwner(ctx context.Context, ownerID pgtype.UUID) (int64, error)
 	CountWatchlistItems(ctx context.Context, watchlistID pgtype.UUID) (int64, error)
 	CountWatchlistsForOwner(ctx context.Context, ownerID pgtype.UUID) (int64, error)
 	CreateAlertRule(ctx context.Context, arg CreateAlertRuleParams) (CreateAlertRuleRow, error)
+	CreateAlertRuleOutboxEvent(ctx context.Context, arg CreateAlertRuleOutboxEventParams) error
 	CreateRefreshToken(ctx context.Context, arg CreateRefreshTokenParams) error
 	CreateSession(ctx context.Context, arg CreateSessionParams) error
 	CreateUser(ctx context.Context, arg CreateUserParams) error
@@ -41,6 +43,7 @@ type Querier interface {
 	LockRefreshToken(ctx context.Context, tokenHash []byte) (LockRefreshTokenRow, error)
 	LockWatchlistForOwner(ctx context.Context, arg LockWatchlistForOwnerParams) (Watchlist, error)
 	LockWatchlistOwner(ctx context.Context, ownerID pgtype.UUID) (pgtype.UUID, error)
+	MarkAlertRuleOutboxEventPublished(ctx context.Context, arg MarkAlertRuleOutboxEventPublishedParams) (int64, error)
 	RecordAlertRuleAuditEvent(ctx context.Context, arg RecordAlertRuleAuditEventParams) error
 	RecordAuthAuditEvent(ctx context.Context, arg RecordAuthAuditEventParams) error
 	RecordUserPreferenceAuditEvent(ctx context.Context, arg RecordUserPreferenceAuditEventParams) error
@@ -49,6 +52,7 @@ type Querier interface {
 	ReorderWatchlistItems(ctx context.Context, arg ReorderWatchlistItemsParams) (int64, error)
 	RevokeSession(ctx context.Context, arg RevokeSessionParams) (int64, error)
 	RevokeSessionFamily(ctx context.Context, arg RevokeSessionFamilyParams) error
+	ScheduleAlertRuleOutboxEventRetry(ctx context.Context, arg ScheduleAlertRuleOutboxEventRetryParams) (int64, error)
 	SoftDeleteAlertRule(ctx context.Context, arg SoftDeleteAlertRuleParams) (SoftDeleteAlertRuleRow, error)
 	TouchWatchlist(ctx context.Context, arg TouchWatchlistParams) error
 	UpdateAlertRule(ctx context.Context, arg UpdateAlertRuleParams) (UpdateAlertRuleRow, error)

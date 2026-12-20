@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:chirypto:event:app.alert_rule.deleted.v1",
+  "title": "Alert rule deleted v1 payload",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["alert_rule_id", "owner_id", "revision", "deleted_at"],
+  "properties": {
+    "alert_rule_id": { "type": "string", "format": "uuid" },
+    "owner_id": { "type": "string", "format": "uuid" },
+    "revision": { "type": "integer", "minimum": 2 },
+    "deleted_at": { "type": "string", "format": "date-time" }
+  }
+}

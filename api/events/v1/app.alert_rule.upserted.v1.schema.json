@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:chirypto:event:app.alert_rule.upserted.v1",
+  "title": "Alert rule upserted v1 payload",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "alert_rule_id",
+    "owner_id",
+    "revision",
+    "asset_id",
+    "rule_type",
+    "threshold",
+    "quote_currency",
+    "cooldown_seconds",
+    "created_at",
+    "updated_at"
+  ],
+  "properties": {
+    "alert_rule_id": { "type": "string", "format": "uuid" },
+    "owner_id": { "type": "string", "format": "uuid" },
+    "revision": { "type": "integer", "minimum": 1 },
+    "asset_id": { "type": "string", "format": "uuid" },
+    "rule_type": { "enum": ["price_above", "price_below", "percent_up", "percent_down"] },
+    "threshold": { "type": "string", "maxLength": 128, "pattern": "^(?=.*[1-9])(0|[1-9][0-9]*)(\\.[0-9]+)?$" },
+    "quote_currency": { "const": "USD" },
+    "cooldown_seconds": { "type": "integer", "minimum": 60, "maximum": 86400 },
+    "created_at": { "type": "string", "format": "date-time" },
+    "updated_at": { "type": "string", "format": "date-time" }
+  }
+}
