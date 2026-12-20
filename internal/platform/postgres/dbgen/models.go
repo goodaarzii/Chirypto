@@ -8,6 +8,30 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+type AlertRule struct {
+	ID                   pgtype.UUID        `json:"id"`
+	OwnerID              pgtype.UUID        `json:"owner_id"`
+	CreateIdempotencyKey pgtype.UUID        `json:"create_idempotency_key"`
+	CreateRequestHash    []byte             `json:"create_request_hash"`
+	AssetID              pgtype.UUID        `json:"asset_id"`
+	RuleType             string             `json:"rule_type"`
+	Threshold            pgtype.Numeric     `json:"threshold"`
+	QuoteCurrency        string             `json:"quote_currency"`
+	CooldownSeconds      int32              `json:"cooldown_seconds"`
+	Revision             int64              `json:"revision"`
+	CreatedAt            pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt            pgtype.Timestamptz `json:"deleted_at"`
+}
+
+type AlertRuleAuditEvent struct {
+	ID          pgtype.UUID        `json:"id"`
+	OwnerID     pgtype.UUID        `json:"owner_id"`
+	AlertRuleID pgtype.UUID        `json:"alert_rule_id"`
+	EventType   string             `json:"event_type"`
+	OccurredAt  pgtype.Timestamptz `json:"occurred_at"`
+}
+
 type AuthAuditEvent struct {
 	ID         pgtype.UUID        `json:"id"`
 	EventType  string             `json:"event_type"`

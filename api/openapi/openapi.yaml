@@ -3,7 +3,7 @@ info:
   title: Chirypto Public API
   version: 1.0.0
   description: >-
-    Password registration, session, profile, preference, and watchlist endpoints for the Public API.
+    Password registration, session, profile, preference, watchlist, and alert endpoints for the Public API.
     Browser-cookie sessions, email verification, password recovery,
     and MFA are not implemented. Market read responses expose USD data with provider attribution and freshness;
     production display remains disabled until provider terms have been reviewed and the owner explicitly enables it.
@@ -250,6 +250,181 @@ paths:
           $ref: '#/components/responses/Conflict'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /me/alerts:
+    get:
+      operationId: listMyAlerts
+      summary: List the current user's alert rules
+      description: Returns a bounded, owner-scoped page of active alert rules. Percentage alerts use the latest completed UTC daily USD candle from the same provider as the current fresh quote.
+      security:
+        - AccessToken: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 10000
+            default: 0
+      responses:
+        '200':
+          description: Current user's alert rules
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AlertRulePage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    post:
+      operationId: createMyAlert
+      summary: Create an alert rule
+      description: Creates a USD rule for a canonical asset; a user may have at most 100 active rules. Threshold is a positive exact decimal string. Cooldown defaults to 300 seconds and must be between 60 and 86400 seconds. The owner is derived from the bearer principal.
+      security:
+        - AccessToken: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: UUIDv4 retained unchanged for retries; reusing it with different rule input returns 409.
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateAlertRuleRequest'
+      responses:
+        '201':
+          description: Created alert rule
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AlertRule'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /me/alerts/{alert_id}:
+    parameters:
+      - name: alert_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      operationId: getMyAlert
+      summary: Read one of the current user's alert rules
+      security:
+        - AccessToken: []
+      responses:
+        '200':
+          description: Alert rule
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AlertRule'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    patch:
+      operationId: updateMyAlert
+      summary: Update an owned alert rule
+      description: Replaces rule type, threshold, and cooldown; the canonical asset is immutable. Missing and other-owner rules return the same 404 response.
+      security:
+        - AccessToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateAlertRuleRequest'
+      responses:
+        '200':
+          description: Updated alert rule
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AlertRule'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    delete:
+      operationId: deleteMyAlert
+      summary: Delete an owned alert rule
+      security:
+        - AccessToken: []
+      responses:
+        '204':
+          description: Alert rule deleted
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
         '429':
           $ref: '#/components/responses/RateLimited'
         '500':
@@ -1306,6 +1481,107 @@ components:
           minimum: 0
           maximum: 99
         added_at:
+          type: string
+          format: date-time
+    CreateAlertRuleRequest:
+      type: object
+      additionalProperties: false
+      required: [asset_id, rule_type, threshold]
+      properties:
+        asset_id:
+          type: string
+          format: uuid
+          description: Stable canonical Market Data asset ID, not a symbol.
+        rule_type:
+          type: string
+          enum: [price_above, price_below, percent_up, percent_down]
+        threshold:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: '^(?=.*[1-9])(0|[1-9][0-9]*)(\.[0-9]+)?$'
+          description: Positive exact decimal text. Percent thresholds are percentage points (5 means 5%).
+        cooldown_seconds:
+          type: integer
+          minimum: 60
+          maximum: 86400
+          default: 300
+    UpdateAlertRuleRequest:
+      type: object
+      additionalProperties: false
+      required: [rule_type, threshold, cooldown_seconds]
+      properties:
+        rule_type:
+          type: string
+          enum: [price_above, price_below, percent_up, percent_down]
+        threshold:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: '^(?=.*[1-9])(0|[1-9][0-9]*)(\.[0-9]+)?$'
+          description: Positive exact decimal text. Percent thresholds are percentage points (5 means 5%).
+        cooldown_seconds:
+          type: integer
+          minimum: 60
+          maximum: 86400
+    AlertRulePage:
+      type: object
+      additionalProperties: false
+      required: [alerts, total_count, limit, offset, has_more]
+      properties:
+        alerts:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/AlertRule'
+        total_count:
+          type: integer
+          format: int64
+          minimum: 0
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+        offset:
+          type: integer
+          minimum: 0
+          maximum: 10000
+        has_more:
+          type: boolean
+    AlertRule:
+      type: object
+      additionalProperties: false
+      required: [id, asset_id, rule_type, threshold, quote_currency, cooldown_seconds, revision, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        asset_id:
+          type: string
+          format: uuid
+        rule_type:
+          type: string
+          enum: [price_above, price_below, percent_up, percent_down]
+        threshold:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: '^(?=.*[1-9])(0|[1-9][0-9]*)(\.[0-9]+)?$'
+        quote_currency:
+          type: string
+          enum: [USD]
+        cooldown_seconds:
+          type: integer
+          minimum: 60
+          maximum: 86400
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
           type: string
           format: date-time
     MarketOverview:
