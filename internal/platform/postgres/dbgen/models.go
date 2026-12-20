@@ -50,3 +50,18 @@ type UserPreference struct {
 	DefaultQuoteCurrency string             `json:"default_quote_currency"`
 	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
 }
+
+type Watchlist struct {
+	ID        pgtype.UUID        `json:"id"`
+	OwnerID   pgtype.UUID        `json:"owner_id"`
+	Name      string             `json:"name"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
+}
+
+type WatchlistItem struct {
+	WatchlistID pgtype.UUID        `json:"watchlist_id"`
+	AssetID     pgtype.UUID        `json:"asset_id"`
+	Position    int32              `json:"position"`
+	AddedAt     pgtype.Timestamptz `json:"added_at"`
+}

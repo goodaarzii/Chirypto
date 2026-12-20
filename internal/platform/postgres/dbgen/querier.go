@@ -11,21 +11,36 @@ import (
 )
 
 type Querier interface {
+	CompactWatchlistItems(ctx context.Context, watchlistID pgtype.UUID) error
 	ConsumeRefreshToken(ctx context.Context, arg ConsumeRefreshTokenParams) (int64, error)
+	CountWatchlistItems(ctx context.Context, watchlistID pgtype.UUID) (int64, error)
+	CountWatchlistsForOwner(ctx context.Context, ownerID pgtype.UUID) (int64, error)
 	CreateRefreshToken(ctx context.Context, arg CreateRefreshTokenParams) error
 	CreateSession(ctx context.Context, arg CreateSessionParams) error
 	CreateUser(ctx context.Context, arg CreateUserParams) error
+	CreateWatchlist(ctx context.Context, arg CreateWatchlistParams) (Watchlist, error)
+	CreateWatchlistItem(ctx context.Context, arg CreateWatchlistItemParams) (WatchlistItem, error)
+	DeleteWatchlist(ctx context.Context, arg DeleteWatchlistParams) (int64, error)
+	DeleteWatchlistItem(ctx context.Context, arg DeleteWatchlistItemParams) (int64, error)
 	FindRefreshToken(ctx context.Context, tokenHash []byte) (FindRefreshTokenRow, error)
 	FindUnconsumedSuccessorHash(ctx context.Context, id pgtype.UUID) ([]byte, error)
 	FindUserByEmail(ctx context.Context, lower string) (FindUserByEmailRow, error)
 	FindUserPreferences(ctx context.Context, arg FindUserPreferencesParams) (FindUserPreferencesRow, error)
 	FindUserProfile(ctx context.Context, arg FindUserProfileParams) (FindUserProfileRow, error)
+	FindWatchlistItem(ctx context.Context, arg FindWatchlistItemParams) (WatchlistItem, error)
 	IsSessionActive(ctx context.Context, arg IsSessionActiveParams) (bool, error)
 	ListActiveSessions(ctx context.Context, arg ListActiveSessionsParams) ([]ListActiveSessionsRow, error)
+	ListWatchlistItems(ctx context.Context, watchlistID pgtype.UUID) ([]ListWatchlistItemsRow, error)
+	ListWatchlists(ctx context.Context, ownerID pgtype.UUID) ([]ListWatchlistsRow, error)
 	LockRefreshToken(ctx context.Context, tokenHash []byte) (LockRefreshTokenRow, error)
+	LockWatchlistForOwner(ctx context.Context, arg LockWatchlistForOwnerParams) (Watchlist, error)
+	LockWatchlistOwner(ctx context.Context, ownerID pgtype.UUID) (pgtype.UUID, error)
 	RecordAuthAuditEvent(ctx context.Context, arg RecordAuthAuditEventParams) error
+	RenameWatchlist(ctx context.Context, arg RenameWatchlistParams) (Watchlist, error)
+	ReorderWatchlistItems(ctx context.Context, arg ReorderWatchlistItemsParams) (int64, error)
 	RevokeSession(ctx context.Context, arg RevokeSessionParams) (int64, error)
 	RevokeSessionFamily(ctx context.Context, arg RevokeSessionFamilyParams) error
+	TouchWatchlist(ctx context.Context, arg TouchWatchlistParams) error
 	UpdateSessionLastUsed(ctx context.Context, arg UpdateSessionLastUsedParams) error
 	UpsertUserPreferences(ctx context.Context, arg UpsertUserPreferencesParams) (UserPreference, error)
 }
