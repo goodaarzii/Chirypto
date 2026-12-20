@@ -380,6 +380,8 @@ Deliver normal quote updates without pretending to provide tick-level trading fe
 - Gateway memory remains bounded for slow clients.
 - Clients recover with REST snapshot after reconnect.
 
+**Phase 9 completion (2026-12-20): Complete for the Realtime Gateway scope.** All listed milestones and exit criteria are implemented, including browser ticket authentication, bounded cross-replica subscriptions and connections, quote fan-out, heartbeat, metrics/log correlation, and reconnect recovery. Duplicate-event, slow-client, restart/reconnect, live NATS-to-WebSocket delivery, and Redis admission behavior have been verified. Invalid/unauthenticated handshake IP throttling remains the TLS ingress's responsibility and must be configured before public exposure; the gateway does not trust forwarded-IP headers without a reviewed trusted-proxy contract.
+
 ## Phase 10 — Watchlists and preferences
 
 ### Goal
