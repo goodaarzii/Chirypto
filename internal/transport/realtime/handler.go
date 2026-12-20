@@ -33,6 +33,7 @@ const (
 	assetReservationTimeout        = 3 * time.Second
 	assetReservationCleanupTimeout = 2 * time.Second
 	handshakeRateLimitTimeout      = 2 * time.Second
+	inboundMessageLimitTimeout     = 2 * time.Second
 	handshakeRateLimitWindow       = time.Minute
 	assetReservationLeaseGrace     = time.Minute
 	websocketHeartbeatInterval     = 30 * time.Second
@@ -141,6 +142,7 @@ type AssetLookup interface {
 
 type UserAssetLimiter interface {
 	AllowRealtimeHandshake(context.Context, uuid.UUID, int64, time.Duration) (bool, error)
+	AllowRealtimeMessage(context.Context, uuid.UUID, int, int) (bool, error)
 	Reserve(context.Context, uuid.UUID, uuid.UUID, []string, int, time.Time) (bool, error)
 	Release(context.Context, uuid.UUID, uuid.UUID, []string) error
 	ReleaseConnection(context.Context, uuid.UUID, uuid.UUID) error
@@ -403,6 +405,19 @@ func newHandlerWithBrowserTicketPolicy(ctx context.Context, verifier *authjwt.Ve
 				return
 			}
 			if !inboundMessages.Allow(time.Now()) {
+				_ = connection.Close(websocket.StatusPolicyViolation, "message rate exceeded")
+				return
+			}
+			messageLimitContext, cancelMessageLimit := context.WithTimeout(connectionContext, inboundMessageLimitTimeout)
+			allowed, messageLimitErr := userAssetLimiter.AllowRealtimeMessage(
+				messageLimitContext, verified.UserID, messageRatePerSecond, messageBurst,
+			)
+			cancelMessageLimit()
+			if messageLimitErr != nil {
+				_ = connection.Close(websocket.StatusTryAgainLater, "message rate limit unavailable")
+				return
+			}
+			if !allowed {
 				_ = connection.Close(websocket.StatusPolicyViolation, "message rate exceeded")
 				return
 			}

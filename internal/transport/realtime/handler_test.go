@@ -429,6 +429,65 @@ func TestInboundMessageLimiterEnforcesBurstAndRefill(t *testing.T) {
 	}
 }
 
+func TestUserMessageRateLimitIsSharedAcrossConnections(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	userID := uuid.New()
+	token := signTestTokenForUser(t, privateKey, userID, issuedAt, issuedAt.Add(5*time.Minute))
+	limiter := newTestUserAssetLimiter()
+	limiter.messageLimit = 1
+	server := httptest.NewServer(NewHandlerWithHubAndAssetLookupAndMetricsAndUserAssetLimiter(
+		context.Background(), verifier, apprealtime.NewHub(), testAssetLookup{}, nil, limiter,
+	))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	dial := func() *websocket.Conn {
+		connection, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer " + token}},
+		})
+		if err != nil {
+			t.Fatalf("dial realtime websocket: %v", err)
+		}
+		t.Cleanup(func() { _ = connection.CloseNow() })
+		return connection
+	}
+
+	firstConnection := dial()
+	secondConnection := dial()
+	payload := []byte(`{"type":"ping","request_id":"shared-budget"}`)
+	if err := firstConnection.Write(ctx, websocket.MessageText, payload); err != nil {
+		t.Fatalf("write first connection ping: %v", err)
+	}
+	if response := readRealtimeMessage(t, firstConnection, ctx); response.Type != "pong" {
+		t.Fatalf("first connection response = %+v, want pong", response)
+	}
+	if err := secondConnection.Write(ctx, websocket.MessageText, payload); err != nil {
+		t.Fatalf("write second connection ping: %v", err)
+	}
+	if _, _, err := secondConnection.Read(ctx); websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+		t.Fatalf("second connection close status = %v, want policy violation (error %v)", websocket.CloseStatus(err), err)
+	}
+	limiter.mu.Lock()
+	defer limiter.mu.Unlock()
+	if limiter.messageAttempts[userID] != 2 {
+		t.Fatalf("shared user message attempts = %d, want 2", limiter.messageAttempts[userID])
+	}
+}
+
+func TestUserMessageRateLimitFailureClosesConnectionTemporarily(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	limiter := newTestUserAssetLimiter()
+	limiter.messageErr = errors.New("Redis unavailable")
+	connection, ctx := dialTestRealtimeWithUserAssetLimiter(t, verifier, token, limiter)
+	writeRealtimeMessage(t, connection, ctx, testClientMessage{Type: "ping", RequestID: "redis-failure"})
+	if _, _, err := connection.Read(ctx); websocket.CloseStatus(err) != websocket.StatusTryAgainLater {
+		t.Fatalf("Redis failure close status = %v, want try again later (1013; error %v)", websocket.CloseStatus(err), err)
+	}
+}
+
 func TestWebSocketLifecycleLogsCarryRequestAndTraceCorrelation(t *testing.T) {
 	verifier, privateKey := newTestVerifier(t)
 	issuedAt := time.Now().UTC().Truncate(time.Second)
@@ -1449,6 +1508,9 @@ type testUserAssetLimiter struct {
 	handshakeDenied   bool
 	handshakeErr      error
 	handshakeAttempts map[uuid.UUID]int
+	messageAttempts   map[uuid.UUID]int
+	messageLimit      int
+	messageErr        error
 	reserveErr        error
 	releaseErr        error
 	releaseAttempted  chan struct{}
@@ -1459,6 +1521,7 @@ func newTestUserAssetLimiter() *testUserAssetLimiter {
 	return &testUserAssetLimiter{
 		assets:            make(map[uuid.UUID]map[uuid.UUID]map[string]struct{}),
 		handshakeAttempts: make(map[uuid.UUID]int),
+		messageAttempts:   make(map[uuid.UUID]int),
 	}
 }
 
@@ -1473,6 +1536,19 @@ func (l *testUserAssetLimiter) AllowRealtimeHandshake(ctx context.Context, userI
 		return false, l.handshakeErr
 	}
 	return !l.handshakeDenied, nil
+}
+
+func (l *testUserAssetLimiter) AllowRealtimeMessage(ctx context.Context, userID uuid.UUID, _, _ int) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.messageAttempts[userID]++
+	if l.messageErr != nil {
+		return false, l.messageErr
+	}
+	return l.messageLimit == 0 || l.messageAttempts[userID] <= l.messageLimit, nil
 }
 
 func (l *testUserAssetLimiter) Reserve(ctx context.Context, userID, connectionID uuid.UUID, assetIDs []string, limit int, _ time.Time) (bool, error) {

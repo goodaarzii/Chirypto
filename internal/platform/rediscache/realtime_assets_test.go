@@ -29,6 +29,88 @@ func TestRealtimeHandshakeRateLimitRequiresAuthenticatedUser(t *testing.T) {
 	}
 }
 
+func TestRealtimeUserMessageRateLimitRequiresValidSettings(t *testing.T) {
+	var client *Client
+	if _, err := client.AllowRealtimeMessage(context.Background(), uuid.Nil, 10, 100); err == nil {
+		t.Fatal("user message rate limit accepted an uninitialized client and empty user ID")
+	}
+	if _, err := client.AllowRealtimeMessage(context.Background(), uuid.New(), 0, 100); err == nil {
+		t.Fatal("user message rate limit accepted a zero refill rate")
+	}
+}
+
+func TestRealtimeUserMessageRateLimitIsSharedAcrossClients(t *testing.T) {
+	redisURL := os.Getenv("CHIRYPTO_TEST_REDIS_URL")
+	if redisURL == "" {
+		t.Skip("set CHIRYPTO_TEST_REDIS_URL to run the live Redis user-message-rate integration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client, err := NewClient(ctx, redisURL, DefaultSettings())
+	if err != nil {
+		t.Fatalf("connect Redis integration client: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	replicaClient, err := NewClient(ctx, redisURL, DefaultSettings())
+	if err != nil {
+		t.Fatalf("connect second Redis integration client: %v", err)
+	}
+	t.Cleanup(func() { _ = replicaClient.Close() })
+
+	userID := uuid.New()
+	for attempt := 0; attempt < 3; attempt++ {
+		allowed, err := client.AllowRealtimeMessage(ctx, userID, 3, 3)
+		if err != nil || !allowed {
+			t.Fatalf("user message %d within shared burst = %t, %v; want allowed", attempt+1, allowed, err)
+		}
+	}
+	if allowed, err := replicaClient.AllowRealtimeMessage(ctx, userID, 3, 3); err != nil || allowed {
+		t.Fatalf("message above shared user burst = %t, %v; want denied", allowed, err)
+	}
+	if allowed, err := replicaClient.AllowRealtimeMessage(ctx, uuid.New(), 3, 3); err != nil || !allowed {
+		t.Fatalf("message for another user = %t, %v; want allowed", allowed, err)
+	}
+	time.Sleep(400 * time.Millisecond)
+	if allowed, err := replicaClient.AllowRealtimeMessage(ctx, userID, 3, 3); err != nil || !allowed {
+		t.Fatalf("message after shared refill = %t, %v; want allowed", allowed, err)
+	}
+
+	contendedUser := uuid.New()
+	const burst = 7
+	const attempts = 20
+	type result struct {
+		allowed bool
+		err     error
+	}
+	start := make(chan struct{})
+	results := make(chan result, attempts)
+	for index := 0; index < attempts; index++ {
+		messageClient := client
+		if index%2 == 1 {
+			messageClient = replicaClient
+		}
+		go func(messageClient *Client) {
+			<-start
+			allowed, err := messageClient.AllowRealtimeMessage(ctx, contendedUser, 1, burst)
+			results <- result{allowed: allowed, err: err}
+		}(messageClient)
+	}
+	close(start)
+	allowedCount := 0
+	for index := 0; index < attempts; index++ {
+		result := <-results
+		if result.err != nil {
+			t.Fatalf("concurrent user message limit: %v", result.err)
+		}
+		if result.allowed {
+			allowedCount++
+		}
+	}
+	if allowedCount != burst {
+		t.Fatalf("concurrent cross-client messages allowed = %d, want burst %d", allowedCount, burst)
+	}
+}
+
 func TestRealtimeHandshakeRateLimitIsSharedAcrossClients(t *testing.T) {
 	redisURL := os.Getenv("CHIRYPTO_TEST_REDIS_URL")
 	if redisURL == "" {

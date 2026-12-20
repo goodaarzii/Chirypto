@@ -20,6 +20,54 @@ func (c *Client) AllowRealtimeHandshake(ctx context.Context, userID uuid.UUID, l
 	return c.Allow(ctx, realtimeHandshakeKey(userID), limit, window)
 }
 
+const consumeRealtimeUserMessageTokenScript = `
+local nowParts = redis.call('TIME')
+local now = tonumber(nowParts[1]) * 1000 + math.floor(tonumber(nowParts[2]) / 1000)
+local capacity = tonumber(ARGV[1])
+local refillPerSecond = tonumber(ARGV[2])
+local stored = redis.call('HMGET', KEYS[1], 'tokens', 'updated_at_ms')
+local tokens = tonumber(stored[1])
+local updatedAt = tonumber(stored[2])
+if not tokens and not updatedAt then
+  tokens = capacity
+  updatedAt = now
+elseif not tokens or not updatedAt or tokens < 0 or tokens > capacity or updatedAt < 0 then
+  return -1
+end
+
+local elapsed = math.max(0, now - updatedAt)
+tokens = math.min(capacity, tokens + elapsed * refillPerSecond / 1000)
+local allowed = 0
+if tokens >= 1 then
+  tokens = tokens - 1
+  allowed = 1
+end
+redis.call('HSET', KEYS[1], 'tokens', tokens, 'updated_at_ms', now)
+redis.call('PEXPIRE', KEYS[1], math.ceil(capacity * 1000 / refillPerSecond))
+return allowed
+`
+
+func (c *Client) AllowRealtimeMessage(ctx context.Context, userID uuid.UUID, ratePerSecond, burst int) (bool, error) {
+	if c == nil || c.client == nil || ctx == nil || userID == uuid.Nil ||
+		ratePerSecond < 1 || ratePerSecond > 10000 || burst < 1 || burst > 10000 {
+		return false, errors.New("invalid realtime user message rate limit")
+	}
+	result, err := c.client.Eval(ctx, consumeRealtimeUserMessageTokenScript,
+		[]string{realtimeUserMessagesKey(userID)}, burst, ratePerSecond,
+	).Int64()
+	if err != nil {
+		return false, errors.New("Redis realtime user message rate limit failed")
+	}
+	switch result {
+	case 0:
+		return false, nil
+	case 1:
+		return true, nil
+	default:
+		return false, errors.New("invalid Redis realtime user message rate limit state")
+	}
+}
+
 const reserveRealtimeAssetsScript = `
 local nowParts = redis.call('TIME')
 local now = tonumber(nowParts[1]) * 1000 + math.floor(tonumber(nowParts[2]) / 1000)
@@ -206,4 +254,8 @@ func realtimeUserAssetsKey(userID uuid.UUID) string {
 
 func realtimeHandshakeKey(userID uuid.UUID) string {
 	return "chirypto:realtime:handshakes:v1:" + userID.String()
+}
+
+func realtimeUserMessagesKey(userID uuid.UUID) string {
+	return "chirypto:realtime:user-messages:v1:" + userID.String()
 }
