@@ -9,12 +9,13 @@ import (
 )
 
 var (
-	ErrNotFound            = errors.New("alert rule not found")
-	ErrInvalidInput        = errors.New("invalid alert rule input")
-	ErrAssetNotFound       = errors.New("alert asset not found")
-	ErrLimitReached        = errors.New("alert rule limit reached")
-	ErrIdempotencyConflict = errors.New("alert create idempotency key was reused with different input")
-	ErrUnavailable         = errors.New("alert service unavailable")
+	ErrNotFound              = errors.New("alert rule not found")
+	ErrInvalidInput          = errors.New("invalid alert rule input")
+	ErrAssetNotFound         = errors.New("alert asset not found")
+	ErrLimitReached          = errors.New("alert rule limit reached")
+	ErrIdempotencyConflict   = errors.New("alert create idempotency key was reused with different input")
+	ErrEventIdentityConflict = errors.New("alert event ID was reused with different content")
+	ErrUnavailable           = errors.New("alert service unavailable")
 )
 
 const (
@@ -65,9 +66,33 @@ type RuleInput struct {
 	CooldownSeconds int32
 }
 
+type Trigger struct {
+	ID                       uuid.UUID
+	NotificationID           uuid.UUID
+	AlertRuleID              uuid.UUID
+	OwnerID                  uuid.UUID
+	AssetID                  uuid.UUID
+	RuleType                 RuleType
+	RuleRevision             int64
+	QuoteCurrency            string
+	ProviderID               string
+	QuoteEventID             uuid.UUID
+	ConditionWindowEventID   uuid.UUID
+	Threshold                string
+	Price                    string
+	PercentChange            string
+	ReferenceClose           string
+	ReferenceCloseTime       *time.Time
+	ReferenceProviderAssetID string
+	TriggeredAt              time.Time
+	DetectedAt               time.Time
+}
+
 type Repository interface {
 	List(context.Context, uuid.UUID, int32, int32) ([]Rule, int64, error)
 	FindByIdempotencyKey(context.Context, uuid.UUID, uuid.UUID, RuleInput) (Rule, bool, error)
+	ListTriggerHistory(context.Context, uuid.UUID, uuid.UUID, int32, int32) ([]TriggerHistoryEntry, int64, error)
+	ApplyWorkerEvent(context.Context, AlertWorkerEvent, [32]byte, time.Time) error
 	Create(context.Context, uuid.UUID, uuid.UUID, RuleInput, time.Time) (Rule, error)
 	Update(context.Context, uuid.UUID, uuid.UUID, RuleInput, time.Time) (Rule, bool, error)
 	Delete(context.Context, uuid.UUID, uuid.UUID, time.Time) (bool, error)

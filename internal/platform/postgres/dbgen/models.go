@@ -8,6 +8,35 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+type AlertHistoryDeadLetter struct {
+	DeadLetterID   pgtype.UUID        `json:"dead_letter_id"`
+	EventID        pgtype.UUID        `json:"event_id"`
+	Subject        string             `json:"subject"`
+	BodySha256     []byte             `json:"body_sha256"`
+	DeliveryCount  int32              `json:"delivery_count"`
+	FailureCode    string             `json:"failure_code"`
+	DeadLetteredAt pgtype.Timestamptz `json:"dead_lettered_at"`
+}
+
+type AlertHistoryEventInbox struct {
+	EventID     pgtype.UUID        `json:"event_id"`
+	Subject     string             `json:"subject"`
+	BodySha256  []byte             `json:"body_sha256"`
+	ProcessedAt pgtype.Timestamptz `json:"processed_at"`
+}
+
+type AlertNotificationProjection struct {
+	NotificationID pgtype.UUID        `json:"notification_id"`
+	TriggerID      pgtype.UUID        `json:"trigger_id"`
+	OwnerID        pgtype.UUID        `json:"owner_id"`
+	Status         string             `json:"status"`
+	Revision       int64              `json:"revision"`
+	Attempts       int32              `json:"attempts"`
+	LastAttemptAt  pgtype.Timestamptz `json:"last_attempt_at"`
+	LastErrorCode  pgtype.Text        `json:"last_error_code"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+}
+
 type AlertRule struct {
 	ID                   pgtype.UUID        `json:"id"`
 	OwnerID              pgtype.UUID        `json:"owner_id"`
@@ -43,6 +72,29 @@ type AlertRuleOutboxEvent struct {
 	NextAttemptAt  pgtype.Timestamptz `json:"next_attempt_at"`
 	LeaseToken     pgtype.UUID        `json:"lease_token"`
 	LeaseExpiresAt pgtype.Timestamptz `json:"lease_expires_at"`
+}
+
+type AlertTriggerProjection struct {
+	TriggerID                pgtype.UUID        `json:"trigger_id"`
+	NotificationID           pgtype.UUID        `json:"notification_id"`
+	AlertRuleID              pgtype.UUID        `json:"alert_rule_id"`
+	OwnerID                  pgtype.UUID        `json:"owner_id"`
+	AssetID                  pgtype.UUID        `json:"asset_id"`
+	RuleType                 string             `json:"rule_type"`
+	RuleRevision             int64              `json:"rule_revision"`
+	QuoteCurrency            string             `json:"quote_currency"`
+	ProviderID               string             `json:"provider_id"`
+	QuoteEventID             pgtype.UUID        `json:"quote_event_id"`
+	ConditionWindowEventID   pgtype.UUID        `json:"condition_window_event_id"`
+	Threshold                pgtype.Numeric     `json:"threshold"`
+	Price                    pgtype.Numeric     `json:"price"`
+	PercentChange            pgtype.Numeric     `json:"percent_change"`
+	ReferenceClose           pgtype.Numeric     `json:"reference_close"`
+	ReferenceCloseTime       pgtype.Timestamptz `json:"reference_close_time"`
+	ReferenceProviderAssetID pgtype.Text        `json:"reference_provider_asset_id"`
+	TriggeredAt              pgtype.Timestamptz `json:"triggered_at"`
+	DetectedAt               pgtype.Timestamptz `json:"detected_at"`
+	ProjectedAt              pgtype.Timestamptz `json:"projected_at"`
 }
 
 type AuthAuditEvent struct {

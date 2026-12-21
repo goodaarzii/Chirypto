@@ -431,6 +431,58 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /me/alerts/{alert_id}/triggers:
+    parameters:
+      - name: alert_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      operationId: listMyAlertTriggers
+      summary: Read trigger and notification history for an owned alert
+      description: Returns a bounded page of owner-scoped trigger and delivery state. History remains available for soft-deleted alerts owned by the caller.
+      security:
+        - AccessToken: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 10000
+            default: 0
+      responses:
+        '200':
+          description: Trigger history and notification state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AlertTriggerHistoryPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /me/watchlists/{watchlist_id}:
     parameters:
       - name: watchlist_id
@@ -1584,6 +1636,110 @@ components:
         updated_at:
           type: string
           format: date-time
+    AlertTriggerHistoryPage:
+      type: object
+      additionalProperties: false
+      required: [triggers, total_count, limit, offset, has_more]
+      properties:
+        triggers:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/AlertTriggerHistoryItem'
+        total_count:
+          type: integer
+          format: int64
+          minimum: 0
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+        offset:
+          type: integer
+          minimum: 0
+          maximum: 10000
+        has_more:
+          type: boolean
+    AlertTriggerHistoryItem:
+      type: object
+      additionalProperties: false
+      required: [trigger_id, notification_id, alert_rule_id, asset_id, rule_type, rule_revision, quote_currency, provider_id, quote_event_id, threshold, price, triggered_at, detected_at, notification_status, notification_revision, delivery_attempts]
+      properties:
+        trigger_id:
+          type: string
+          format: uuid
+        notification_id:
+          type: string
+          format: uuid
+        alert_rule_id:
+          type: string
+          format: uuid
+        asset_id:
+          type: string
+          format: uuid
+        rule_type:
+          type: string
+          enum: [price_above, price_below, percent_up, percent_down]
+        rule_revision:
+          type: integer
+          format: int64
+          minimum: 1
+        quote_currency:
+          type: string
+          enum: [USD]
+        provider_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        quote_event_id:
+          type: string
+          format: uuid
+        threshold:
+          type: string
+          maxLength: 128
+          pattern: '^(?=.*[1-9])(0|[1-9][0-9]*)(\.[0-9]+)?$'
+        price:
+          type: string
+          maxLength: 128
+          pattern: '^(?=.*[1-9])(0|[1-9][0-9]*)(\.[0-9]+)?$'
+        percent_change:
+          type: string
+          maxLength: 160
+          pattern: '^-?(0|[1-9][0-9]*)(\.[0-9]+)?$'
+          description: Percentage points rounded to eight decimal places, ties away from zero.
+        reference_close:
+          type: string
+          maxLength: 128
+          pattern: '^(?=.*[1-9])(0|[1-9][0-9]*)(\.[0-9]+)?$'
+        reference_close_time:
+          type: string
+          format: date-time
+        reference_provider_asset_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        triggered_at:
+          type: string
+          format: date-time
+        detected_at:
+          type: string
+          format: date-time
+        notification_status:
+          type: string
+          enum: [provider_not_configured, pending, retrying, delivered, failed, dead_letter]
+        notification_revision:
+          type: integer
+          format: int64
+          minimum: 1
+        delivery_attempts:
+          type: integer
+          minimum: 0
+        last_attempt_at:
+          type: string
+          format: date-time
+        last_error_code:
+          type: string
+          enum: [provider_not_configured, provider_timeout, provider_unavailable, provider_rejected, invalid_recipient, max_attempts]
     MarketOverview:
       type: object
       additionalProperties: false

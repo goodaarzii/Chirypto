@@ -166,6 +166,14 @@ func (f *fakeRepository) FindByIdempotencyKey(context.Context, uuid.UUID, uuid.U
 	return *f.idempotentRule, true, nil
 }
 
+func (f *fakeRepository) ListTriggerHistory(context.Context, uuid.UUID, uuid.UUID, int32, int32) ([]TriggerHistoryEntry, int64, error) {
+	return []TriggerHistoryEntry{}, 0, nil
+}
+
+func (f *fakeRepository) ApplyWorkerEvent(context.Context, AlertWorkerEvent, [32]byte, time.Time) error {
+	return nil
+}
+
 func (f *fakeRepository) Create(_ context.Context, ownerID, _ uuid.UUID, input RuleInput, now time.Time) (Rule, error) {
 	f.createCalls++
 	return Rule{

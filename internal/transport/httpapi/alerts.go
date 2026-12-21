@@ -22,6 +22,7 @@ const alertRateLimit = 60
 
 type AlertService interface {
 	List(context.Context, uuid.UUID, int32, int32) ([]appalert.Rule, int64, error)
+	ListTriggerHistory(context.Context, uuid.UUID, uuid.UUID, int32, int32) ([]appalert.TriggerHistoryEntry, int64, error)
 	Create(context.Context, uuid.UUID, uuid.UUID, appalert.RuleInput) (appalert.Rule, error)
 	Update(context.Context, uuid.UUID, uuid.UUID, appalert.RuleInput) (appalert.Rule, bool, error)
 	Delete(context.Context, uuid.UUID, uuid.UUID) (bool, error)
@@ -53,6 +54,14 @@ type alertRulePageResponse struct {
 	HasMore    bool                `json:"has_more"`
 }
 
+type alertTriggerHistoryPageResponse struct {
+	Triggers   []alertTriggerHistoryResponse `json:"triggers"`
+	TotalCount int64                         `json:"total_count"`
+	Limit      int32                         `json:"limit"`
+	Offset     int32                         `json:"offset"`
+	HasMore    bool                          `json:"has_more"`
+}
+
 type alertRuleResponse struct {
 	ID              string    `json:"id"`
 	AssetID         string    `json:"asset_id"`
@@ -63,6 +72,31 @@ type alertRuleResponse struct {
 	Revision        int64     `json:"revision"`
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+type alertTriggerHistoryResponse struct {
+	TriggerID                string     `json:"trigger_id"`
+	NotificationID           string     `json:"notification_id"`
+	AlertRuleID              string     `json:"alert_rule_id"`
+	AssetID                  string     `json:"asset_id"`
+	RuleType                 string     `json:"rule_type"`
+	RuleRevision             int64      `json:"rule_revision"`
+	QuoteCurrency            string     `json:"quote_currency"`
+	ProviderID               string     `json:"provider_id"`
+	QuoteEventID             string     `json:"quote_event_id"`
+	Threshold                string     `json:"threshold"`
+	Price                    string     `json:"price"`
+	PercentChange            string     `json:"percent_change,omitempty"`
+	ReferenceClose           string     `json:"reference_close,omitempty"`
+	ReferenceCloseTime       *time.Time `json:"reference_close_time,omitempty"`
+	ReferenceProviderAssetID string     `json:"reference_provider_asset_id,omitempty"`
+	TriggeredAt              time.Time  `json:"triggered_at"`
+	DetectedAt               time.Time  `json:"detected_at"`
+	NotificationStatus       string     `json:"notification_status"`
+	NotificationRevision     int64      `json:"notification_revision"`
+	DeliveryAttempts         int32      `json:"delivery_attempts"`
+	LastAttemptAt            *time.Time `json:"last_attempt_at,omitempty"`
+	LastErrorCode            string     `json:"last_error_code,omitempty"`
 }
 
 func NewAlertHandler(service AlertService, limiter RateLimiter) *AlertHandler {
@@ -154,10 +188,6 @@ func (h *AlertHandler) collection(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *AlertHandler) resource(w http.ResponseWriter, r *http.Request) {
-	if r.URL.RawQuery != "" {
-		writeFault(w, r, apierror.BadRequest, errors.New("alert resource does not accept query parameters"))
-		return
-	}
 	principal, ok := PrincipalFromContext(r.Context())
 	if !ok {
 		writeFault(w, r, apierror.Unauthenticated, nil)
@@ -171,6 +201,40 @@ func (h *AlertHandler) resource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/v1/me/alerts/"), "/")
+	if len(parts) == 2 && parts[1] == "triggers" && parts[0] != "" {
+		if r.Method != http.MethodGet {
+			writeFault(w, r, apierror.MethodNotAllowed, nil)
+			return
+		}
+		limit, offset, err := alertPageParameters(r.URL.RawQuery)
+		if err != nil {
+			writeFault(w, r, apierror.BadRequest, err)
+			return
+		}
+		ruleID, err := uuid.Parse(parts[0])
+		if err != nil || ruleID == uuid.Nil {
+			writeFault(w, r, apierror.NotFound, nil)
+			return
+		}
+		entries, total, err := h.service.ListTriggerHistory(r.Context(), principal.UserID, ruleID, limit, offset)
+		if err != nil {
+			writeAlertFault(w, r, err)
+			return
+		}
+		response := alertTriggerHistoryPageResponse{
+			Triggers: make([]alertTriggerHistoryResponse, 0, len(entries)), TotalCount: total,
+			Limit: limit, Offset: offset, HasMore: int64(offset)+int64(len(entries)) < total,
+		}
+		for _, entry := range entries {
+			response.Triggers = append(response.Triggers, alertTriggerHistoryResponseFrom(entry))
+		}
+		writeAlertJSON(w, r, http.StatusOK, response)
+		return
+	}
+	if r.URL.RawQuery != "" {
+		writeFault(w, r, apierror.BadRequest, errors.New("alert resource does not accept query parameters"))
+		return
+	}
 	if len(parts) != 1 || parts[0] == "" {
 		writeFault(w, r, apierror.NotFound, nil)
 		return
@@ -306,6 +370,20 @@ func alertRuleResponseFrom(rule appalert.Rule) alertRuleResponse {
 		ID: rule.ID.String(), AssetID: rule.AssetID.String(), RuleType: string(rule.Type), Threshold: rule.Threshold,
 		QuoteCurrency: rule.QuoteCurrency, CooldownSeconds: rule.CooldownSeconds, Revision: rule.Revision,
 		CreatedAt: rule.CreatedAt.UTC(), UpdatedAt: rule.UpdatedAt.UTC(),
+	}
+}
+
+func alertTriggerHistoryResponseFrom(entry appalert.TriggerHistoryEntry) alertTriggerHistoryResponse {
+	trigger, notification := entry.Trigger, entry.Notification
+	return alertTriggerHistoryResponse{
+		TriggerID: trigger.ID.String(), NotificationID: notification.ID.String(), AlertRuleID: trigger.AlertRuleID.String(),
+		AssetID: trigger.AssetID.String(), RuleType: string(trigger.RuleType), RuleRevision: trigger.RuleRevision,
+		QuoteCurrency: trigger.QuoteCurrency, ProviderID: trigger.ProviderID, QuoteEventID: trigger.QuoteEventID.String(),
+		Threshold: trigger.Threshold, Price: trigger.Price, PercentChange: trigger.PercentChange,
+		ReferenceClose: trigger.ReferenceClose, ReferenceCloseTime: trigger.ReferenceCloseTime,
+		ReferenceProviderAssetID: trigger.ReferenceProviderAssetID, TriggeredAt: trigger.TriggeredAt.UTC(), DetectedAt: trigger.DetectedAt.UTC(),
+		NotificationStatus: string(notification.Status), NotificationRevision: notification.Revision,
+		DeliveryAttempts: notification.Attempts, LastAttemptAt: notification.LastAttemptAt, LastErrorCode: notification.LastErrorCode,
 	}
 }
 

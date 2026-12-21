@@ -36,6 +36,18 @@ func (s *Service) List(ctx context.Context, ownerID uuid.UUID, limit, offset int
 	return rules, total, nil
 }
 
+func (s *Service) ListTriggerHistory(ctx context.Context, ownerID, ruleID uuid.UUID, limit, offset int32) ([]TriggerHistoryEntry, int64, error) {
+	if s == nil || ctx == nil || ownerID == uuid.Nil || ruleID == uuid.Nil || limit < 1 || limit > MaximumPageSize ||
+		offset < 0 || offset > MaximumPageOffset {
+		return nil, 0, ErrInvalidInput
+	}
+	entries, total, err := s.repository.ListTriggerHistory(ctx, ownerID, ruleID, limit, offset)
+	if err != nil {
+		return nil, 0, repositoryFailure("list alert trigger history", err)
+	}
+	return entries, total, nil
+}
+
 func (s *Service) Create(ctx context.Context, ownerID, idempotencyKey uuid.UUID, input RuleInput) (Rule, error) {
 	if s == nil || ctx == nil || ownerID == uuid.Nil || input.AssetID == uuid.Nil ||
 		idempotencyKey.Version() != 4 || idempotencyKey.Variant() != uuid.RFC4122 {

@@ -32,6 +32,7 @@ type Repository struct {
 
 var _ appalert.Repository = (*Repository)(nil)
 var _ appalert.RuleOutboxStore = (*Repository)(nil)
+var _ appalert.HistoryProjectorStore = (*Repository)(nil)
 
 func New(pool *pgxpool.Pool) (*Repository, error) {
 	if pool == nil {
@@ -248,6 +249,356 @@ func (r *Repository) Delete(ctx context.Context, ownerID, ruleID uuid.UUID, now 
 	return deleted, nil
 }
 
+func (r *Repository) ApplyWorkerEvent(ctx context.Context, event appalert.AlertWorkerEvent, bodyHash [32]byte, processedAt time.Time) error {
+	if r == nil || r.pool == nil {
+		return errors.New("PostgreSQL alert repository is not initialized")
+	}
+	if ctx == nil || event.EventID == uuid.Nil || processedAt.IsZero() {
+		return errors.New("alert history event identity is invalid")
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin alert history projection transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	queries := dbgen.New(tx)
+	inserted, err := recordAlertHistoryInbox(ctx, queries, event, bodyHash, processedAt)
+	if err != nil {
+		return err
+	}
+	if !inserted {
+		if err := tx.Commit(ctx); err != nil {
+			return fmt.Errorf("commit duplicate alert history event: %w", err)
+		}
+		return nil
+	}
+	switch {
+	case event.EventType == appalert.TriggerEventType && event.Trigger != nil:
+		projectedAt := processedAt
+		if projectedAt.Before(event.OccurredAt) {
+			projectedAt = event.OccurredAt
+		}
+		projected, err := projectAlertTrigger(ctx, queries, *event.Trigger, projectedAt)
+		if err != nil {
+			return err
+		}
+		if !projected {
+			if err := tx.Commit(ctx); err != nil {
+				return fmt.Errorf("commit ignored alert trigger event: %w", err)
+			}
+			return nil
+		}
+		update := appalert.NotificationUpdate{
+			ID: event.Trigger.NotificationID, TriggerID: event.Trigger.ID, AlertRuleID: event.Trigger.AlertRuleID,
+			OwnerID: event.Trigger.OwnerID, Status: appalert.NotificationNotConfigured, Revision: 1,
+			Attempts: 0, LastErrorCode: appalert.NotificationProviderNotConfigured, UpdatedAt: event.Trigger.DetectedAt,
+		}
+		if err := projectAlertNotification(ctx, queries, update); err != nil {
+			return err
+		}
+	case event.EventType == appalert.NotificationDeliveryEventType && event.Notification != nil:
+		if err := projectAlertNotification(ctx, queries, *event.Notification); err != nil {
+			return err
+		}
+	default:
+		return errors.New("alert history event payload does not match its type")
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit alert history projection transaction: %w", err)
+	}
+	return nil
+}
+
+func (r *Repository) ListTriggerHistory(ctx context.Context, ownerID, ruleID uuid.UUID, limit, offset int32) ([]appalert.TriggerHistoryEntry, int64, error) {
+	if r == nil || r.pool == nil {
+		return nil, 0, errors.New("PostgreSQL alert repository is not initialized")
+	}
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, 0, fmt.Errorf("begin alert history listing: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	queries := dbgen.New(tx)
+	owned, err := queries.HasAlertRuleForOwner(ctx, dbgen.HasAlertRuleForOwnerParams{
+		AlertRuleID: uuidValue(ruleID), OwnerID: uuidValue(ownerID),
+	})
+	if err != nil {
+		return nil, 0, fmt.Errorf("verify alert history ownership: %w", err)
+	}
+	if !owned {
+		return nil, 0, appalert.ErrNotFound
+	}
+	total, err := queries.CountAlertTriggerHistoryForOwner(ctx, dbgen.CountAlertTriggerHistoryForOwnerParams{
+		OwnerID: uuidValue(ownerID), AlertRuleID: uuidValue(ruleID),
+	})
+	if err != nil {
+		return nil, 0, fmt.Errorf("count alert trigger history: %w", err)
+	}
+	rows, err := queries.ListAlertTriggerHistoryForOwner(ctx, dbgen.ListAlertTriggerHistoryForOwnerParams{
+		OwnerID: uuidValue(ownerID), AlertRuleID: uuidValue(ruleID), PageOffset: offset, PageSize: limit,
+	})
+	if err != nil {
+		return nil, 0, fmt.Errorf("list alert trigger history: %w", err)
+	}
+	entries := make([]appalert.TriggerHistoryEntry, 0, len(rows))
+	for _, row := range rows {
+		entry, err := triggerHistoryEntryFromDB(row, ownerID, ruleID)
+		if err != nil {
+			return nil, 0, fmt.Errorf("decode alert trigger history: %w", err)
+		}
+		entries = append(entries, entry)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, 0, fmt.Errorf("commit alert history listing: %w", err)
+	}
+	return entries, total, nil
+}
+
+func recordAlertHistoryInbox(ctx context.Context, queries *dbgen.Queries, event appalert.AlertWorkerEvent, bodyHash [32]byte, processedAt time.Time) (bool, error) {
+	rowsAffected, err := queries.RecordAlertHistoryEventInbox(ctx, dbgen.RecordAlertHistoryEventInboxParams{
+		EventID: uuidValue(event.EventID), Subject: event.EventType, BodySha256: bodyHash[:], ProcessedAt: timestampValue(processedAt),
+	})
+	if err != nil {
+		return false, fmt.Errorf("record alert history event inbox: %w", err)
+	}
+	if rowsAffected == 1 {
+		return true, nil
+	}
+	row, err := queries.GetAlertHistoryEventInbox(ctx, uuidValue(event.EventID))
+	if err != nil {
+		return false, fmt.Errorf("read duplicate alert history event inbox: %w", err)
+	}
+	if row.Subject != event.EventType || !bytes.Equal(row.BodySha256, bodyHash[:]) {
+		return false, appalert.ErrEventIdentityConflict
+	}
+	return false, nil
+}
+
+func projectAlertTrigger(ctx context.Context, queries *dbgen.Queries, trigger appalert.Trigger, projectedAt time.Time) (bool, error) {
+	percentChange, referenceClose := pgtype.Text{}, pgtype.Text{}
+	referenceCloseTime, referenceProviderAssetID := pgtype.Timestamptz{}, pgtype.Text{}
+	if trigger.PercentChange != "" {
+		percentChange = textValue(trigger.PercentChange)
+		referenceClose = textValue(trigger.ReferenceClose)
+		referenceCloseTime = timestampValue(*trigger.ReferenceCloseTime)
+		referenceProviderAssetID = textValue(trigger.ReferenceProviderAssetID)
+	}
+	rowsAffected, err := queries.ProjectAlertTrigger(ctx, dbgen.ProjectAlertTriggerParams{
+		TriggerID: uuidValue(trigger.ID), NotificationID: uuidValue(trigger.NotificationID),
+		AlertRuleID: uuidValue(trigger.AlertRuleID), OwnerID: uuidValue(trigger.OwnerID), AssetID: uuidValue(trigger.AssetID),
+		RuleType: string(trigger.RuleType), RuleRevision: trigger.RuleRevision, QuoteCurrency: trigger.QuoteCurrency,
+		ProviderID: trigger.ProviderID, QuoteEventID: uuidValue(trigger.QuoteEventID),
+		ConditionWindowEventID: uuidValue(trigger.ConditionWindowEventID), Threshold: trigger.Threshold, Price: trigger.Price,
+		PercentChange: percentChange, ReferenceClose: referenceClose, ReferenceCloseTime: referenceCloseTime,
+		ReferenceProviderAssetID: referenceProviderAssetID, TriggeredAt: timestampValue(trigger.TriggeredAt),
+		DetectedAt: timestampValue(trigger.DetectedAt), ProjectedAt: timestampValue(projectedAt),
+	})
+	if err != nil {
+		return false, fmt.Errorf("project alert trigger: %w", err)
+	}
+	if rowsAffected == 1 {
+		return true, nil
+	}
+	owned, err := queries.HasAlertRuleForOwner(ctx, dbgen.HasAlertRuleForOwnerParams{
+		AlertRuleID: uuidValue(trigger.AlertRuleID), OwnerID: uuidValue(trigger.OwnerID),
+	})
+	if err != nil {
+		return false, fmt.Errorf("verify trigger alert owner: %w", err)
+	}
+	if !owned {
+		return false, nil
+	}
+	existing, err := queries.GetAlertTriggerProjection(ctx, uuidValue(trigger.ID))
+	if err == nil {
+		if !triggerProjectionMatches(existing, trigger) {
+			return false, appalert.ErrEventIdentityConflict
+		}
+		return true, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return false, fmt.Errorf("read existing alert trigger projection: %w", err)
+	}
+	existingWindow, err := queries.GetAlertTriggerProjectionForWindow(ctx, dbgen.GetAlertTriggerProjectionForWindowParams{
+		AlertRuleID: uuidValue(trigger.AlertRuleID), ProviderID: trigger.ProviderID,
+		ConditionWindowEventID: uuidValue(trigger.ConditionWindowEventID),
+	})
+	if err == nil {
+		existingID, uuidErr := uuidValueFromDB(existingWindow.TriggerID)
+		if uuidErr != nil || existingID != trigger.ID {
+			return false, appalert.ErrEventIdentityConflict
+		}
+		return true, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return false, fmt.Errorf("read existing alert trigger condition window: %w", err)
+	}
+	return false, errors.New("alert trigger projection was not inserted")
+}
+
+func triggerProjectionMatches(row dbgen.GetAlertTriggerProjectionRow, trigger appalert.Trigger) bool {
+	triggerID, triggerErr := uuidValueFromDB(row.TriggerID)
+	notificationID, notificationErr := uuidValueFromDB(row.NotificationID)
+	alertRuleID, ruleErr := uuidValueFromDB(row.AlertRuleID)
+	ownerID, ownerErr := uuidValueFromDB(row.OwnerID)
+	quoteEventID, quoteErr := uuidValueFromDB(row.QuoteEventID)
+	windowEventID, windowErr := uuidValueFromDB(row.ConditionWindowEventID)
+	return triggerErr == nil && notificationErr == nil && ruleErr == nil && ownerErr == nil && quoteErr == nil && windowErr == nil &&
+		triggerID == trigger.ID && notificationID == trigger.NotificationID && alertRuleID == trigger.AlertRuleID &&
+		ownerID == trigger.OwnerID && quoteEventID == trigger.QuoteEventID && windowEventID == trigger.ConditionWindowEventID
+}
+
+func projectAlertNotification(ctx context.Context, queries *dbgen.Queries, update appalert.NotificationUpdate) error {
+	lastAttemptAt := pgtype.Timestamptz{}
+	if update.LastAttemptAt != nil {
+		lastAttemptAt = timestampValue(*update.LastAttemptAt)
+	}
+	lastErrorCode := pgtype.Text{}
+	if update.LastErrorCode != "" {
+		lastErrorCode = textValue(update.LastErrorCode)
+	}
+	rowsAffected, err := queries.ProjectAlertNotification(ctx, dbgen.ProjectAlertNotificationParams{
+		NotificationID: uuidValue(update.ID), TriggerID: uuidValue(update.TriggerID), OwnerID: uuidValue(update.OwnerID),
+		Status: string(update.Status), Revision: update.Revision, Attempts: update.Attempts,
+		LastAttemptAt: lastAttemptAt, LastErrorCode: lastErrorCode, UpdatedAt: timestampValue(update.UpdatedAt),
+		AlertRuleID: uuidValue(update.AlertRuleID),
+	})
+	if err != nil {
+		return fmt.Errorf("project alert notification status: %w", err)
+	}
+	if rowsAffected == 1 {
+		return nil
+	}
+	owned, err := queries.HasAlertRuleForOwner(ctx, dbgen.HasAlertRuleForOwnerParams{
+		AlertRuleID: uuidValue(update.AlertRuleID), OwnerID: uuidValue(update.OwnerID),
+	})
+	if err != nil {
+		return fmt.Errorf("verify notification alert owner: %w", err)
+	}
+	if !owned {
+		return nil
+	}
+	current, err := queries.GetAlertNotificationProjection(ctx, uuidValue(update.ID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errors.New("alert notification projection was not inserted")
+	}
+	if err != nil {
+		return fmt.Errorf("read alert notification projection: %w", err)
+	}
+	currentOwner, ownerErr := uuidValueFromDB(current.OwnerID)
+	currentTrigger, triggerErr := uuidValueFromDB(current.TriggerID)
+	if ownerErr != nil || triggerErr != nil || currentOwner != update.OwnerID || currentTrigger != update.TriggerID {
+		return appalert.ErrEventIdentityConflict
+	}
+	if current.Revision > update.Revision {
+		return nil
+	}
+	if current.Revision == update.Revision && current.Status == string(update.Status) && current.Attempts == update.Attempts &&
+		current.LastErrorCode.String == update.LastErrorCode && current.UpdatedAt.Valid && current.UpdatedAt.Time.Equal(update.UpdatedAt) {
+		return nil
+	}
+	return appalert.ErrEventIdentityConflict
+}
+
+func triggerHistoryEntryFromDB(row dbgen.ListAlertTriggerHistoryForOwnerRow, expectedOwner, expectedRule uuid.UUID) (appalert.TriggerHistoryEntry, error) {
+	triggerID, err := uuidValueFromDB(row.TriggerID)
+	if err != nil {
+		return appalert.TriggerHistoryEntry{}, err
+	}
+	notificationID, err := uuidValueFromDB(row.NotificationID)
+	if err != nil {
+		return appalert.TriggerHistoryEntry{}, err
+	}
+	alertRuleID, err := uuidValueFromDB(row.AlertRuleID)
+	if err != nil || alertRuleID != expectedRule {
+		return appalert.TriggerHistoryEntry{}, errors.New("alert history rule ownership is invalid")
+	}
+	ownerID, err := uuidValueFromDB(row.OwnerID)
+	if err != nil || ownerID != expectedOwner {
+		return appalert.TriggerHistoryEntry{}, errors.New("alert history owner is invalid")
+	}
+	assetID, err := uuidValueFromDB(row.AssetID)
+	if err != nil {
+		return appalert.TriggerHistoryEntry{}, err
+	}
+	quoteEventID, err := uuidValueFromDB(row.QuoteEventID)
+	if err != nil {
+		return appalert.TriggerHistoryEntry{}, err
+	}
+	ruleType := appalert.RuleType(row.RuleType)
+	if !ruleType.Valid() || row.QuoteCurrency != market.QuoteCurrencyUSD || !row.TriggeredAt.Valid || !row.DetectedAt.Valid ||
+		!row.NotificationUpdatedAt.Valid || row.RuleRevision < 1 || row.NotificationRevision < 1 || row.NotificationAttempts < 0 ||
+		!market.ProviderID(row.ProviderID).Valid() {
+		return appalert.TriggerHistoryEntry{}, errors.New("alert history fields are invalid")
+	}
+	threshold, err := market.ParseDecimal(row.Threshold)
+	if err != nil {
+		return appalert.TriggerHistoryEntry{}, errors.New("alert history threshold is invalid")
+	}
+	price, err := market.ParseDecimal(row.Price)
+	if err != nil {
+		return appalert.TriggerHistoryEntry{}, errors.New("alert history quote price is invalid")
+	}
+	trigger := appalert.Trigger{
+		ID: triggerID, NotificationID: notificationID, AlertRuleID: alertRuleID, OwnerID: ownerID, AssetID: assetID,
+		RuleType: ruleType, RuleRevision: row.RuleRevision, QuoteCurrency: row.QuoteCurrency, ProviderID: row.ProviderID,
+		QuoteEventID: quoteEventID, ConditionWindowEventID: quoteEventID, Threshold: string(threshold), Price: string(price),
+		TriggeredAt: row.TriggeredAt.Time.UTC(), DetectedAt: row.DetectedAt.Time.UTC(),
+	}
+	percentChange, err := sqlString(row.PercentChange)
+	if err != nil {
+		return appalert.TriggerHistoryEntry{}, fmt.Errorf("decode alert history percentage: %w", err)
+	}
+	referenceCloseValue, err := sqlString(row.ReferenceClose)
+	if err != nil {
+		return appalert.TriggerHistoryEntry{}, fmt.Errorf("decode alert history reference close: %w", err)
+	}
+	if percentChange != "" {
+		change, err := market.ParseDecimal(percentChange)
+		if err != nil || !row.ReferenceCloseTime.Valid || !row.ReferenceProviderAssetID.Valid {
+			return appalert.TriggerHistoryEntry{}, errors.New("alert history percentage reference is invalid")
+		}
+		referenceClose, err := market.ParseDecimal(referenceCloseValue)
+		if err != nil {
+			return appalert.TriggerHistoryEntry{}, errors.New("alert history reference close is invalid")
+		}
+		trigger.PercentChange = string(change)
+		trigger.ReferenceClose = string(referenceClose)
+		trigger.ReferenceCloseTime = timePointer(row.ReferenceCloseTime.Time)
+		trigger.ReferenceProviderAssetID = row.ReferenceProviderAssetID.String
+	}
+	var lastAttemptAt *time.Time
+	if row.LastAttemptAt.Valid {
+		lastAttemptAt = timePointer(row.LastAttemptAt.Time)
+	}
+	return appalert.TriggerHistoryEntry{
+		Trigger: trigger,
+		Notification: appalert.NotificationUpdate{
+			ID: notificationID, TriggerID: triggerID, AlertRuleID: alertRuleID, OwnerID: ownerID,
+			Status: appalert.NotificationStatus(row.NotificationStatus), Revision: row.NotificationRevision,
+			Attempts: row.NotificationAttempts, LastAttemptAt: lastAttemptAt,
+			LastErrorCode: row.LastErrorCode.String, UpdatedAt: row.NotificationUpdatedAt.Time.UTC(),
+		},
+	}, nil
+}
+
+func sqlString(value any) (string, error) {
+	switch decoded := value.(type) {
+	case nil:
+		return "", nil
+	case string:
+		return decoded, nil
+	case []byte:
+		return string(decoded), nil
+	default:
+		return "", fmt.Errorf("unexpected SQL string value type %T", value)
+	}
+}
+
+func timePointer(value time.Time) *time.Time {
+	cloned := value.UTC()
+	return &cloned
+}
+
 func (r *Repository) transact(ctx context.Context, operation string, apply func(*dbgen.Queries) error) error {
 	if r == nil || r.pool == nil {
 		return errors.New("PostgreSQL alert repository is not initialized")
@@ -454,4 +805,8 @@ func uuidValueFromDB(value pgtype.UUID) (uuid.UUID, error) {
 
 func timestampValue(value time.Time) pgtype.Timestamptz {
 	return pgtype.Timestamptz{Time: value.UTC(), Valid: true}
+}
+
+func textValue(value string) pgtype.Text {
+	return pgtype.Text{String: value, Valid: true}
 }

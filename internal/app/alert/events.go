@@ -30,6 +30,17 @@ type RuleOutboxEvent struct {
 	Attempts   int32
 }
 
+type RuleChangeEvent struct {
+	EventID     uuid.UUID
+	EventType   string
+	OccurredAt  time.Time
+	AlertRuleID uuid.UUID
+	OwnerID     uuid.UUID
+	Revision    int64
+	Rule        Rule
+	DeletedAt   time.Time
+}
+
 type ruleEventEnvelope struct {
 	EventID       string          `json:"event_id"`
 	EventType     string          `json:"event_type"`
@@ -37,6 +48,7 @@ type ruleEventEnvelope struct {
 	OccurredAt    time.Time       `json:"occurred_at"`
 	Producer      string          `json:"producer"`
 	CorrelationID string          `json:"correlation_id"`
+	CausationID   string          `json:"causation_id,omitempty"`
 	Payload       json.RawMessage `json:"payload"`
 }
 
@@ -88,50 +100,66 @@ func NewRuleDeletedEvent(eventID uuid.UUID, rule Rule, deletedAt time.Time) (Rul
 }
 
 func (e RuleOutboxEvent) Validate() error {
-	if e.ID == uuid.Nil || (e.EventType != RuleUpsertedEventType && e.EventType != RuleDeletedEventType) || e.OccurredAt.IsZero() {
-		return errors.New("alert rule outbox event is invalid")
+	change, err := DecodeRuleChangeEvent(e.Body)
+	if err != nil {
+		return err
 	}
-	if len(e.Body) == 0 || len(e.Body) > maximumRuleEventBytes {
-		return errors.New("alert rule outbox event body size is invalid")
+	if change.EventID != e.ID || change.EventType != e.EventType || !change.OccurredAt.Equal(e.OccurredAt) {
+		return errors.New("alert rule outbox event metadata is inconsistent")
+	}
+	return nil
+}
+
+func DecodeRuleChangeEvent(body []byte) (RuleChangeEvent, error) {
+	if len(body) == 0 || len(body) > maximumRuleEventBytes {
+		return RuleChangeEvent{}, errors.New("alert rule event body size is invalid")
 	}
 	var envelope ruleEventEnvelope
-	if err := decodeStrictRuleJSON(e.Body, &envelope); err != nil {
-		return errors.New("alert rule outbox envelope is invalid")
+	if err := decodeStrictRuleJSON(body, &envelope); err != nil {
+		return RuleChangeEvent{}, errors.New("alert rule event envelope is invalid")
 	}
 	eventID, err := uuid.Parse(envelope.EventID)
-	if err != nil || eventID != e.ID || envelope.EventID != e.ID.String() || envelope.EventType != e.EventType ||
-		envelope.SchemaVersion != 1 || !envelope.OccurredAt.Equal(e.OccurredAt) || envelope.Producer != PublicAPIProducer ||
-		!validCorrelationID(envelope.CorrelationID) {
-		return errors.New("alert rule outbox envelope fields are inconsistent")
+	if err != nil || eventID == uuid.Nil || envelope.EventID != eventID.String() ||
+		(envelope.EventType != RuleUpsertedEventType && envelope.EventType != RuleDeletedEventType) ||
+		envelope.SchemaVersion != 1 || envelope.OccurredAt.IsZero() || envelope.Producer != PublicAPIProducer ||
+		!validCorrelationID(envelope.CorrelationID) ||
+		(envelope.CausationID != "" && !validCorrelationID(envelope.CausationID)) {
+		return RuleChangeEvent{}, errors.New("alert rule event envelope fields are invalid")
 	}
-	switch e.EventType {
+	change := RuleChangeEvent{EventID: eventID, EventType: envelope.EventType, OccurredAt: envelope.OccurredAt.UTC()}
+	switch envelope.EventType {
 	case RuleUpsertedEventType:
 		var payload ruleUpsertedPayload
 		if err := decodeStrictRuleJSON(envelope.Payload, &payload); err != nil {
-			return errors.New("alert rule upsert payload is invalid")
+			return RuleChangeEvent{}, errors.New("alert rule upsert payload is invalid")
 		}
 		if payload.AlertRuleID == uuid.Nil || envelope.CorrelationID != payload.AlertRuleID.String() ||
 			!envelope.OccurredAt.Equal(payload.UpdatedAt) {
-			return errors.New("alert rule upsert payload identity is inconsistent")
+			return RuleChangeEvent{}, errors.New("alert rule upsert payload identity is inconsistent")
 		}
-		if err := validateRule(Rule{
+		rule := Rule{
 			ID: payload.AlertRuleID, OwnerID: payload.OwnerID, AssetID: payload.AssetID, Type: payload.RuleType,
 			Threshold: payload.Threshold, QuoteCurrency: payload.QuoteCurrency, CooldownSeconds: payload.CooldownSeconds,
 			Revision: payload.Revision, CreatedAt: payload.CreatedAt, UpdatedAt: payload.UpdatedAt,
-		}); err != nil {
-			return fmt.Errorf("validate alert rule upsert payload: %w", err)
 		}
+		if err := validateRule(rule); err != nil {
+			return RuleChangeEvent{}, fmt.Errorf("validate alert rule upsert payload: %w", err)
+		}
+		change.AlertRuleID, change.OwnerID, change.Revision, change.Rule = rule.ID, rule.OwnerID, rule.Revision, rule
 	case RuleDeletedEventType:
 		var payload ruleDeletedPayload
 		if err := decodeStrictRuleJSON(envelope.Payload, &payload); err != nil {
-			return errors.New("alert rule deletion payload is invalid")
+			return RuleChangeEvent{}, errors.New("alert rule deletion payload is invalid")
 		}
 		if payload.AlertRuleID == uuid.Nil || payload.OwnerID == uuid.Nil || payload.Revision < 2 ||
-			envelope.CorrelationID != payload.AlertRuleID.String() || !envelope.OccurredAt.Equal(payload.DeletedAt) {
-			return errors.New("alert rule deletion payload fields are invalid")
+			envelope.CorrelationID != payload.AlertRuleID.String() || payload.DeletedAt.IsZero() ||
+			!envelope.OccurredAt.Equal(payload.DeletedAt) {
+			return RuleChangeEvent{}, errors.New("alert rule deletion payload fields are invalid")
 		}
+		change.AlertRuleID, change.OwnerID, change.Revision, change.DeletedAt =
+			payload.AlertRuleID, payload.OwnerID, payload.Revision, payload.DeletedAt.UTC()
 	}
-	return nil
+	return change, nil
 }
 
 func validateRule(rule Rule) error {

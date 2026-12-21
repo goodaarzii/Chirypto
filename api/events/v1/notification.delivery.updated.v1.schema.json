@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:chirypto:event:notification.delivery.updated.v1",
+  "title": "Notification delivery updated v1 payload",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "notification_id",
+    "trigger_id",
+    "alert_rule_id",
+    "owner_id",
+    "status",
+    "revision",
+    "attempts",
+    "updated_at"
+  ],
+  "properties": {
+    "notification_id": { "type": "string", "format": "uuid" },
+    "trigger_id": { "type": "string", "format": "uuid" },
+    "alert_rule_id": { "type": "string", "format": "uuid" },
+    "owner_id": { "type": "string", "format": "uuid" },
+    "status": { "enum": ["provider_not_configured", "pending", "retrying", "delivered", "failed", "dead_letter"] },
+    "revision": { "type": "integer", "minimum": 1 },
+    "attempts": { "type": "integer", "minimum": 0 },
+    "last_attempt_at": { "type": "string", "format": "date-time" },
+    "last_error_code": { "enum": ["provider_not_configured", "provider_timeout", "provider_unavailable", "provider_rejected", "invalid_recipient", "max_attempts"] },
+    "updated_at": { "type": "string", "format": "date-time" }
+  }
+}

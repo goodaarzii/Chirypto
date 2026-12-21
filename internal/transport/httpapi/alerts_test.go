@@ -90,6 +90,53 @@ func TestAlertHandlerSupportsCRUD(t *testing.T) {
 	}
 }
 
+func TestAlertTriggerHistoryIsPaginatedAndOwnerScoped(t *testing.T) {
+	ownerID, alertID, triggerID, notificationID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	entry := appalert.TriggerHistoryEntry{
+		Trigger: appalert.Trigger{
+			ID: triggerID, NotificationID: notificationID, AlertRuleID: alertID, OwnerID: ownerID,
+			AssetID: uuid.New(), RuleType: appalert.PercentUp, RuleRevision: 2, QuoteCurrency: "USD",
+			ProviderID: "coinlore", QuoteEventID: uuid.New(), ConditionWindowEventID: uuid.New(),
+			Threshold: "5", Price: "105.5", PercentChange: "5.50000000", ReferenceClose: "100",
+			TriggeredAt: now.Add(-time.Minute), DetectedAt: now,
+		},
+		Notification: appalert.NotificationUpdate{
+			ID: notificationID, TriggerID: triggerID, AlertRuleID: alertID, OwnerID: ownerID,
+			Status: appalert.NotificationNotConfigured, Revision: 1, LastErrorCode: appalert.NotificationProviderNotConfigured,
+			UpdatedAt: now,
+		},
+	}
+	service := &alertServiceStub{ownerID: ownerID, alertID: alertID, historyEntries: []appalert.TriggerHistoryEntry{entry}}
+	response := serveAlertRequest(t, service, &fakeRateLimiter{allowed: true}, identity.AccessClaims{UserID: ownerID},
+		http.MethodGet, "/api/v1/me/alerts/"+alertID.String()+"/triggers?limit=1&offset=0", "", "", true)
+	if response.Code != http.StatusOK || service.historyOwnerID != ownerID || service.historyAlertID != alertID ||
+		service.historyLimit != 1 || service.historyOffset != 0 {
+		t.Fatalf("history status=%d owner=%s alert=%s limit=%d offset=%d body=%s", response.Code,
+			service.historyOwnerID, service.historyAlertID, service.historyLimit, service.historyOffset, response.Body.String())
+	}
+	var page alertTriggerHistoryPageResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil {
+		t.Fatalf("decode trigger history response: %v", err)
+	}
+	if len(page.Triggers) != 1 || page.Triggers[0].TriggerID != triggerID.String() ||
+		page.Triggers[0].NotificationStatus != string(appalert.NotificationNotConfigured) ||
+		page.Triggers[0].PercentChange != "5.50000000" || page.Triggers[0].LastErrorCode != appalert.NotificationProviderNotConfigured {
+		t.Fatalf("trigger history page=%+v", page)
+	}
+	foreignAlertID := uuid.New()
+	response = serveAlertRequest(t, service, &fakeRateLimiter{allowed: true}, identity.AccessClaims{UserID: ownerID},
+		http.MethodGet, "/api/v1/me/alerts/"+foreignAlertID.String()+"/triggers", "", "", true)
+	if response.Code != http.StatusNotFound || strings.Contains(response.Body.String(), foreignAlertID.String()) {
+		t.Fatalf("foreign alert history status=%d body=%s", response.Code, response.Body.String())
+	}
+	response = serveAlertRequest(t, service, &fakeRateLimiter{allowed: true}, identity.AccessClaims{UserID: ownerID},
+		http.MethodGet, "/api/v1/me/alerts/"+alertID.String()+"/triggers?limit=101", "", "", true)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("invalid history pagination status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
 func TestAlertHandlerRejectsMalformedRequestsAndPagination(t *testing.T) {
 	ownerID, alertID, assetID := uuid.New(), uuid.New(), uuid.New()
 	service := &alertServiceStub{ownerID: ownerID, alertID: alertID}
@@ -191,6 +238,11 @@ type alertServiceStub struct {
 	lastOwnerID          uuid.UUID
 	lastAlertID          uuid.UUID
 	listCalls            []uuid.UUID
+	historyEntries       []appalert.TriggerHistoryEntry
+	historyOwnerID       uuid.UUID
+	historyAlertID       uuid.UUID
+	historyLimit         int32
+	historyOffset        int32
 }
 
 func (s *alertServiceStub) List(_ context.Context, ownerID uuid.UUID, _, _ int32) ([]appalert.Rule, int64, error) {
@@ -200,6 +252,14 @@ func (s *alertServiceStub) List(_ context.Context, ownerID uuid.UUID, _, _ int32
 		return nil, 0, appalert.ErrNotFound
 	}
 	return s.rules, int64(len(s.rules)), nil
+}
+
+func (s *alertServiceStub) ListTriggerHistory(_ context.Context, ownerID, alertID uuid.UUID, limit, offset int32) ([]appalert.TriggerHistoryEntry, int64, error) {
+	s.historyOwnerID, s.historyAlertID, s.historyLimit, s.historyOffset = ownerID, alertID, limit, offset
+	if ownerID != s.ownerID || alertID != s.alertID {
+		return nil, 0, appalert.ErrNotFound
+	}
+	return s.historyEntries, int64(len(s.historyEntries)), nil
 }
 
 func (s *alertServiceStub) Create(_ context.Context, ownerID, idempotencyKey uuid.UUID, input appalert.RuleInput) (appalert.Rule, error) {

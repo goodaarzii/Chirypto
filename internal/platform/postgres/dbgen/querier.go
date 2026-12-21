@@ -15,6 +15,7 @@ type Querier interface {
 	CompactWatchlistItems(ctx context.Context, watchlistID pgtype.UUID) error
 	ConsumeRefreshToken(ctx context.Context, arg ConsumeRefreshTokenParams) (int64, error)
 	CountActiveAlertRulesForOwner(ctx context.Context, ownerID pgtype.UUID) (int64, error)
+	CountAlertTriggerHistoryForOwner(ctx context.Context, arg CountAlertTriggerHistoryForOwnerParams) (int64, error)
 	CountWatchlistItems(ctx context.Context, watchlistID pgtype.UUID) (int64, error)
 	CountWatchlistsForOwner(ctx context.Context, ownerID pgtype.UUID) (int64, error)
 	CreateAlertRule(ctx context.Context, arg CreateAlertRuleParams) (CreateAlertRuleRow, error)
@@ -24,6 +25,8 @@ type Querier interface {
 	CreateUser(ctx context.Context, arg CreateUserParams) error
 	CreateWatchlist(ctx context.Context, arg CreateWatchlistParams) (Watchlist, error)
 	CreateWatchlistItem(ctx context.Context, arg CreateWatchlistItemParams) (WatchlistItem, error)
+	DeleteExpiredAlertHistoryDeadLetters(ctx context.Context, arg DeleteExpiredAlertHistoryDeadLettersParams) (int64, error)
+	DeleteExpiredAlertHistoryInboxRows(ctx context.Context, arg DeleteExpiredAlertHistoryInboxRowsParams) (int64, error)
 	DeleteWatchlist(ctx context.Context, arg DeleteWatchlistParams) (int64, error)
 	DeleteWatchlistItem(ctx context.Context, arg DeleteWatchlistItemParams) (int64, error)
 	FindRefreshToken(ctx context.Context, tokenHash []byte) (FindRefreshTokenRow, error)
@@ -33,10 +36,16 @@ type Querier interface {
 	FindUserProfile(ctx context.Context, arg FindUserProfileParams) (FindUserProfileRow, error)
 	FindWatchlistItem(ctx context.Context, arg FindWatchlistItemParams) (WatchlistItem, error)
 	GetActiveAlertRuleForOwner(ctx context.Context, arg GetActiveAlertRuleForOwnerParams) (GetActiveAlertRuleForOwnerRow, error)
+	GetAlertHistoryEventInbox(ctx context.Context, eventID pgtype.UUID) (GetAlertHistoryEventInboxRow, error)
+	GetAlertNotificationProjection(ctx context.Context, notificationID pgtype.UUID) (AlertNotificationProjection, error)
 	GetAlertRuleByIdempotencyKey(ctx context.Context, arg GetAlertRuleByIdempotencyKeyParams) (GetAlertRuleByIdempotencyKeyRow, error)
+	GetAlertTriggerProjection(ctx context.Context, triggerID pgtype.UUID) (GetAlertTriggerProjectionRow, error)
+	GetAlertTriggerProjectionForWindow(ctx context.Context, arg GetAlertTriggerProjectionForWindowParams) (GetAlertTriggerProjectionForWindowRow, error)
+	HasAlertRuleForOwner(ctx context.Context, arg HasAlertRuleForOwnerParams) (bool, error)
 	IsSessionActive(ctx context.Context, arg IsSessionActiveParams) (bool, error)
 	ListActiveAlertRulesForOwner(ctx context.Context, arg ListActiveAlertRulesForOwnerParams) ([]ListActiveAlertRulesForOwnerRow, error)
 	ListActiveSessions(ctx context.Context, arg ListActiveSessionsParams) ([]ListActiveSessionsRow, error)
+	ListAlertTriggerHistoryForOwner(ctx context.Context, arg ListAlertTriggerHistoryForOwnerParams) ([]ListAlertTriggerHistoryForOwnerRow, error)
 	ListWatchlistItems(ctx context.Context, watchlistID pgtype.UUID) ([]ListWatchlistItemsRow, error)
 	ListWatchlists(ctx context.Context, ownerID pgtype.UUID) ([]ListWatchlistsRow, error)
 	LockActiveAlertOwner(ctx context.Context, ownerID pgtype.UUID) (pgtype.UUID, error)
@@ -44,6 +53,10 @@ type Querier interface {
 	LockWatchlistForOwner(ctx context.Context, arg LockWatchlistForOwnerParams) (Watchlist, error)
 	LockWatchlistOwner(ctx context.Context, ownerID pgtype.UUID) (pgtype.UUID, error)
 	MarkAlertRuleOutboxEventPublished(ctx context.Context, arg MarkAlertRuleOutboxEventPublishedParams) (int64, error)
+	ProjectAlertNotification(ctx context.Context, arg ProjectAlertNotificationParams) (int64, error)
+	ProjectAlertTrigger(ctx context.Context, arg ProjectAlertTriggerParams) (int64, error)
+	RecordAlertHistoryDeadLetter(ctx context.Context, arg RecordAlertHistoryDeadLetterParams) error
+	RecordAlertHistoryEventInbox(ctx context.Context, arg RecordAlertHistoryEventInboxParams) (int64, error)
 	RecordAlertRuleAuditEvent(ctx context.Context, arg RecordAlertRuleAuditEventParams) error
 	RecordAuthAuditEvent(ctx context.Context, arg RecordAuthAuditEventParams) error
 	RecordUserPreferenceAuditEvent(ctx context.Context, arg RecordUserPreferenceAuditEventParams) error
