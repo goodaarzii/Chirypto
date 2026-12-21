@@ -80,6 +80,9 @@ func (s *Service) Update(ctx context.Context, ownerID, ruleID uuid.UUID, input R
 	if s == nil || ctx == nil || ownerID == uuid.Nil || ruleID == uuid.Nil {
 		return Rule{}, false, ErrInvalidInput
 	}
+	if input.CooldownSeconds == 0 {
+		return Rule{}, false, ErrInvalidInput
+	}
 	input.AssetID = uuid.Nil
 	input, err := normalizeInput(input)
 	if err != nil {

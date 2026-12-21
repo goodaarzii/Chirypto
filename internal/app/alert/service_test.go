@@ -137,6 +137,24 @@ func TestListBoundsPagination(t *testing.T) {
 	}
 }
 
+func TestUpdateRequiresAnExplicitValidCooldown(t *testing.T) {
+	repository := &fakeRepository{}
+	service, err := NewService(repository, fakeAssetValidator{exists: true}, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cooldown := range []int32{0, MinimumCooldownSeconds - 1, MaximumCooldownSeconds + 1} {
+		if _, _, err := service.Update(context.Background(), uuid.New(), uuid.New(), RuleInput{
+			Type: PriceAbove, Threshold: "1", CooldownSeconds: cooldown,
+		}); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("update cooldown %d error=%v, want invalid input", cooldown, err)
+		}
+	}
+	if repository.updateCalls != 0 {
+		t.Fatalf("repository update calls=%d, want 0", repository.updateCalls)
+	}
+}
+
 type fakeAssetValidator struct {
 	exists bool
 	err    error
@@ -152,6 +170,7 @@ func (f fakeAssetValidator) AssetExists(context.Context, string) (bool, error) {
 
 type fakeRepository struct {
 	createCalls    int
+	updateCalls    int
 	idempotentRule *Rule
 }
 
@@ -183,6 +202,7 @@ func (f *fakeRepository) Create(_ context.Context, ownerID, _ uuid.UUID, input R
 }
 
 func (f *fakeRepository) Update(context.Context, uuid.UUID, uuid.UUID, RuleInput, time.Time) (Rule, bool, error) {
+	f.updateCalls++
 	return Rule{}, false, nil
 }
 
