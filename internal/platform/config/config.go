@@ -155,6 +155,8 @@ func loadFor(lookupEnv func(string) (string, bool), service Service) (Config, er
 		if err != nil {
 			return Config{}, err
 		}
+	}
+	if service == API || service == Realtime || service == AlertWorker {
 		grpcAddress, err := marketDataGRPCTarget(lookupEnv, cfg.Environment)
 		if err != nil {
 			return Config{}, err
@@ -631,6 +633,9 @@ func marketDataGRPCClientTLSConfig(lookupEnv func(string) (string, bool), enviro
 	case Realtime:
 		clientCertificateEnv = "CHIRYPTO_REALTIME_GRPC_CLIENT_CERT_FILE"
 		clientKeyEnv = "CHIRYPTO_REALTIME_GRPC_CLIENT_KEY_FILE"
+	case AlertWorker:
+		clientCertificateEnv = "CHIRYPTO_ALERTWORKER_GRPC_CLIENT_CERT_FILE"
+		clientKeyEnv = "CHIRYPTO_ALERTWORKER_GRPC_CLIENT_KEY_FILE"
 	default:
 		return GRPCClientTLSConfig{}, errors.New("Market Data gRPC client service is invalid")
 	}

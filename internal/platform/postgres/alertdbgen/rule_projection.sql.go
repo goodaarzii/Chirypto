@@ -55,6 +55,29 @@ func (q *Queries) GetAlertRuleProjection(ctx context.Context, alertRuleID pgtype
 	return i, err
 }
 
+const hasActivePercentAlertRulesForAsset = `-- name: HasActivePercentAlertRulesForAsset :one
+SELECT EXISTS (
+    SELECT 1
+    FROM alert_rule_projections
+    WHERE asset_id = $1
+      AND quote_currency = $2
+      AND rule_type IN ('percent_up', 'percent_down')
+      AND deleted_at IS NULL
+)
+`
+
+type HasActivePercentAlertRulesForAssetParams struct {
+	AssetID       pgtype.UUID `json:"asset_id"`
+	QuoteCurrency pgtype.Text `json:"quote_currency"`
+}
+
+func (q *Queries) HasActivePercentAlertRulesForAsset(ctx context.Context, arg HasActivePercentAlertRulesForAssetParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasActivePercentAlertRulesForAsset, arg.AssetID, arg.QuoteCurrency)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const listActiveAlertRuleProjectionsForAsset = `-- name: ListActiveAlertRuleProjectionsForAsset :many
 SELECT alert_rule_id, owner_id, asset_id, rule_type, threshold::text AS threshold, quote_currency,
        cooldown_seconds, revision, created_at, updated_at
@@ -63,11 +86,14 @@ WHERE asset_id = $1
   AND quote_currency = $2
   AND deleted_at IS NULL
 ORDER BY alert_rule_id
+LIMIT $3
+FOR SHARE
 `
 
 type ListActiveAlertRuleProjectionsForAssetParams struct {
-	AssetID       pgtype.UUID `json:"asset_id"`
-	QuoteCurrency pgtype.Text `json:"quote_currency"`
+	AssetID         pgtype.UUID `json:"asset_id"`
+	QuoteCurrency   pgtype.Text `json:"quote_currency"`
+	MaxRulesPlusOne int32       `json:"max_rules_plus_one"`
 }
 
 type ListActiveAlertRuleProjectionsForAssetRow struct {
@@ -84,7 +110,7 @@ type ListActiveAlertRuleProjectionsForAssetRow struct {
 }
 
 func (q *Queries) ListActiveAlertRuleProjectionsForAsset(ctx context.Context, arg ListActiveAlertRuleProjectionsForAssetParams) ([]ListActiveAlertRuleProjectionsForAssetRow, error) {
-	rows, err := q.db.Query(ctx, listActiveAlertRuleProjectionsForAsset, arg.AssetID, arg.QuoteCurrency)
+	rows, err := q.db.Query(ctx, listActiveAlertRuleProjectionsForAsset, arg.AssetID, arg.QuoteCurrency, arg.MaxRulesPlusOne)
 	if err != nil {
 		return nil, err
 	}

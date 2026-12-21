@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	marketdatav1 "github.com/goodaarzii/Chirypto/api/proto/marketdata/v1"
+	"github.com/goodaarzii/Chirypto/internal/app/marketread"
+	"github.com/goodaarzii/Chirypto/internal/market"
 	"github.com/goodaarzii/Chirypto/internal/platform/config"
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
@@ -70,6 +73,66 @@ func TestClientRoundTripsExactQuoteMetadata(t *testing.T) {
 		}
 	default:
 		t.Fatal("server did not observe a bounded client deadline")
+	}
+}
+
+func TestClientSelectsLatestCompletedDailyCandleFromMatchingProvider(t *testing.T) {
+	assetID := uuid.New()
+	quoteEventTime := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	latest := protoDailyCandle(assetID, "coinlore", "coinlore-asset", quoteEventTime.Add(-36*time.Hour), marketdatav1.Freshness_FRESHNESS_STALE)
+	future := protoDailyCandle(assetID, "coinlore", "coinlore-next", quoteEventTime.Truncate(24*time.Hour), marketdatav1.Freshness_FRESHNESS_FRESH)
+	otherProvider := protoDailyCandle(assetID, "coingecko", "coingecko-asset", quoteEventTime.Add(-24*time.Hour), marketdatav1.Freshness_FRESHNESS_FRESH)
+	lastPage := make([]*marketdatav1.Candle, marketread.MaximumPageSize)
+	for index := range lastPage {
+		lastPage[index] = protoDailyCandle(assetID, "coingecko", "coingecko-older-"+strconv.Itoa(index),
+			quoteEventTime.Add(-time.Duration(index+10)*24*time.Hour), marketdatav1.Freshness_FRESHNESS_STALE)
+	}
+	lastPage[0], lastPage[1], lastPage[2] = otherProvider, future, latest
+	server := &candleReferenceServer{
+		totalCount: uint64(marketread.MaximumPageSize + 1),
+		firstPage:  lastPage[:marketread.MaximumPageSize], lastPage: lastPage,
+	}
+	client := newInProcessClient(t, server)
+	candle, found, err := client.GetDailyReferenceCandle(context.Background(), assetID, "coinlore", quoteEventTime)
+	if err != nil || !found || candle.Close != market.Decimal("1.5") || candle.ProviderAssetID != "coinlore-asset" ||
+		!candle.CloseTime.Equal(quoteEventTime.Add(-12*time.Hour)) {
+		t.Fatalf("reference candle=%+v found=%t error=%v", candle, found, err)
+	}
+	if len(server.offsets) != 2 || server.offsets[0] != 0 || server.offsets[1] != 1 {
+		t.Fatalf("pagination offsets=%v, want [0 1]", server.offsets)
+	}
+}
+
+func TestClientDoesNotUseStaleCacheOrAmbiguousDailyReferences(t *testing.T) {
+	assetID := uuid.New()
+	quoteEventTime := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	candle := protoDailyCandle(assetID, "coinlore", "coinlore-one", quoteEventTime.Add(-36*time.Hour), marketdatav1.Freshness_FRESHNESS_STALE)
+	for _, test := range []struct {
+		name   string
+		server *candleReferenceServer
+	}{
+		{name: "stale cache", server: &candleReferenceServer{totalCount: 1, firstPage: []*marketdatav1.Candle{candle}, isStaleCache: true}},
+		{name: "ambiguous provider assets", server: &candleReferenceServer{
+			totalCount: 2,
+			firstPage: []*marketdatav1.Candle{
+				candle,
+				protoDailyCandle(assetID, "coinlore", "coinlore-two", quoteEventTime.Add(-36*time.Hour), marketdatav1.Freshness_FRESHNESS_FRESH),
+			},
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := newInProcessClient(t, test.server)
+			if reference, found, err := client.GetDailyReferenceCandle(context.Background(), assetID, "coinlore", quoteEventTime); err != nil || found {
+				t.Fatalf("reference=%+v found=%t error=%v; want no reference", reference, found, err)
+			}
+		})
+	}
+}
+
+func TestClientDailyReferenceRejectsInvalidRequest(t *testing.T) {
+	client := &Client{}
+	if _, found, err := client.GetDailyReferenceCandle(context.Background(), uuid.Nil, "coinlore", time.Now()); !errors.Is(err, ErrInvalidRequest) || found {
+		t.Fatalf("invalid daily reference request found=%t error=%v", found, err)
 	}
 }
 
@@ -201,6 +264,35 @@ func (s *assetLookupServer) GetAsset(_ context.Context, _ *marketdatav1.GetAsset
 
 type deadlineServer struct {
 	marketdatav1.UnimplementedMarketDataServiceServer
+}
+
+type candleReferenceServer struct {
+	marketdatav1.UnimplementedMarketDataServiceServer
+	totalCount   uint64
+	firstPage    []*marketdatav1.Candle
+	lastPage     []*marketdatav1.Candle
+	isStaleCache bool
+	offsets      []uint32
+}
+
+func (s *candleReferenceServer) GetCandles(_ context.Context, request *marketdatav1.GetCandlesRequest) (*marketdatav1.GetCandlesResponse, error) {
+	s.offsets = append(s.offsets, request.GetOffset())
+	page := s.firstPage
+	if request.GetOffset() > 0 {
+		page = s.lastPage
+	}
+	return &marketdatav1.GetCandlesResponse{Candles: page, TotalCount: s.totalCount, IsStaleCache: s.isStaleCache}, nil
+}
+
+func protoDailyCandle(assetID uuid.UUID, providerID, providerAssetID string, openTime time.Time, freshness marketdatav1.Freshness) *marketdatav1.Candle {
+	closeTime := openTime.Add(24 * time.Hour)
+	return &marketdatav1.Candle{
+		AssetId: assetID.String(), QuoteCurrency: market.QuoteCurrencyUSD, Interval: market.CandleIntervalDaily,
+		Open: "1", High: "2", Low: "1", Close: "1.5", Volume: "100",
+		OpenTime: timestamppb.New(openTime), CloseTime: timestamppb.New(closeTime), ProviderId: providerID,
+		ReceivedAt: timestamppb.New(closeTime.Add(time.Second)), ProcessedAt: timestamppb.New(closeTime.Add(2 * time.Second)),
+		ProviderAssetId: providerAssetID, Freshness: freshness,
+	}
 }
 
 func (deadlineServer) GetOverview(ctx context.Context, _ *marketdatav1.GetOverviewRequest) (*marketdatav1.GetOverviewResponse, error) {

@@ -3,10 +3,14 @@ package messaging
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
+	appalert "github.com/goodaarzii/Chirypto/internal/app/alert"
+	appalertworker "github.com/goodaarzii/Chirypto/internal/app/alertworker"
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 const (
@@ -15,6 +19,9 @@ const (
 	AlertRuleDeletedSubject     = "app.alert_rule.deleted.v1"
 	AlertTriggeredSubject       = "alert.triggered.v1"
 	NotificationDeliverySubject = "notification.delivery.updated.v1"
+	AlertEventsStreamName       = "CHIRYPTO_EVENTS"
+	AlertWorkerDurableName      = "chirypto-alertworker-v1"
+	APIAlertHistoryDurableName  = "chirypto-api-alert-history-v1"
 )
 
 type Settings struct {
@@ -109,6 +116,172 @@ func supportedPublishSubject(subject string) bool {
 	default:
 		return false
 	}
+}
+
+type AlertWorkerDelivery interface {
+	Subject() string
+	Data() []byte
+	Ack(context.Context) error
+	NakWithDelay(time.Duration) error
+}
+
+type AlertWorkerPullConsumer struct {
+	consumer jetstream.Consumer
+}
+
+type AlertHistoryPullConsumer struct {
+	consumer jetstream.Consumer
+}
+
+func (c *Client) NewAlertWorkerPullConsumer(ctx context.Context, batchSize int) (*AlertWorkerPullConsumer, error) {
+	if ctx == nil || batchSize < 1 || batchSize > 100 {
+		return nil, errors.New("alert worker consumer configuration is invalid")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if c == nil || c.connection == nil {
+		return nil, errors.New("NATS client is not initialized")
+	}
+	client, err := jetstream.New(c.connection)
+	if err != nil {
+		return nil, errors.New("NATS JetStream is unavailable")
+	}
+	setupCtx, cancelSetup := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelSetup()
+	consumer, err := client.CreateOrUpdateConsumer(setupCtx, AlertEventsStreamName, jetstream.ConsumerConfig{
+		Durable:     AlertWorkerDurableName,
+		Description: "Durable alert evaluation consumer",
+		FilterSubjects: []string{
+			MarketQuoteUpdatedSubject, AlertRuleUpsertedSubject, AlertRuleDeletedSubject,
+		},
+		DeliverPolicy: jetstream.DeliverAllPolicy, AckPolicy: jetstream.AckExplicitPolicy,
+		AckWait: 30 * time.Second, MaxDeliver: -1, MaxAckPending: batchSize,
+		MaxRequestBatch: batchSize, MaxRequestExpires: 30 * time.Second,
+		ReplayPolicy: jetstream.ReplayInstantPolicy,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create alert worker durable consumer: %w", err)
+	}
+	return &AlertWorkerPullConsumer{consumer: consumer}, nil
+}
+
+func (c *Client) NewAlertHistoryPullConsumer(ctx context.Context, batchSize int) (*AlertHistoryPullConsumer, error) {
+	if ctx == nil || batchSize < 1 || batchSize > 100 {
+		return nil, errors.New("alert history consumer configuration is invalid")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if c == nil || c.connection == nil {
+		return nil, errors.New("NATS client is not initialized")
+	}
+	client, err := jetstream.New(c.connection)
+	if err != nil {
+		return nil, errors.New("NATS JetStream is unavailable")
+	}
+	setupCtx, cancelSetup := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelSetup()
+	consumer, err := client.CreateOrUpdateConsumer(setupCtx, AlertEventsStreamName, jetstream.ConsumerConfig{
+		Durable:        APIAlertHistoryDurableName,
+		Description:    "Durable Public API alert history projection consumer",
+		FilterSubjects: []string{AlertTriggeredSubject, NotificationDeliverySubject},
+		DeliverPolicy:  jetstream.DeliverAllPolicy, AckPolicy: jetstream.AckExplicitPolicy,
+		AckWait: 30 * time.Second, MaxDeliver: -1, MaxAckPending: batchSize,
+		MaxRequestBatch: batchSize, MaxRequestExpires: 30 * time.Second,
+		ReplayPolicy: jetstream.ReplayInstantPolicy,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create API alert history durable consumer: %w", err)
+	}
+	return &AlertHistoryPullConsumer{consumer: consumer}, nil
+}
+
+func (c *AlertWorkerPullConsumer) Fetch(ctx context.Context, batchSize int, wait time.Duration) ([]appalertworker.Delivery, error) {
+	if c == nil || c.consumer == nil || ctx == nil || batchSize < 1 || batchSize > 100 || wait <= 0 || wait > 30*time.Second {
+		return nil, errors.New("alert worker fetch request is invalid")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	batch, err := c.consumer.Fetch(batchSize,
+		jetstream.FetchMaxWait(wait), jetstream.FetchMaxBytes(batchSize*64*1024),
+	)
+	if err != nil {
+		return nil, errors.New("NATS JetStream alert fetch failed")
+	}
+	deliveries := make([]appalertworker.Delivery, 0, batchSize)
+	for message := range batch.Messages() {
+		deliveries = append(deliveries, alertWorkerNATSDelivery{message: message})
+	}
+	if err := batch.Error(); err != nil {
+		return deliveries, errors.New("NATS JetStream alert fetch batch failed")
+	}
+	return deliveries, nil
+}
+
+func (c *AlertHistoryPullConsumer) Fetch(ctx context.Context, batchSize int, wait time.Duration) ([]appalert.HistoryDelivery, error) {
+	if c == nil || c.consumer == nil || ctx == nil || batchSize < 1 || batchSize > 100 || wait <= 0 || wait > 30*time.Second {
+		return nil, errors.New("alert history fetch request is invalid")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	batch, err := c.consumer.Fetch(batchSize,
+		jetstream.FetchMaxWait(wait), jetstream.FetchMaxBytes(batchSize*64*1024),
+	)
+	if err != nil {
+		return nil, errors.New("NATS JetStream alert history fetch failed")
+	}
+	deliveries := make([]appalert.HistoryDelivery, 0, batchSize)
+	for message := range batch.Messages() {
+		deliveries = append(deliveries, alertWorkerNATSDelivery{message: message})
+	}
+	if err := batch.Error(); err != nil {
+		return deliveries, errors.New("NATS JetStream alert history fetch batch failed")
+	}
+	return deliveries, nil
+}
+
+type alertWorkerNATSDelivery struct {
+	message jetstream.Msg
+}
+
+func (d alertWorkerNATSDelivery) Subject() string {
+	return d.message.Subject()
+}
+
+func (d alertWorkerNATSDelivery) Data() []byte {
+	return d.message.Data()
+}
+
+func (d alertWorkerNATSDelivery) DeliveryCount() uint64 {
+	metadata, err := d.message.Metadata()
+	if err != nil {
+		return 0
+	}
+	return metadata.NumDelivered
+}
+
+func (d alertWorkerNATSDelivery) Ack(ctx context.Context) error {
+	if d.message == nil || ctx == nil {
+		return errors.New("alert worker acknowledgement is invalid")
+	}
+	return d.message.DoubleAck(ctx)
+}
+
+func (d alertWorkerNATSDelivery) NakWithDelay(delay time.Duration) error {
+	if d.message == nil || delay <= 0 {
+		return errors.New("alert worker negative acknowledgement is invalid")
+	}
+	return d.message.NakWithDelay(delay)
+}
+
+func (d alertWorkerNATSDelivery) Term() error {
+	if d.message == nil {
+		return errors.New("alert worker termination request is invalid")
+	}
+	return d.message.Term()
 }
 
 // Subscribe registers an independent Core NATS subscription for one gateway replica.

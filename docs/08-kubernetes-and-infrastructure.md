@@ -123,6 +123,7 @@ Start with default-deny ingress and egress in application namespaces, then allow
 - ingress controller to Public API;
 - ingress controller to Realtime Gateway;
 - API to Market Query gRPC;
+- Alert Worker to Market Data gRPC with a dedicated mutual-TLS identity for provider-attributed daily candle references;
 - service workloads to NATS;
 - API/Market Data/Alert Worker to their own DB roles/endpoints;
 - API and Realtime to Redis with service-specific credentials and key-prefix permissions;

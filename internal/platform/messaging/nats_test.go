@@ -40,6 +40,35 @@ func TestPublishAllowsDocumentedAlertRuleSubjectsBeforeConnection(t *testing.T) 
 	}
 }
 
+func TestNewAlertWorkerPullConsumerValidatesBeforeBrokerUse(t *testing.T) {
+	client := &Client{}
+	for _, batchSize := range []int{0, 101} {
+		if _, err := client.NewAlertWorkerPullConsumer(context.Background(), batchSize); err == nil {
+			t.Errorf("batch size %d was accepted", batchSize)
+		}
+	}
+	if _, err := client.NewAlertWorkerPullConsumer(context.Background(), 10); err == nil || err.Error() != "NATS client is not initialized" {
+		t.Fatalf("uninitialized consumer error=%v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := client.NewAlertWorkerPullConsumer(ctx, 10); err == nil || err != context.Canceled {
+		t.Fatalf("canceled consumer setup error=%v", err)
+	}
+}
+
+func TestNewAlertHistoryPullConsumerValidatesBeforeBrokerUse(t *testing.T) {
+	client := &Client{}
+	for _, batchSize := range []int{0, 101} {
+		if _, err := client.NewAlertHistoryPullConsumer(context.Background(), batchSize); err == nil {
+			t.Errorf("batch size %d was accepted", batchSize)
+		}
+	}
+	if _, err := client.NewAlertHistoryPullConsumer(context.Background(), 10); err == nil || err.Error() != "NATS client is not initialized" {
+		t.Fatalf("uninitialized consumer error=%v", err)
+	}
+}
+
 func TestPublishRejectsCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

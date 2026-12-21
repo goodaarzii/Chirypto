@@ -10,11 +10,16 @@ import (
 	marketdatav1 "github.com/goodaarzii/Chirypto/api/proto/marketdata/v1"
 	"github.com/goodaarzii/Chirypto/internal/platform/config"
 	"github.com/goodaarzii/Chirypto/internal/platform/grpcsecurity"
+	"github.com/google/uuid"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/goodaarzii/Chirypto/internal/app/marketread"
+	"github.com/goodaarzii/Chirypto/internal/market"
 )
 
 const defaultRequestDeadline = 3 * time.Second
@@ -135,6 +140,118 @@ func (c *Client) GetCandles(ctx context.Context, request *marketdatav1.GetCandle
 	return invoke(c, ctx, func(callCtx context.Context) (*marketdatav1.GetCandlesResponse, error) {
 		return c.service.GetCandles(callCtx, request)
 	})
+}
+
+func (c *Client) GetDailyReferenceCandle(ctx context.Context, assetID uuid.UUID, providerID market.ProviderID, quoteEventTime time.Time) (market.Candle, bool, error) {
+	if assetID == uuid.Nil || !providerID.Valid() || quoteEventTime.IsZero() {
+		return market.Candle{}, false, ErrInvalidRequest
+	}
+	if ctx == nil {
+		return market.Candle{}, false, ErrInvalidRequest
+	}
+	endTime := quoteEventTime.UTC()
+	startTime := endTime.Add(-marketread.MaximumCandleHistory)
+	request := &marketdatav1.GetCandlesRequest{
+		AssetId: assetID.String(), QuoteCurrency: market.QuoteCurrencyUSD, Interval: market.CandleIntervalDaily,
+		StartTime: timestamppb.New(startTime), EndTime: timestamppb.New(endTime), PageSize: marketread.MaximumPageSize,
+	}
+	response, err := c.GetCandles(ctx, request)
+	if errors.Is(err, ErrNotFound) {
+		return market.Candle{}, false, nil
+	}
+	if err != nil {
+		return market.Candle{}, false, err
+	}
+	if response == nil || response.GetIsStaleCache() {
+		return market.Candle{}, false, nil
+	}
+	totalCount := response.GetTotalCount()
+	page := response
+	if totalCount > uint64(len(page.GetCandles())) {
+		offset := totalCount - uint64(marketread.MaximumPageSize)
+		if totalCount <= uint64(marketread.MaximumPageSize) || offset > uint64(marketread.MaximumPageOffset) {
+			return market.Candle{}, false, ErrUnavailable
+		}
+		request.Offset = uint32(offset)
+		page, err = c.GetCandles(ctx, request)
+		if err != nil {
+			return market.Candle{}, false, err
+		}
+		if page == nil || page.GetIsStaleCache() {
+			return market.Candle{}, false, nil
+		}
+		if page.GetTotalCount() != totalCount {
+			return market.Candle{}, false, ErrUnavailable
+		}
+	}
+	if len(page.GetCandles()) > marketread.MaximumPageSize {
+		return market.Candle{}, false, ErrUnavailable
+	}
+	var selected *market.Candle
+	for _, item := range page.GetCandles() {
+		candle, err := candleFromProto(item)
+		if err != nil || candle.AssetID != assetID || candle.QuoteCurrency != market.QuoteCurrencyUSD ||
+			candle.Interval != market.CandleIntervalDaily {
+			return market.Candle{}, false, ErrUnavailable
+		}
+		if candle.ProviderID != providerID || candle.OpenTime.Before(startTime) || candle.OpenTime.After(endTime) || candle.CloseTime.After(endTime) {
+			continue
+		}
+		if selected == nil || candle.CloseTime.After(selected.CloseTime) {
+			selected = &candle
+			continue
+		}
+		if candle.CloseTime.Equal(selected.CloseTime) && candle.ProviderAssetID != selected.ProviderAssetID {
+			return market.Candle{}, false, nil
+		}
+	}
+	if selected == nil {
+		return market.Candle{}, false, nil
+	}
+	return *selected, true, nil
+}
+
+func candleFromProto(value *marketdatav1.Candle) (market.Candle, error) {
+	if value == nil || value.GetOpenTime() == nil || value.GetCloseTime() == nil ||
+		value.GetReceivedAt() == nil || value.GetProcessedAt() == nil ||
+		value.GetOpenTime().CheckValid() != nil || value.GetCloseTime().CheckValid() != nil ||
+		value.GetReceivedAt().CheckValid() != nil || value.GetProcessedAt().CheckValid() != nil {
+		return market.Candle{}, ErrUnavailable
+	}
+	freshness, err := freshnessFromProto(value.GetFreshness())
+	if err != nil {
+		return market.Candle{}, err
+	}
+	assetID, err := uuid.Parse(value.GetAssetId())
+	if err != nil {
+		return market.Candle{}, ErrUnavailable
+	}
+	candle := market.Candle{
+		AssetID: assetID, QuoteCurrency: value.GetQuoteCurrency(), Interval: value.GetInterval(),
+		Open: market.Decimal(value.GetOpen()), High: market.Decimal(value.GetHigh()), Low: market.Decimal(value.GetLow()),
+		Close: market.Decimal(value.GetClose()), Volume: market.Decimal(value.GetVolume()),
+		OpenTime: value.GetOpenTime().AsTime().UTC(), CloseTime: value.GetCloseTime().AsTime().UTC(),
+		ProviderID: market.ProviderID(value.GetProviderId()), ProviderAssetID: value.GetProviderAssetId(),
+		ReceivedAt: value.GetReceivedAt().AsTime().UTC(), ProcessedAt: value.GetProcessedAt().AsTime().UTC(),
+		Freshness: freshness,
+	}
+	if err := candle.Validate(); err != nil {
+		return market.Candle{}, ErrUnavailable
+	}
+	return candle, nil
+}
+
+func freshnessFromProto(value marketdatav1.Freshness) (market.Freshness, error) {
+	switch value {
+	case marketdatav1.Freshness_FRESHNESS_FRESH:
+		return market.FreshnessFresh, nil
+	case marketdatav1.Freshness_FRESHNESS_DELAYED:
+		return market.FreshnessDelayed, nil
+	case marketdatav1.Freshness_FRESHNESS_STALE:
+		return market.FreshnessStale, nil
+	default:
+		return "", ErrUnavailable
+	}
 }
 
 func (c *Client) GetMovers(ctx context.Context, request *marketdatav1.GetMoversRequest) (*marketdatav1.GetMoversResponse, error) {

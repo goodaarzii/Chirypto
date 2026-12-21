@@ -50,10 +50,22 @@ FROM alert_rule_projections
 WHERE asset_id = sqlc.arg(asset_id)
   AND quote_currency = sqlc.arg(quote_currency)
   AND deleted_at IS NULL
-ORDER BY alert_rule_id;
+ORDER BY alert_rule_id
+LIMIT sqlc.arg(max_rules_plus_one)
+FOR SHARE;
 
 -- name: GetAlertRuleProjection :one
 SELECT alert_rule_id, owner_id, asset_id, rule_type, threshold::text AS threshold, quote_currency,
        cooldown_seconds, revision, created_at, updated_at, deleted_at, last_event_id, projected_at
 FROM alert_rule_projections
 WHERE alert_rule_id = sqlc.arg(alert_rule_id);
+
+-- name: HasActivePercentAlertRulesForAsset :one
+SELECT EXISTS (
+    SELECT 1
+    FROM alert_rule_projections
+    WHERE asset_id = sqlc.arg(asset_id)
+      AND quote_currency = sqlc.arg(quote_currency)
+      AND rule_type IN ('percent_up', 'percent_down')
+      AND deleted_at IS NULL
+);

@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc"
 
 	appalert "github.com/goodaarzii/Chirypto/internal/app/alert"
+	appalertworker "github.com/goodaarzii/Chirypto/internal/app/alertworker"
 	appidentity "github.com/goodaarzii/Chirypto/internal/app/identity"
 	"github.com/goodaarzii/Chirypto/internal/app/identity/password"
 	"github.com/goodaarzii/Chirypto/internal/app/marketread"
@@ -32,6 +33,7 @@ import (
 	"github.com/goodaarzii/Chirypto/internal/platform/observability"
 	"github.com/goodaarzii/Chirypto/internal/platform/postgres"
 	"github.com/goodaarzii/Chirypto/internal/platform/postgres/alertrepo"
+	"github.com/goodaarzii/Chirypto/internal/platform/postgres/alertworkerrepo"
 	"github.com/goodaarzii/Chirypto/internal/platform/postgres/identityrepo"
 	"github.com/goodaarzii/Chirypto/internal/platform/postgres/marketleader"
 	"github.com/goodaarzii/Chirypto/internal/platform/postgres/marketrepo"
@@ -73,6 +75,7 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 	var realtimeMetricsHandler http.Handler
 	var identityRepository appidentity.Repository
 	var alertRepository *alertrepo.Repository
+	var alertWorkerRepository *alertworkerrepo.Repository
 	var watchlistRepository *watchlistrepo.Repository
 	var marketReadService *marketread.Service
 	var marketReadCache marketread.Cache
@@ -80,6 +83,7 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 	var marketPollLeader *marketleader.Leader
 	var natsClient *messaging.Client
 	var realtimeMarketDataClient *marketgrpc.Client
+	var alertWorkerMarketDataClient *marketgrpc.Client
 	var realtimeUserAssetLimiter transportrealtime.UserAssetLimiter
 	var browserTicketStore realtimeapp.BrowserTicketStore
 	var browserTicketService *realtimeapp.BrowserTicketService
@@ -151,6 +155,12 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 			alertRepository, err = alertrepo.New(pool)
 			if err != nil {
 				return fmt.Errorf("initialize alert repository: %w", err)
+			}
+		}
+		if service == config.AlertWorker {
+			alertWorkerRepository, err = alertworkerrepo.New(pool)
+			if err != nil {
+				return fmt.Errorf("initialize Alert Worker repository: %w", err)
 			}
 		}
 		if service == config.MarketData {
@@ -238,6 +248,14 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 		}
 		closers = append(closers, realtimeMarketDataClient.Close)
 		checks = append(checks, health.Check{Name: "marketdata", Run: realtimeMarketDataClient.Check})
+	}
+	if service == config.AlertWorker {
+		alertWorkerMarketDataClient, err = marketgrpc.NewClient(cfg.MarketDataGRPCAddress, cfg.Environment, cfg.MarketDataGRPCClientTLS)
+		if err != nil {
+			return fmt.Errorf("initialize Alert Worker Market Data gRPC client: %w", err)
+		}
+		closers = append(closers, alertWorkerMarketDataClient.Close)
+		checks = append(checks, health.Check{Name: "marketdata", Run: alertWorkerMarketDataClient.Check})
 	}
 
 	router := http.NewServeMux()
@@ -335,6 +353,31 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 		func(serverCtx context.Context) error {
 			return serveHTTP(serverCtx, cfg.HTTPAddress, handler, logger)
 		},
+	}
+	if service == config.AlertWorker && alertWorkerRepository != nil && natsClient != nil {
+		workerConfig := appalertworker.DefaultWorkerConfig()
+		consumer, err := natsClient.NewAlertWorkerPullConsumer(ctx, workerConfig.BatchSize)
+		if err != nil {
+			return fmt.Errorf("initialize Alert Worker durable consumer: %w", err)
+		}
+		processor, err := appalertworker.NewProcessor(alertWorkerRepository, alertWorkerMarketDataClient, time.Now)
+		if err != nil {
+			return fmt.Errorf("initialize Alert Worker event processor: %w", err)
+		}
+		worker, err := appalertworker.NewWorker(consumer, processor, workerConfig, func(err error) {
+			logger.ErrorContext(ctx, "Alert Worker event processing failed", "error", err)
+		})
+		if err != nil {
+			return fmt.Errorf("initialize Alert Worker: %w", err)
+		}
+		servers = append(servers, worker.Run)
+		outboxRelay, err := appalertworker.NewOutboxRelay(alertWorkerRepository, natsClient, appalertworker.DefaultOutboxRelayConfig(), func(err error) {
+			logger.ErrorContext(ctx, "Alert Worker event outbox relay failed", "error", err)
+		})
+		if err != nil {
+			return fmt.Errorf("initialize Alert Worker event outbox relay: %w", err)
+		}
+		servers = append(servers, outboxRelay.Run)
 	}
 	if service == config.MarketData {
 		metricsRouter := http.NewServeMux()
@@ -441,6 +484,22 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 			return fmt.Errorf("initialize alert rule outbox relay: %w", err)
 		}
 		servers = append(servers, relay.Run)
+		historyConfig := appalert.DefaultHistoryRunnerConfig()
+		historyConsumer, err := natsClient.NewAlertHistoryPullConsumer(ctx, historyConfig.BatchSize)
+		if err != nil {
+			return fmt.Errorf("initialize API alert history consumer: %w", err)
+		}
+		projector, err := appalert.NewHistoryProjector(alertRepository, time.Now)
+		if err != nil {
+			return fmt.Errorf("initialize API alert history projector: %w", err)
+		}
+		historyRunner, err := appalert.NewHistoryRunner(projector, historyConsumer, historyConfig, func(err error) {
+			logger.ErrorContext(ctx, "API alert history projection failed", "error", err)
+		})
+		if err != nil {
+			return fmt.Errorf("initialize API alert history runner: %w", err)
+		}
+		servers = append(servers, historyRunner.Run)
 	}
 	return serveConcurrently(ctx, servers)
 }

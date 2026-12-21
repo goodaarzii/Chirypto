@@ -104,7 +104,7 @@ func TestLoadForUsesDistinctServiceAddresses(t *testing.T) {
 			if got.HTTPAddress != tt.want {
 				t.Errorf("HTTP address = %q, want %q", got.HTTPAddress, tt.want)
 			}
-			if (tt.service == API || tt.service == Realtime) && got.MarketDataGRPCAddress != "127.0.0.1:9090" {
+			if (tt.service == API || tt.service == Realtime || tt.service == AlertWorker) && got.MarketDataGRPCAddress != "127.0.0.1:9090" {
 				t.Errorf("Market Data gRPC address = %q, want default 127.0.0.1:9090", got.MarketDataGRPCAddress)
 			}
 			if tt.service == API && !got.MarketDataPublicDisplayEnabled {
@@ -504,6 +504,52 @@ func TestRealtimeLoadsDedicatedMarketDataGRPCClientCredentials(t *testing.T) {
 		got.MarketDataGRPCClientTLS.CertificateFile != "certs/realtime-client.pem" ||
 		got.MarketDataGRPCClientTLS.PrivateKeyFile != "certs/realtime-client-key.pem" {
 		t.Fatalf("Realtime gRPC client TLS config = %+v", got.MarketDataGRPCClientTLS)
+	}
+}
+
+func TestAlertWorkerLoadsDedicatedMarketDataGRPCClientCredentials(t *testing.T) {
+	values := testAlertWorkerGRPCClientTLSConfiguration()
+	values["CHIRYPTO_MARKETDATA_GRPC_TARGET"] = "marketdata.internal:9090"
+	got, err := loadFor(lookup(values), AlertWorker)
+	if err != nil {
+		t.Fatalf("load Alert Worker config: %v", err)
+	}
+	if got.MarketDataGRPCAddress != "marketdata.internal:9090" ||
+		got.MarketDataGRPCClientTLS.RootCAFile != "certs/marketdata-ca.pem" ||
+		got.MarketDataGRPCClientTLS.CertificateFile != "certs/alertworker-client.pem" ||
+		got.MarketDataGRPCClientTLS.PrivateKeyFile != "certs/alertworker-client-key.pem" {
+		t.Fatalf("Alert Worker Market Data gRPC config = %+v", got)
+	}
+}
+
+func TestAlertWorkerRequiresDedicatedMarketDataGRPCMTLSInProduction(t *testing.T) {
+	values := map[string]string{
+		"CHIRYPTO_ENVIRONMENT":              "production",
+		"CHIRYPTO_ALERTWORKER_HTTP_ADDR":    "0.0.0.0:8083",
+		"CHIRYPTO_ALERTWORKER_METRICS_ADDR": "127.0.0.1:9093",
+		"CHIRYPTO_ALERTWORKER_DATABASE_URL": "postgres://alert:secret@postgres/alert_db?sslmode=verify-full",
+		"CHIRYPTO_NATS_URL":                 "tls://nats:secret@nats:4222",
+	}
+	if _, err := loadFor(lookup(values), AlertWorker); err == nil || err.Error() != "CHIRYPTO_MARKETDATA_GRPC_TARGET must be set in production" {
+		t.Fatalf("missing target error = %v", err)
+	}
+	values["CHIRYPTO_MARKETDATA_GRPC_TARGET"] = "marketdata:9090"
+	if _, err := loadFor(lookup(values), AlertWorker); err == nil || err.Error() != "CHIRYPTO_MARKETDATA_GRPC_CA_FILE must be set in production" {
+		t.Fatalf("missing CA error = %v", err)
+	}
+	values["CHIRYPTO_MARKETDATA_GRPC_CA_FILE"] = "certs/marketdata-ca.pem"
+	if _, err := loadFor(lookup(values), AlertWorker); err == nil || err.Error() != "CHIRYPTO_ALERTWORKER_GRPC_CLIENT_CERT_FILE must be set in production" {
+		t.Fatalf("missing Alert Worker certificate error = %v", err)
+	}
+}
+
+func testAlertWorkerGRPCClientTLSConfiguration() map[string]string {
+	return map[string]string{
+		"CHIRYPTO_ENVIRONMENT":                       "test",
+		"CHIRYPTO_ALERTWORKER_DATABASE_URL":          "postgres://alert:secret@localhost:5432/alert_db?sslmode=disable",
+		"CHIRYPTO_MARKETDATA_GRPC_CA_FILE":           "certs/marketdata-ca.pem",
+		"CHIRYPTO_ALERTWORKER_GRPC_CLIENT_CERT_FILE": "certs/alertworker-client.pem",
+		"CHIRYPTO_ALERTWORKER_GRPC_CLIENT_KEY_FILE":  "certs/alertworker-client-key.pem",
 	}
 }
 

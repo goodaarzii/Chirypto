@@ -8,6 +8,53 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+type AlertMarketQuoteCursor struct {
+	AssetID       pgtype.UUID        `json:"asset_id"`
+	QuoteCurrency string             `json:"quote_currency"`
+	ProviderID    string             `json:"provider_id"`
+	EventID       pgtype.UUID        `json:"event_id"`
+	EventTime     pgtype.Timestamptz `json:"event_time"`
+	Price         pgtype.Numeric     `json:"price"`
+	ReceivedAt    pgtype.Timestamptz `json:"received_at"`
+	ProcessedAt   pgtype.Timestamptz `json:"processed_at"`
+	Freshness     string             `json:"freshness"`
+}
+
+type AlertNotificationDeliveryAttempt struct {
+	ID             pgtype.UUID        `json:"id"`
+	NotificationID pgtype.UUID        `json:"notification_id"`
+	AttemptNumber  int32              `json:"attempt_number"`
+	Provider       string             `json:"provider"`
+	Status         string             `json:"status"`
+	ErrorCode      pgtype.Text        `json:"error_code"`
+	AttemptedAt    pgtype.Timestamptz `json:"attempted_at"`
+}
+
+type AlertNotificationOutbox struct {
+	NotificationID pgtype.UUID        `json:"notification_id"`
+	TriggerID      pgtype.UUID        `json:"trigger_id"`
+	OwnerID        pgtype.UUID        `json:"owner_id"`
+	Status         string             `json:"status"`
+	Revision       int64              `json:"revision"`
+	Attempts       int32              `json:"attempts"`
+	NextAttemptAt  pgtype.Timestamptz `json:"next_attempt_at"`
+	LastAttemptAt  pgtype.Timestamptz `json:"last_attempt_at"`
+	LastErrorCode  pgtype.Text        `json:"last_error_code"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+}
+
+type AlertRuleEvaluationState struct {
+	AlertRuleID        pgtype.UUID        `json:"alert_rule_id"`
+	ProviderID         string             `json:"provider_id"`
+	RuleRevision       int64              `json:"rule_revision"`
+	LastQuoteEventID   pgtype.UUID        `json:"last_quote_event_id"`
+	LastQuoteEventTime pgtype.Timestamptz `json:"last_quote_event_time"`
+	ConditionActive    bool               `json:"condition_active"`
+	LastTriggeredAt    pgtype.Timestamptz `json:"last_triggered_at"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+}
+
 type AlertRuleProjection struct {
 	AlertRuleID     pgtype.UUID        `json:"alert_rule_id"`
 	OwnerID         pgtype.UUID        `json:"owner_id"`
@@ -22,4 +69,57 @@ type AlertRuleProjection struct {
 	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
 	LastEventID     pgtype.UUID        `json:"last_event_id"`
 	ProjectedAt     pgtype.Timestamptz `json:"projected_at"`
+}
+
+type AlertTrigger struct {
+	TriggerID                pgtype.UUID        `json:"trigger_id"`
+	NotificationID           pgtype.UUID        `json:"notification_id"`
+	AlertRuleID              pgtype.UUID        `json:"alert_rule_id"`
+	OwnerID                  pgtype.UUID        `json:"owner_id"`
+	AssetID                  pgtype.UUID        `json:"asset_id"`
+	RuleType                 string             `json:"rule_type"`
+	RuleRevision             int64              `json:"rule_revision"`
+	QuoteCurrency            string             `json:"quote_currency"`
+	ProviderID               string             `json:"provider_id"`
+	QuoteEventID             pgtype.UUID        `json:"quote_event_id"`
+	ConditionWindowEventID   pgtype.UUID        `json:"condition_window_event_id"`
+	Threshold                pgtype.Numeric     `json:"threshold"`
+	Price                    pgtype.Numeric     `json:"price"`
+	PercentChange            pgtype.Numeric     `json:"percent_change"`
+	ReferenceClose           pgtype.Numeric     `json:"reference_close"`
+	ReferenceCloseTime       pgtype.Timestamptz `json:"reference_close_time"`
+	ReferenceProviderAssetID pgtype.Text        `json:"reference_provider_asset_id"`
+	TriggeredAt              pgtype.Timestamptz `json:"triggered_at"`
+	DetectedAt               pgtype.Timestamptz `json:"detected_at"`
+	CreatedAt                pgtype.Timestamptz `json:"created_at"`
+}
+
+type AlertWorkerDeadLetter struct {
+	DeadLetterID   pgtype.UUID        `json:"dead_letter_id"`
+	EventID        pgtype.UUID        `json:"event_id"`
+	Subject        string             `json:"subject"`
+	BodySha256     []byte             `json:"body_sha256"`
+	DeliveryCount  int32              `json:"delivery_count"`
+	FailureCode    string             `json:"failure_code"`
+	DeadLetteredAt pgtype.Timestamptz `json:"dead_lettered_at"`
+}
+
+type AlertWorkerEventInbox struct {
+	EventID     pgtype.UUID        `json:"event_id"`
+	Subject     string             `json:"subject"`
+	BodySha256  []byte             `json:"body_sha256"`
+	ProcessedAt pgtype.Timestamptz `json:"processed_at"`
+}
+
+type AlertWorkerOutboxEvent struct {
+	ID             pgtype.UUID        `json:"id"`
+	EventType      string             `json:"event_type"`
+	OccurredAt     pgtype.Timestamptz `json:"occurred_at"`
+	EventBody      []byte             `json:"event_body"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	PublishedAt    pgtype.Timestamptz `json:"published_at"`
+	Attempts       int32              `json:"attempts"`
+	NextAttemptAt  pgtype.Timestamptz `json:"next_attempt_at"`
+	LeaseToken     pgtype.UUID        `json:"lease_token"`
+	LeaseExpiresAt pgtype.Timestamptz `json:"lease_expires_at"`
 }

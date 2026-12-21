@@ -11,9 +11,26 @@ import (
 )
 
 type Querier interface {
+	ClaimAlertWorkerOutboxEvents(ctx context.Context, arg ClaimAlertWorkerOutboxEventsParams) ([]ClaimAlertWorkerOutboxEventsRow, error)
+	CreateAlertNotificationOutbox(ctx context.Context, arg CreateAlertNotificationOutboxParams) error
+	CreateAlertWorkerOutboxEvent(ctx context.Context, arg CreateAlertWorkerOutboxEventParams) error
+	DeleteExpiredAlertWorkerDeadLetters(ctx context.Context, arg DeleteExpiredAlertWorkerDeadLettersParams) (int64, error)
+	DeleteExpiredAlertWorkerInboxRows(ctx context.Context, arg DeleteExpiredAlertWorkerInboxRowsParams) (int64, error)
+	GetAlertRuleEvaluationState(ctx context.Context, arg GetAlertRuleEvaluationStateParams) (AlertRuleEvaluationState, error)
 	GetAlertRuleProjection(ctx context.Context, alertRuleID pgtype.UUID) (GetAlertRuleProjectionRow, error)
+	GetAlertWorkerEventInbox(ctx context.Context, eventID pgtype.UUID) (GetAlertWorkerEventInboxRow, error)
+	GetLatestAlertMarketQuoteForProvider(ctx context.Context, arg GetLatestAlertMarketQuoteForProviderParams) (GetLatestAlertMarketQuoteForProviderRow, error)
+	HasActivePercentAlertRulesForAsset(ctx context.Context, arg HasActivePercentAlertRulesForAssetParams) (bool, error)
+	InsertAlertTrigger(ctx context.Context, arg InsertAlertTriggerParams) (int64, error)
 	ListActiveAlertRuleProjectionsForAsset(ctx context.Context, arg ListActiveAlertRuleProjectionsForAssetParams) ([]ListActiveAlertRuleProjectionsForAssetRow, error)
+	MarkAlertWorkerOutboxEventPublished(ctx context.Context, arg MarkAlertWorkerOutboxEventPublishedParams) (int64, error)
+	RecordAlertNotificationDeliveryAttempt(ctx context.Context, arg RecordAlertNotificationDeliveryAttemptParams) error
+	RecordAlertWorkerDeadLetter(ctx context.Context, arg RecordAlertWorkerDeadLetterParams) error
+	RecordAlertWorkerEventInbox(ctx context.Context, arg RecordAlertWorkerEventInboxParams) (int64, error)
+	ScheduleAlertWorkerOutboxEventRetry(ctx context.Context, arg ScheduleAlertWorkerOutboxEventRetryParams) (int64, error)
+	StoreLatestAlertMarketQuote(ctx context.Context, arg StoreLatestAlertMarketQuoteParams) (int64, error)
 	TombstoneAlertRuleProjection(ctx context.Context, arg TombstoneAlertRuleProjectionParams) (int64, error)
+	UpsertAlertRuleEvaluationState(ctx context.Context, arg UpsertAlertRuleEvaluationStateParams) (int64, error)
 	UpsertAlertRuleProjection(ctx context.Context, arg UpsertAlertRuleProjectionParams) (int64, error)
 }
 
