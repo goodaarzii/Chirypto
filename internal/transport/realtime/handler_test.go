@@ -586,7 +586,7 @@ func TestWebSocketLifecycleLogsCarryRequestAndTraceCorrelation(t *testing.T) {
 	verifier, privateKey := newTestVerifier(t)
 	issuedAt := time.Now().UTC().Truncate(time.Second)
 	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
-	var logs bytes.Buffer
+	var logs synchronizedLogBuffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
 	traceID := trace.TraceID{1}
 	spanContext := trace.NewSpanContext(trace.SpanContextConfig{
@@ -617,6 +617,10 @@ func TestWebSocketLifecycleLogsCarryRequestAndTraceCorrelation(t *testing.T) {
 		server.Close()
 		t.Fatalf("close realtime websocket: %v", err)
 	}
+	closeLogDeadline := time.Now().Add(time.Second)
+	for !strings.Contains(logs.String(), `"msg":"realtime websocket connection closed"`) && time.Now().Before(closeLogDeadline) {
+		time.Sleep(time.Millisecond)
+	}
 	server.Close()
 
 	traceIDText := traceID.String()
@@ -634,6 +638,23 @@ func TestWebSocketLifecycleLogsCarryRequestAndTraceCorrelation(t *testing.T) {
 			t.Errorf("no %q lifecycle log with request/correlation/trace IDs found in:\n%s", event, logs.String())
 		}
 	}
+}
+
+type synchronizedLogBuffer struct {
+	mu     sync.Mutex
+	buffer bytes.Buffer
+}
+
+func (b *synchronizedLogBuffer) Write(value []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buffer.Write(value)
+}
+
+func (b *synchronizedLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buffer.String()
 }
 
 func TestRealtimeMetricsObserveAuthenticatedConnectionAndMessage(t *testing.T) {

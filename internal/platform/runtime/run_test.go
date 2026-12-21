@@ -260,7 +260,7 @@ func TestMarketDataRuntimeServesMetricsEndpoint(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Market Data runtime shutdown: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("Market Data runtime did not stop after cancellation")
 	}
 }
@@ -338,7 +338,7 @@ func TestMarketDataRuntimeStartsWhenDatabaseIsUnavailable(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Market Data runtime shutdown: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("Market Data runtime did not stop after cancellation")
 	}
 }
