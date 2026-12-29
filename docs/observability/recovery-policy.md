@@ -1,0 +1,35 @@
+# Phase 15 RPO/RTO proposal
+
+**Status:** Provisional discussion draft for owner review. No recovery objective is approved, measured, or claimed as achieved. The repository has no selected production host or production backup/restore evidence.
+
+## Definitions and measurement boundary
+
+- **Recovery point objective (`RPO`)** is the maximum acceptable age of the latest verified, consistent recovery point at the time of an incident. A persistent volume is not a recovery point unless a separate copy can be restored.
+- **Recovery time objective (`RTO`)** is elapsed time from declaring the affected service unavailable until its data, schema, dependencies, and a representative authorized read/write operation are verified. A green container health check alone does not meet the RTO.
+- Measure both from UTC timestamps. Record backup/snapshot completion and verification time, incident declaration, restore start/end, schema and data checks, service readiness, and backlog/replay completion separately. Do not equate broker readiness with completed event processing.
+- The candidate values below are placeholders for planning. They depend on backup frequency, data size, restore throughput, retention, recovery ownership, and an isolated restore exercise; none of those has yet been proven for production.
+
+## Current state
+
+- **PostgreSQL:** three service-owned databases and roles use one local named volume and first-start initialization scripts. On-demand per-database custom-format backup and new-database restore scripts now exist, and an isolated exercise applies all current Goose migrations and round-trips synthetic data for all three databases. There is no scheduled backup, independent/offsite copy, restore of the current developer volume, or production recovery evidence. Loss of `postgres_data` still has no verified recovery point; current RPO is effectively unbounded after catastrophic volume loss, and RTO is unknown.
+- **NATS JetStream:** local JetStream uses the `nats_data` volume. Stream provisioning is external to the application, and the required quote subject may not be captured by a stream. A local isolated test now recreates a NATS container with the same temporary file-backed volume and verifies one synthetic message; no snapshot/restore, replication, or Compose-volume recovery exercise exists. PostgreSQL outboxes preserve committed event intent while PostgreSQL remains recoverable; this is at-least-once delivery, not exactly once.
+- **Redis:** local Redis uses AOF and `redis_data`; the application uses it for a reconstructible Market Data cache and expiring rate-limit, browser-ticket/CSRF, and connection-control state. A cache can be repopulated, but losing security-control keys can reset limits or invalidate tickets/leases; no recovery policy for that state is approved.
+- **Prometheus/Grafana:** local TSDB retains at most seven days or 1 GB, and Grafana uses a local named volume. Neither volume is backed up; Collector diagnostic spans are not durably stored. These are development tools, not production recovery services.
+
+## Candidate objectives
+
+| Data/service scope | Candidate RPO | Candidate RTO and measurement | Conditions and gaps |
+|---|---|---|---|
+| PostgreSQL service databases (`app_db`, `market_db`, `alert_db`) | At most 24 hours **after** a daily verified backup process exists. | At most 4 hours to restore all databases, validate schema/role boundaries, and pass representative read/write checks. | Provisional planning values only; on-demand tools and an isolated migrated-schema roundtrip now exist, but there is no scheduled backup, realistic-volume restore timing, independent/offsite copy, or production encryption design. Current catastrophic-volume-loss RPO/RTO are unknown. |
+| NATS JetStream and outbox-backed event flow | Event-intent RPO inherits PostgreSQL's RPO while the source outbox is recoverable. No independent RPO is assigned to stream-only retained data. | At most 1 hour to restore broker health and consumer connectivity; measure outbox/consumer backlog drain separately and do not call the event flow recovered until it is reconciled. | A local single-volume container-recreation smoke test now exists, but an approved production stream/retention definition, independent snapshot/recovery, replication, PostgreSQL recovery, and duplicate-safe consumer validation remain prerequisites. There is no exactly-once guarantee. |
+| Redis cache and security-control keys | No single candidate is proposed: cache loss is rebuildable, while rate-limit, ticket, CSRF, and connection-control state loss has security consequences requiring owner acceptance. | At most 1 hour to restore authenticated Redis access, application readiness, and expected fail-closed/rate-limit behavior. | Provisional only; no Redis restore/failover exercise exists. Do not meet an availability target by flushing keys or disabling controls. |
+| Local Prometheus/Grafana | No local RPO commitment; telemetry state is disposable development data. | No local RTO commitment; rebuild the containers and reprovision config/dashboards if needed. | Current storage caps and named volumes are convenience settings, not backup/restore evidence. Production telemetry retention/recovery requires a separate design. |
+
+## How to verify before adopting targets
+
+1. Use `task db:backup` for a deliberate local backup and `task db:backup:restore:test` for the isolated migration-backed roundtrip. Before adopting the RPO/RTO candidate, measure an actual restore from a retained backup into an isolated target at representative data size; do not use the existing developer volume as the test target.
+2. Run `task infra:nats:recovery:test` to verify a synthetic file-backed message survives isolated container recreation on the same temporary volume. This does not test the Compose NATS volume, ACLs, application consumer idempotency, or outbox replay; those require separate approval and validation. Separate broker recovery time from backlog-drain time.
+3. Decide how loss of Redis security-control keys is contained (for example, keep affected operations unavailable until controls are restored or impose an explicit safe reset policy), then measure the recovery path. Cache-only rebuild is not sufficient verification for auth/rate-limit behavior.
+4. Review the provisional values against representative database sizes, backup cadence, provider/broker limits, business impact, owner staffing, and the actual restore evidence. Amend the values only after the owner accepts the assumptions and failure modes.
+
+Until those checks and decisions are complete, treat every value in this draft as a proposal—not an objective, commitment, or production-readiness claim. See the [local operations runbooks](runbooks.md) for safe dependency response and the [infrastructure guide](../08-kubernetes-and-infrastructure.md) for current local-only limits.

@@ -21,6 +21,7 @@
 coverage.*
 /dist/
 /bin/
+/backups/
 
 # IDE and operating system files
 .idea/
