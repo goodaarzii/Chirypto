@@ -26,7 +26,7 @@ func TestRunServesHealthAndStopsOnCancellation(t *testing.T) {
 	t.Setenv("CHIRYPTO_LOG_LEVEL", "error")
 	t.Setenv("CHIRYPTO_API_DATABASE_URL", "")
 	t.Setenv("CHIRYPTO_REDIS_URL", "")
-	t.Setenv("CHIRYPTO_NATS_URL", "")
+	t.Setenv("CHIRYPTO_API_NATS_URL", "")
 	t.Setenv("CHIRYPTO_APP_DB_PASSWORD", "")
 	t.Setenv("CHIRYPTO_REDIS_PASSWORD", "")
 	t.Setenv("CHIRYPTO_NATS_USER", "")
@@ -132,7 +132,7 @@ func TestMarketFixtureRouteIsDevelopmentOnly(t *testing.T) {
 			t.Setenv("CHIRYPTO_MARKETDATA_GRPC_ADDR", grpcAddress)
 			t.Setenv("CHIRYPTO_MARKETDATA_DATABASE_URL", "")
 			t.Setenv("CHIRYPTO_REDIS_URL", "")
-			t.Setenv("CHIRYPTO_NATS_URL", "")
+			t.Setenv("CHIRYPTO_MARKETDATA_NATS_URL", "")
 			t.Setenv("CHIRYPTO_MARKET_DB_PASSWORD", "")
 			t.Setenv("CHIRYPTO_REDIS_PASSWORD", "")
 			t.Setenv("CHIRYPTO_NATS_USER", "")
@@ -203,7 +203,7 @@ func TestMarketDataRuntimeServesMetricsEndpoint(t *testing.T) {
 	t.Setenv("CHIRYPTO_MARKETDATA_GRPC_ADDR", grpcAddress)
 	t.Setenv("CHIRYPTO_MARKETDATA_DATABASE_URL", "")
 	t.Setenv("CHIRYPTO_REDIS_URL", "")
-	t.Setenv("CHIRYPTO_NATS_URL", "")
+	t.Setenv("CHIRYPTO_MARKETDATA_NATS_URL", "")
 	t.Setenv("CHIRYPTO_MARKET_DB_PASSWORD", "")
 	t.Setenv("CHIRYPTO_REDIS_PASSWORD", "")
 	t.Setenv("CHIRYPTO_NATS_USER", "")
@@ -276,7 +276,7 @@ func TestMarketDataRuntimeStartsWhenDatabaseIsUnavailable(t *testing.T) {
 	t.Setenv("CHIRYPTO_MARKETDATA_DATABASE_URL", "postgres://market:secret@127.0.0.1:1/market?sslmode=disable")
 	t.Setenv("CHIRYPTO_MARKETDATA_POLL_ENABLED", "false")
 	t.Setenv("CHIRYPTO_REDIS_URL", "")
-	t.Setenv("CHIRYPTO_NATS_URL", "")
+	t.Setenv("CHIRYPTO_MARKETDATA_NATS_URL", "")
 	t.Setenv("CHIRYPTO_MARKET_DB_PASSWORD", "")
 	t.Setenv("CHIRYPTO_REDIS_PASSWORD", "")
 	t.Setenv("CHIRYPTO_NATS_USER", "")
@@ -332,6 +332,7 @@ func TestMarketDataRuntimeStartsWhenDatabaseIsUnavailable(t *testing.T) {
 		t.Errorf("readiness response = %d %s, want unavailable and not_ready", readyResponse.StatusCode, readyBody)
 	}
 
+	client.CloseIdleConnections()
 	cancel()
 	select {
 	case err := <-runResult:
@@ -350,7 +351,9 @@ func TestRealtimeRuntimeServesMetricsOnDedicatedListener(t *testing.T) {
 	t.Setenv("CHIRYPTO_REALTIME_HTTP_ADDR", httpAddress)
 	t.Setenv("CHIRYPTO_REALTIME_METRICS_ADDR", metricsAddress)
 	t.Setenv("CHIRYPTO_MARKETDATA_GRPC_TARGET", "127.0.0.1:1")
-	t.Setenv("CHIRYPTO_NATS_URL", "")
+	t.Setenv("CHIRYPTO_REDIS_URL", "")
+	t.Setenv("CHIRYPTO_REDIS_PASSWORD", "")
+	t.Setenv("CHIRYPTO_REALTIME_NATS_URL", "")
 	t.Setenv("CHIRYPTO_LOG_LEVEL", "error")
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -406,6 +409,112 @@ func TestRealtimeRuntimeServesMetricsOnDedicatedListener(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Realtime runtime did not stop after cancellation")
+	}
+}
+
+func TestAPIRuntimeAndAlertWorkerServeMetricsOnDedicatedListeners(t *testing.T) {
+	for _, service := range []config.Service{config.API, config.AlertWorker} {
+		t.Run(string(service), func(t *testing.T) {
+			httpAddress := reserveAddress(t)
+			metricsAddress := reserveAddress(t)
+			t.Setenv("CHIRYPTO_ENVIRONMENT", "test")
+			t.Setenv("CHIRYPTO_LOG_LEVEL", "error")
+			t.Setenv("CHIRYPTO_REDIS_URL", "")
+			t.Setenv("CHIRYPTO_REDIS_PASSWORD", "")
+			t.Setenv("CHIRYPTO_MARKETDATA_GRPC_TARGET", "127.0.0.1:1")
+			t.Setenv("CHIRYPTO_MARKET_DB_PASSWORD", "")
+			t.Setenv("CHIRYPTO_APP_DB_PASSWORD", "")
+			t.Setenv("CHIRYPTO_NATS_USER", "")
+			t.Setenv("CHIRYPTO_NATS_PASSWORD", "")
+			if service == config.API {
+				t.Setenv("CHIRYPTO_API_HTTP_ADDR", httpAddress)
+				t.Setenv("CHIRYPTO_API_METRICS_ADDR", metricsAddress)
+				t.Setenv("CHIRYPTO_API_DATABASE_URL", "")
+				t.Setenv("CHIRYPTO_API_NATS_URL", "")
+			} else {
+				t.Setenv("CHIRYPTO_ALERTWORKER_HTTP_ADDR", httpAddress)
+				t.Setenv("CHIRYPTO_ALERTWORKER_METRICS_ADDR", metricsAddress)
+				t.Setenv("CHIRYPTO_ALERTWORKER_DATABASE_URL", "")
+				t.Setenv("CHIRYPTO_ALERTWORKER_NATS_URL", "")
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			runResult := make(chan error, 1)
+			go func() {
+				runResult <- Run(ctx, service)
+			}()
+			client := &http.Client{Timeout: time.Second}
+			defer client.CloseIdleConnections()
+
+			liveURL := "http://" + httpAddress + "/health/live"
+			deadline := time.Now().Add(3 * time.Second)
+			var liveResponse *http.Response
+			var requestErr error
+			for time.Now().Before(deadline) {
+				liveResponse, requestErr = client.Get(liveURL)
+				if requestErr == nil {
+					break
+				}
+				select {
+				case runErr := <-runResult:
+					t.Fatalf("%s runtime stopped before serving HTTP: %v", service, runErr)
+				default:
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if liveResponse == nil {
+				t.Fatalf("%s HTTP listener did not start: %v", service, requestErr)
+			}
+			if liveResponse.StatusCode != http.StatusOK {
+				t.Errorf("%s liveness status = %d, want %d", service, liveResponse.StatusCode, http.StatusOK)
+			}
+			if err := liveResponse.Body.Close(); err != nil {
+				t.Errorf("close %s liveness response: %v", service, err)
+			}
+
+			metricsResponse, err := client.Get("http://" + metricsAddress + "/metrics")
+			if err != nil {
+				t.Fatalf("request %s private metrics listener: %v", service, err)
+			}
+			metricsBody, readErr := io.ReadAll(metricsResponse.Body)
+			if readErr != nil {
+				t.Errorf("read %s metrics response: %v", service, readErr)
+			}
+			if err := metricsResponse.Body.Close(); err != nil {
+				t.Errorf("close %s metrics response: %v", service, err)
+			}
+			if metricsResponse.StatusCode != http.StatusOK {
+				t.Errorf("%s metrics status = %d, want %d", service, metricsResponse.StatusCode, http.StatusOK)
+			}
+			if !strings.Contains(metricsResponse.Header.Get("Content-Type"), "text") {
+				t.Errorf("%s metrics content type = %q, want Prometheus text format", service, metricsResponse.Header.Get("Content-Type"))
+			}
+			if service == config.API && (!strings.Contains(string(metricsBody), "api_http_requests_total") || !strings.Contains(string(metricsBody), `status_class="2xx"`)) {
+				t.Errorf("API metrics did not record the health request:\n%s", metricsBody)
+			}
+
+			publicMetricsResponse, err := client.Get("http://" + httpAddress + "/metrics")
+			if err != nil {
+				t.Fatalf("request %s public listener metrics path: %v", service, err)
+			}
+			if publicMetricsResponse.StatusCode != http.StatusNotFound {
+				t.Errorf("%s public /metrics status = %d, want %d", service, publicMetricsResponse.StatusCode, http.StatusNotFound)
+			}
+			if err := publicMetricsResponse.Body.Close(); err != nil {
+				t.Errorf("close %s public metrics response: %v", service, err)
+			}
+
+			cancel()
+			select {
+			case err := <-runResult:
+				if err != nil {
+					t.Fatalf("%s runtime shutdown: %v", service, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s runtime did not stop after cancellation", service)
+			}
+		})
 	}
 }
 

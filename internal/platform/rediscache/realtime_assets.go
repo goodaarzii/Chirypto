@@ -2,7 +2,10 @@ package rediscache
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"net/netip"
 	"time"
 
 	"github.com/google/uuid"
@@ -19,6 +22,19 @@ func (c *Client) AllowRealtimeHandshake(ctx context.Context, userID uuid.UUID, l
 		return false, errors.New("invalid realtime handshake rate limit")
 	}
 	return c.Allow(ctx, realtimeHandshakeKey(userID), limit, window)
+}
+
+func (c *Client) AllowRealtimeIPHandshake(ctx context.Context, address string, limit int64, window time.Duration) (bool, error) {
+	if c == nil || c.client == nil || ctx == nil {
+		return false, errors.New("invalid realtime IP handshake rate limit")
+	}
+	parsed, err := netip.ParseAddr(address)
+	if err != nil || parsed.Zone() != "" || parsed.String() != address {
+		return false, errors.New("invalid realtime IP handshake address")
+	}
+	digest := sha256.Sum256([]byte(address))
+	key := "realtime:handshake-ip:v1:" + hex.EncodeToString(digest[:])
+	return c.Allow(ctx, key, limit, window)
 }
 
 const reserveRealtimeConnectionScript = `

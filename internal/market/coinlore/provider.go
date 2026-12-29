@@ -18,6 +18,11 @@ import (
 
 	"github.com/goodaarzii/Chirypto/internal/market"
 	"github.com/goodaarzii/Chirypto/internal/market/quota"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -335,7 +340,7 @@ func (a *Adapter) getJSON(ctx context.Context, path string, query url.Values, de
 		}
 		request.Header.Set("Accept", "application/json")
 		requestStarted = true
-		response, err := a.client.Do(request)
+		response, err := a.doRequest(request)
 		if err != nil {
 			if response != nil && response.Body != nil {
 				_ = response.Body.Close()
@@ -373,6 +378,31 @@ func (a *Adapter) getJSON(ctx context.Context, path string, query url.Values, de
 		return nil
 	}
 	return errors.New("CoinLore request attempts exhausted")
+}
+
+func (a *Adapter) doRequest(request *http.Request) (*http.Response, error) {
+	ctx, span := otel.Tracer("github.com/goodaarzii/Chirypto/internal/market/coinlore").Start(
+		request.Context(), "CoinLore HTTP request",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			attribute.String("server.address", "api.coinlore.net"),
+			attribute.String("http.request.method", http.MethodGet),
+			attribute.String("provider.name", "coinlore"),
+		),
+	)
+	defer span.End()
+	request = request.WithContext(ctx)
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(request.Header))
+	response, err := a.client.Do(request)
+	if err != nil {
+		span.SetStatus(codes.Error, "provider request failed")
+		return response, err
+	}
+	span.SetAttributes(attribute.Int("http.response.status_code", response.StatusCode))
+	if response.StatusCode >= http.StatusBadRequest {
+		span.SetStatus(codes.Error, "provider returned unsuccessful HTTP status")
+	}
+	return response, nil
 }
 
 func retryableStatus(status int) bool {

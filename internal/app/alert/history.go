@@ -203,54 +203,80 @@ func (r *HistoryRunner) Run(ctx context.Context) error {
 				r.onError(errors.New("alert history consumer returned a nil delivery"))
 				continue
 			}
-			if ctx.Err() != nil {
+			if !r.processDelivery(ctx, delivery) {
 				return nil
 			}
-			subject, body := delivery.Subject(), delivery.Data()
-			processCtx, cancelProcess := context.WithTimeout(ctx, r.config.ProcessTimeout)
-			processErr := r.projector.Process(processCtx, subject, body)
-			cancelProcess()
-			if processErr != nil {
-				if ctx.Err() != nil {
-					return nil
-				}
-				deliveryCount := delivery.DeliveryCount()
-				if deliveryCount == 0 {
-					deliveryCount = 1
-				}
-				if deliveryCount >= r.config.MaxDeliveryAttempts {
-					deadLetterCtx, cancelDeadLetter := context.WithTimeout(ctx, r.config.AckTimeout)
-					deadLetterErr := r.projector.DeadLetter(deadLetterCtx, subject, body, deliveryCount, historyFailureCode(processErr), r.config.Now().UTC())
-					cancelDeadLetter()
-					if deadLetterErr == nil {
-						if termErr := delivery.Term(); termErr == nil {
-							r.onError(processErr)
-							continue
-						} else {
-							deadLetterErr = fmt.Errorf("terminate dead-lettered history event: %w", termErr)
-						}
-					}
-					if nakErr := delivery.NakWithDelay(r.config.RetryMax); nakErr != nil {
-						r.onError(errors.Join(processErr, deadLetterErr, fmt.Errorf("negative acknowledge failed history event: %w", nakErr)))
-					} else {
-						r.onError(errors.Join(processErr, deadLetterErr))
-					}
-					continue
-				}
-				if nakErr := delivery.NakWithDelay(historyRetryDelay(r.config.RetryDelay, r.config.RetryMax, deliveryCount)); nakErr != nil {
-					r.onError(errors.Join(processErr, fmt.Errorf("negatively acknowledge alert history event: %w", nakErr)))
-				} else {
-					r.onError(processErr)
-				}
-				continue
-			}
-			ackCtx, cancelAck := context.WithTimeout(ctx, r.config.AckTimeout)
-			if err := delivery.Ack(ackCtx); err != nil {
-				r.onError(fmt.Errorf("acknowledge alert history event: %w", err))
-			}
-			cancelAck()
 		}
 	}
+}
+
+func (r *HistoryRunner) processDelivery(ctx context.Context, delivery HistoryDelivery) bool {
+	eventCtx := ctx
+	finishTrace := func(error) {}
+	if traced, ok := delivery.(interface {
+		TraceContext() context.Context
+		FinishTrace(error)
+	}); ok {
+		if tracedCtx := traced.TraceContext(); tracedCtx != nil {
+			eventCtx = tracedCtx
+		}
+		finishTrace = traced.FinishTrace
+	}
+	var traceErr error
+	defer func() { finishTrace(traceErr) }()
+	if err := ctx.Err(); err != nil {
+		traceErr = err
+		return false
+	}
+	subject, body := delivery.Subject(), delivery.Data()
+	processCtx, cancelProcess := context.WithTimeout(eventCtx, r.config.ProcessTimeout)
+	processErr := r.projector.Process(processCtx, subject, body)
+	cancelProcess()
+	if processErr != nil {
+		traceErr = processErr
+		if ctx.Err() != nil {
+			return false
+		}
+		deliveryCount := delivery.DeliveryCount()
+		if deliveryCount == 0 {
+			deliveryCount = 1
+		}
+		if deliveryCount >= r.config.MaxDeliveryAttempts {
+			deadLetterCtx, cancelDeadLetter := context.WithTimeout(eventCtx, r.config.AckTimeout)
+			deadLetterErr := r.projector.DeadLetter(deadLetterCtx, subject, body, deliveryCount, historyFailureCode(processErr), r.config.Now().UTC())
+			cancelDeadLetter()
+			if deadLetterErr == nil {
+				if termErr := delivery.Term(); termErr == nil {
+					r.onError(processErr)
+					return true
+				} else {
+					deadLetterErr = fmt.Errorf("terminate dead-lettered history event: %w", termErr)
+				}
+			}
+			if nakErr := delivery.NakWithDelay(r.config.RetryMax); nakErr != nil {
+				traceErr = errors.Join(processErr, deadLetterErr, nakErr)
+				r.onError(errors.Join(processErr, deadLetterErr, fmt.Errorf("negative acknowledge failed history event: %w", nakErr)))
+			} else {
+				traceErr = errors.Join(processErr, deadLetterErr)
+				r.onError(errors.Join(processErr, deadLetterErr))
+			}
+			return true
+		}
+		if nakErr := delivery.NakWithDelay(historyRetryDelay(r.config.RetryDelay, r.config.RetryMax, deliveryCount)); nakErr != nil {
+			traceErr = errors.Join(processErr, nakErr)
+			r.onError(errors.Join(processErr, fmt.Errorf("negatively acknowledge alert history event: %w", nakErr)))
+		} else {
+			r.onError(processErr)
+		}
+		return true
+	}
+	ackCtx, cancelAck := context.WithTimeout(eventCtx, r.config.AckTimeout)
+	if err := delivery.Ack(ackCtx); err != nil {
+		traceErr = err
+		r.onError(fmt.Errorf("acknowledge alert history event: %w", err))
+	}
+	cancelAck()
+	return true
 }
 
 func historyFailureCode(err error) string {

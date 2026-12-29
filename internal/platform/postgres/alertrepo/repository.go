@@ -17,6 +17,7 @@ import (
 	appalert "github.com/goodaarzii/Chirypto/internal/app/alert"
 	"github.com/goodaarzii/Chirypto/internal/market"
 	"github.com/goodaarzii/Chirypto/internal/platform/postgres/dbgen"
+	"github.com/goodaarzii/Chirypto/internal/platform/telemetry"
 )
 
 const (
@@ -682,7 +683,8 @@ func insertRuleOutboxEvent(ctx context.Context, queries *dbgen.Queries, event ap
 		return fmt.Errorf("validate alert rule outbox event: %w", err)
 	}
 	if err := queries.CreateAlertRuleOutboxEvent(ctx, dbgen.CreateAlertRuleOutboxEventParams{
-		ID: uuidValue(event.ID), EventType: event.EventType, OccurredAt: timestampValue(event.OccurredAt), EventBody: event.Body,
+		ID: uuidValue(event.ID), EventType: event.EventType, OccurredAt: timestampValue(event.OccurredAt),
+		EventBody: event.Body, Traceparent: telemetry.TraceParent(ctx),
 	}); err != nil {
 		return fmt.Errorf("insert alert rule outbox event: %w", err)
 	}
@@ -714,7 +716,7 @@ func (r *Repository) ClaimPendingRuleEvents(ctx context.Context, claimID uuid.UU
 		}
 		events = append(events, appalert.RuleOutboxEvent{
 			ID: eventID, EventType: row.EventType, OccurredAt: row.OccurredAt.Time.UTC(),
-			Body: append([]byte(nil), row.EventBody...), Attempts: row.Attempts,
+			Body: append([]byte(nil), row.EventBody...), TraceParent: row.Traceparent, Attempts: row.Attempts,
 		})
 	}
 	return events, nil

@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 
 	appalert "github.com/goodaarzii/Chirypto/internal/app/alert"
@@ -55,7 +57,7 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 
 	logger := logging.New(string(service), cfg)
 	logger.InfoContext(ctx, "service starting", "http_address", cfg.HTTPAddress)
-	provider, err := telemetry.Setup(ctx, string(service), string(cfg.Environment))
+	provider, err := telemetry.Setup(ctx, string(service), string(cfg.Environment), cfg.OTLPTraceEndpoint)
 	if err != nil {
 		return err
 	}
@@ -69,6 +71,10 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 
 	checks := make([]health.Check, 0, 3)
 	closers := make([]func() error, 0, 3)
+	var apiMetrics *observability.API
+	var apiMetricsHandler http.Handler
+	var alertWorkerMetrics *observability.AlertWorker
+	var alertWorkerMetricsHandler http.Handler
 	var marketMetrics *observability.MarketData
 	var marketMetricsHandler http.Handler
 	var realtimeMetrics *observability.Realtime
@@ -87,6 +93,7 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 	var realtimeUserAssetLimiter transportrealtime.UserAssetLimiter
 	var browserTicketStore realtimeapp.BrowserTicketStore
 	var browserTicketService *realtimeapp.BrowserTicketService
+	var browserCSRFStore httpapi.BrowserCSRFStore
 	var realtimeHub *apprealtime.Hub
 	var rateLimiter httpapi.RateLimiter
 	if service == config.Realtime {
@@ -109,6 +116,34 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 			defer cancel()
 			if err := marketMetrics.Shutdown(shutdownCtx); err != nil {
 				return fmt.Errorf("shutdown Market Data metrics: %w", err)
+			}
+			return nil
+		})
+	}
+	if service == config.API {
+		apiMetrics, apiMetricsHandler, err = observability.NewAPI()
+		if err != nil {
+			return fmt.Errorf("initialize API metrics: %w", err)
+		}
+		closers = append(closers, func() error {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := apiMetrics.Shutdown(shutdownCtx); err != nil {
+				return fmt.Errorf("shutdown API metrics: %w", err)
+			}
+			return nil
+		})
+	}
+	if service == config.AlertWorker {
+		alertWorkerMetrics, alertWorkerMetricsHandler, err = observability.NewAlertWorker()
+		if err != nil {
+			return fmt.Errorf("initialize Alert Worker metrics: %w", err)
+		}
+		closers = append(closers, func() error {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := alertWorkerMetrics.Shutdown(shutdownCtx); err != nil {
+				return fmt.Errorf("shutdown Alert Worker metrics: %w", err)
 			}
 			return nil
 		})
@@ -193,6 +228,7 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 		if service == config.API {
 			rateLimiter = client
 			browserTicketStore = client
+			browserCSRFStore = client
 		} else if service == config.MarketData {
 			marketReadCache = client
 		} else if service == config.Realtime {
@@ -215,7 +251,18 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 		}
 	}
 	if cfg.NATSURL != "" {
-		client, err := messaging.NewNATSClient(ctx, string(service), cfg.NATSURL, messaging.DefaultSettings())
+		var natsObserver messaging.NATSObserver
+		switch service {
+		case config.API:
+			natsObserver = apiMetrics
+		case config.MarketData:
+			natsObserver = marketMetrics
+		case config.Realtime:
+			natsObserver = realtimeMetrics
+		case config.AlertWorker:
+			natsObserver = alertWorkerMetrics
+		}
+		client, err := messaging.NewNATSClient(ctx, string(service), cfg.NATSURL, messaging.DefaultSettings(), natsObserver)
 		if err != nil {
 			return fmt.Errorf("initialize NATS dependency: %w", err)
 		}
@@ -226,14 +273,14 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 		checks = append(checks, unconfiguredDependencyCheck("nats"))
 	}
 	if service == config.Realtime && natsClient != nil {
-		unsubscribe, err := natsClient.Subscribe(ctx, messaging.MarketQuoteUpdatedSubject, func(body []byte) {
+		unsubscribe, err := natsClient.Subscribe(ctx, messaging.MarketQuoteUpdatedSubject, func(messageCtx context.Context, body []byte) {
 			quote, err := apprealtime.DecodeQuoteEvent(body)
 			if err != nil {
-				logger.WarnContext(ctx, "discarding invalid market quote event", "error", err)
+				logger.WarnContext(messageCtx, "discarding invalid market quote event", "error_category", logging.SafeErrorCategory(err))
 				return
 			}
 			if err := realtimeHub.Publish(quote); err != nil {
-				logger.WarnContext(ctx, "discarding market quote event", "error", err)
+				logger.WarnContext(messageCtx, "discarding market quote event", "error_category", logging.SafeErrorCategory(err))
 			}
 		})
 		if err != nil {
@@ -266,7 +313,7 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 			return fmt.Errorf("initialize Market Data gRPC client: %w", err)
 		}
 		closers = append(closers, marketDataClient.Close)
-		httpapi.NewMarketHandler(marketDataClient, cfg.MarketDataPublicDisplayEnabled).RegisterRoutes(router)
+		httpapi.NewMarketHandler(marketDataClient, cfg.MarketDataPublicDisplayEnabled, rateLimiter, cfg.TrustedProxyCIDRs).RegisterRoutes(router)
 		var authService httpapi.AuthService
 		var alertService httpapi.AlertService
 		var watchlistService httpapi.WatchlistService
@@ -323,7 +370,9 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 			}
 			alertService = service
 		}
-		authHandler := httpapi.NewAuthHandlerWithBrowserTickets(authService, rateLimiter, browserTicketService, cfg.BrowserAllowedOrigins)
+		authHandler := httpapi.NewAuthHandlerWithBrowserSessionsAndTrustedProxies(
+			authService, rateLimiter, browserTicketService, cfg.BrowserAllowedOrigins, browserCSRFStore, cfg.TrustedProxyCIDRs,
+		)
 		authHandler.RegisterRoutes(router)
 		httpapi.NewWatchlistHandler(watchlistService, marketDataClient, rateLimiter).RegisterRoutes(router, authHandler)
 		httpapi.NewAlertHandler(alertService, rateLimiter).RegisterRoutes(router, authHandler)
@@ -339,12 +388,16 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 				return fmt.Errorf("initialize realtime JWT verifier: %w", err)
 			}
 		}
-		router.Handle("GET /ws", transportrealtime.NewHandlerWithBrowserTickets(
+		router.Handle("GET /ws", transportrealtime.NewHandlerWithBrowserTicketsAndTrustedProxies(
 			ctx, verifier, realtimeHub, realtimeMarketDataClient, realtimeMetrics, realtimeUserAssetLimiter,
-			browserTicketService, cfg.BrowserAllowedOrigins,
+			browserTicketService, cfg.BrowserAllowedOrigins, cfg.TrustedProxyCIDRs,
 		))
 	}
-	handler := otelhttp.NewHandler(httpmiddleware.Middleware(logger, router), "http.server")
+	handler := httpmiddleware.Middleware(logger, router)
+	if service == config.API {
+		handler = apiMetrics.InstrumentHandler(router, handler)
+	}
+	handler = telemetry.InstrumentHTTPHandler(handler, string(service))
 	serveHTTP := httpserver.Run
 	if service == config.Realtime {
 		serveHTTP = httpserver.RunWebSocket
@@ -365,19 +418,33 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 			return fmt.Errorf("initialize Alert Worker event processor: %w", err)
 		}
 		worker, err := appalertworker.NewWorker(consumer, processor, workerConfig, func(err error) {
-			logger.ErrorContext(ctx, "Alert Worker event processing failed", "error", err)
-		})
+			logger.ErrorContext(ctx, "Alert Worker event processing failed", "error_category", logging.SafeErrorCategory(err))
+		}, alertWorkerMetrics)
 		if err != nil {
 			return fmt.Errorf("initialize Alert Worker: %w", err)
 		}
 		servers = append(servers, worker.Run)
 		outboxRelay, err := appalertworker.NewOutboxRelay(alertWorkerRepository, natsClient, appalertworker.DefaultOutboxRelayConfig(), func(err error) {
-			logger.ErrorContext(ctx, "Alert Worker event outbox relay failed", "error", err)
+			logger.ErrorContext(ctx, "Alert Worker event outbox relay failed", "error_category", logging.SafeErrorCategory(err))
 		})
 		if err != nil {
 			return fmt.Errorf("initialize Alert Worker event outbox relay: %w", err)
 		}
 		servers = append(servers, outboxRelay.Run)
+	}
+	if service == config.API {
+		metricsRouter := http.NewServeMux()
+		metricsRouter.Handle("GET /metrics", apiMetricsHandler)
+		servers = append(servers, func(metricsCtx context.Context) error {
+			return httpserver.Run(metricsCtx, cfg.MetricsAddress, metricsRouter, logger)
+		})
+	}
+	if service == config.AlertWorker {
+		metricsRouter := http.NewServeMux()
+		metricsRouter.Handle("GET /metrics", alertWorkerMetricsHandler)
+		servers = append(servers, func(metricsCtx context.Context) error {
+			return httpserver.Run(metricsCtx, cfg.MetricsAddress, metricsRouter, logger)
+		})
 	}
 	if service == config.MarketData {
 		metricsRouter := http.NewServeMux()
@@ -414,13 +481,13 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 					)
 				}, func(err error) {
 					marketMetrics.ObserveRetention(ingest.RetentionResult{}, err)
-					logger.ErrorContext(retentionCtx, "market data retention pass failed", "error", err)
+					logger.ErrorContext(retentionCtx, "market data retention pass failed", "error_category", logging.SafeErrorCategory(err))
 				})
 			})
 		}
 		if marketOutboxRepository != nil && natsClient != nil {
 			relay, err := ingest.NewOutboxRelay(marketOutboxRepository, natsClient, ingest.DefaultOutboxRelayConfig(), func(err error) {
-				logger.ErrorContext(ctx, "market quote outbox relay iteration failed", "error", err)
+				logger.ErrorContext(ctx, "market quote outbox relay iteration failed", "error_category", logging.SafeErrorCategory(err))
 			}, marketMetrics)
 			if err != nil {
 				return fmt.Errorf("initialize market quote outbox relay: %w", err)
@@ -449,13 +516,18 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 				scheduler, err := ingest.NewScheduler(ingest.SchedulerConfig{
 					Interval: cfg.MarketDataPollInterval, Workers: 1, QueueCapacity: 1,
 				}, func(ctx context.Context) error {
-					quoteErr := collector.Poll(ctx)
-					candleErr := candleCollector.Poll(ctx)
+					pollCtx, span := otel.Tracer("github.com/goodaarzii/Chirypto/internal/platform/runtime").Start(ctx, "marketdata collection poll",
+						trace.WithSpanKind(trace.SpanKindInternal),
+						trace.WithAttributes(attribute.String("service.operation", "marketdata.poll")),
+					)
+					defer span.End()
+					quoteErr := collector.Poll(pollCtx)
+					candleErr := candleCollector.Poll(pollCtx)
 					providerHealth := provider.Health()
 					marketMetrics.RecordProviderHealth(provider.Metadata().ID, string(providerHealth.CircuitState), providerHealth.ConsecutiveFailures)
 					return errors.Join(quoteErr, candleErr)
 				}, func(err error) {
-					logger.ErrorContext(pollCtx, "market data collection poll failed", "error", err)
+					logger.ErrorContext(pollCtx, "market data collection poll failed", "error_category", logging.SafeErrorCategory(err))
 				})
 				if err != nil {
 					return fmt.Errorf("initialize market data poll scheduler: %w", err)
@@ -464,7 +536,7 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 			}
 			servers = append(servers, func(leaderCtx context.Context) error {
 				return ingest.RunAsLeader(leaderCtx, marketPollLeader, 5*time.Second, poll, func(err error) {
-					logger.ErrorContext(leaderCtx, "market data poll leadership attempt failed", "error", err)
+					logger.ErrorContext(leaderCtx, "market data poll leadership attempt failed", "error_category", logging.SafeErrorCategory(err))
 				})
 			})
 		}
@@ -478,7 +550,7 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 	}
 	if service == config.API && alertRepository != nil && natsClient != nil {
 		relay, err := appalert.NewRuleOutboxRelay(alertRepository, natsClient, appalert.DefaultRuleOutboxRelayConfig(), func(err error) {
-			logger.ErrorContext(ctx, "alert rule outbox relay iteration failed", "error", err)
+			logger.ErrorContext(ctx, "alert rule outbox relay iteration failed", "error_category", logging.SafeErrorCategory(err))
 		})
 		if err != nil {
 			return fmt.Errorf("initialize alert rule outbox relay: %w", err)
@@ -494,7 +566,7 @@ func Run(ctx context.Context, service config.Service) (runErr error) {
 			return fmt.Errorf("initialize API alert history projector: %w", err)
 		}
 		historyRunner, err := appalert.NewHistoryRunner(projector, historyConsumer, historyConfig, func(err error) {
-			logger.ErrorContext(ctx, "API alert history projection failed", "error", err)
+			logger.ErrorContext(ctx, "API alert history projection failed", "error_category", logging.SafeErrorCategory(err))
 		})
 		if err != nil {
 			return fmt.Errorf("initialize API alert history runner: %w", err)

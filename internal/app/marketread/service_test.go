@@ -83,7 +83,11 @@ func TestGetQuoteRecomputesFreshnessAndRejectsFarFutureEvents(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			quote := validQuote(test.eventTime)
 			repository := &repositoryStub{quote: quote}
-			service := newTestService(t, repository, now)
+			observer := &queryObserverStub{}
+			service, err := New(repository, func() time.Time { return now }, nil, observer)
+			if err != nil {
+				t.Fatalf("create market read service: %v", err)
+			}
 			got, err := service.GetQuote(context.Background(), quote.AssetID, market.QuoteCurrencyUSD)
 			if err != nil {
 				t.Fatalf("get quote: %v", err)
@@ -92,6 +96,15 @@ func TestGetQuoteRecomputesFreshnessAndRejectsFarFutureEvents(t *testing.T) {
 			if quoteResult.Freshness != test.freshness || quoteResult.Price != quote.Price || quoteResult.ProviderID != quote.ProviderID ||
 				!quoteResult.ReceivedAt.Equal(quote.ReceivedAt) || !quoteResult.ProcessedAt.Equal(quote.ProcessedAt) {
 				t.Fatalf("quote = %+v, expected freshness %s and preserved source metadata", quoteResult, test.freshness)
+			}
+			wantAge := now.Sub(test.eventTime)
+			if wantAge < 0 {
+				wantAge = 0
+			}
+			if len(observer.freshness) != 1 || observer.freshness[0] != (freshnessObservation{
+				Provider: quote.ProviderID, Freshness: test.freshness, Age: wantAge,
+			}) {
+				t.Fatalf("freshness observation = %+v, want provider=%s freshness=%s age=%s", observer.freshness, quote.ProviderID, test.freshness, wantAge)
 			}
 		})
 	}
@@ -492,7 +505,8 @@ func (c *cacheStub) Set(_ context.Context, key string, value []byte, _ time.Dura
 }
 
 type queryObserverStub struct {
-	entries []queryObservation
+	entries   []queryObservation
+	freshness []freshnessObservation
 }
 
 type queryObservation struct {
@@ -503,4 +517,14 @@ type queryObservation struct {
 
 func (o *queryObserverStub) ObserveMarketQuery(operation, outcome, cache string, _ time.Duration) {
 	o.entries = append(o.entries, queryObservation{Operation: operation, Outcome: outcome, Cache: cache})
+}
+
+type freshnessObservation struct {
+	Provider  market.ProviderID
+	Freshness market.Freshness
+	Age       time.Duration
+}
+
+func (o *queryObserverStub) ObserveQuoteFreshness(provider market.ProviderID, freshness market.Freshness, age time.Duration) {
+	o.freshness = append(o.freshness, freshnessObservation{Provider: provider, Freshness: freshness, Age: age})
 }

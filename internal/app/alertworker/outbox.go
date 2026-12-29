@@ -19,7 +19,7 @@ type OutboxStore interface {
 }
 
 type EventPublisher interface {
-	Publish(context.Context, string, string, []byte) error
+	PublishWithTraceParent(context.Context, string, string, []byte, string) error
 }
 
 type OutboxRelayConfig struct {
@@ -126,7 +126,7 @@ func (r *OutboxRelay) RunOnce(ctx context.Context) (published int, relayErr erro
 			continue
 		}
 		publishCtx, cancelPublish := context.WithTimeout(ctx, r.config.PublishTimeout)
-		err := r.publisher.Publish(publishCtx, event.EventType, event.ID.String(), event.Body)
+		err := r.publisher.PublishWithTraceParent(publishCtx, event.EventType, event.ID.String(), event.Body, event.TraceParent)
 		cancelPublish()
 		if err != nil {
 			resultErr = errors.Join(resultErr, r.retry(ctx, event, claimID, fmt.Errorf("publish Alert Worker event %s: %w", event.ID, err)))

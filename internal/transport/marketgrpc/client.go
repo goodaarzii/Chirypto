@@ -11,6 +11,7 @@ import (
 	"github.com/goodaarzii/Chirypto/internal/platform/config"
 	"github.com/goodaarzii/Chirypto/internal/platform/grpcsecurity"
 	"github.com/google/uuid"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -54,7 +55,10 @@ func NewClient(address string, environment config.Environment, tlsConfig config.
 		}
 		transportCredentials = credentials
 	}
-	connection, err := grpc.NewClient(strings.TrimSpace(address), grpc.WithTransportCredentials(transportCredentials))
+	connection, err := grpc.NewClient(strings.TrimSpace(address),
+		grpc.WithTransportCredentials(transportCredentials),
+		grpc.WithStatsHandler(otelgrpc.NewClientHandler()),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("initialize Market Data gRPC client: %w", err)
 	}

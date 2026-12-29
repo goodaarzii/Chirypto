@@ -27,7 +27,7 @@ func TestIndependentGatewaySubscriptionsReceiveQuoteBroadcast(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = client.Close() })
 
-		unsubscribe, err := client.Subscribe(ctx, MarketQuoteUpdatedSubject, func(body []byte) {
+		unsubscribe, err := client.Subscribe(ctx, MarketQuoteUpdatedSubject, func(_ context.Context, body []byte) {
 			select {
 			case received[index] <- body:
 			default:

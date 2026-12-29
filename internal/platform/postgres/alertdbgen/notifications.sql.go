@@ -28,7 +28,7 @@ SET lease_token = $1,
     attempts = event.attempts + 1
 FROM claimable
 WHERE event.id = claimable.id
-RETURNING event.id, event.event_type, event.occurred_at, event.event_body, event.attempts
+RETURNING event.id, event.event_type, event.occurred_at, event.event_body, event.traceparent, event.attempts
 `
 
 type ClaimAlertWorkerOutboxEventsParams struct {
@@ -39,11 +39,12 @@ type ClaimAlertWorkerOutboxEventsParams struct {
 }
 
 type ClaimAlertWorkerOutboxEventsRow struct {
-	ID         pgtype.UUID        `json:"id"`
-	EventType  string             `json:"event_type"`
-	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
-	EventBody  []byte             `json:"event_body"`
-	Attempts   int32              `json:"attempts"`
+	ID          pgtype.UUID        `json:"id"`
+	EventType   string             `json:"event_type"`
+	OccurredAt  pgtype.Timestamptz `json:"occurred_at"`
+	EventBody   []byte             `json:"event_body"`
+	Traceparent string             `json:"traceparent"`
+	Attempts    int32              `json:"attempts"`
 }
 
 func (q *Queries) ClaimAlertWorkerOutboxEvents(ctx context.Context, arg ClaimAlertWorkerOutboxEventsParams) ([]ClaimAlertWorkerOutboxEventsRow, error) {
@@ -65,6 +66,7 @@ func (q *Queries) ClaimAlertWorkerOutboxEvents(ctx context.Context, arg ClaimAle
 			&i.EventType,
 			&i.OccurredAt,
 			&i.EventBody,
+			&i.Traceparent,
 			&i.Attempts,
 		); err != nil {
 			return nil, err
@@ -114,17 +116,18 @@ func (q *Queries) CreateAlertNotificationOutbox(ctx context.Context, arg CreateA
 }
 
 const createAlertWorkerOutboxEvent = `-- name: CreateAlertWorkerOutboxEvent :exec
-INSERT INTO alert_worker_outbox_events (id, event_type, occurred_at, event_body)
+INSERT INTO alert_worker_outbox_events (id, event_type, occurred_at, event_body, traceparent)
 VALUES (
-    $1, $2, $3, $4::jsonb
+    $1, $2, $3, $4::jsonb, $5
 )
 `
 
 type CreateAlertWorkerOutboxEventParams struct {
-	ID         pgtype.UUID        `json:"id"`
-	EventType  string             `json:"event_type"`
-	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
-	EventBody  []byte             `json:"event_body"`
+	ID          pgtype.UUID        `json:"id"`
+	EventType   string             `json:"event_type"`
+	OccurredAt  pgtype.Timestamptz `json:"occurred_at"`
+	EventBody   []byte             `json:"event_body"`
+	Traceparent string             `json:"traceparent"`
 }
 
 func (q *Queries) CreateAlertWorkerOutboxEvent(ctx context.Context, arg CreateAlertWorkerOutboxEventParams) error {
@@ -133,6 +136,7 @@ func (q *Queries) CreateAlertWorkerOutboxEvent(ctx context.Context, arg CreateAl
 		arg.EventType,
 		arg.OccurredAt,
 		arg.EventBody,
+		arg.Traceparent,
 	)
 	return err
 }

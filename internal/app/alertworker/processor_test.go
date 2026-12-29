@@ -111,6 +111,7 @@ type storedQuote struct {
 type eventStoreStub struct {
 	ruleChanges      []appalert.RuleChangeEvent
 	ruleIdentities   []EventIdentity
+	ruleContext      context.Context
 	projectedAt      time.Time
 	quotes           []storedQuote
 	ruleErr          error
@@ -123,12 +124,13 @@ type eventStoreStub struct {
 	deadLetterErr    error
 }
 
-func (s *eventStoreStub) ApplyRuleChange(_ context.Context, event appalert.RuleChangeEvent, identity EventIdentity, projectedAt time.Time) error {
+func (s *eventStoreStub) ApplyRuleChange(ctx context.Context, event appalert.RuleChangeEvent, identity EventIdentity, projectedAt time.Time) error {
 	if s.ruleErr != nil {
 		return s.ruleErr
 	}
 	s.ruleChanges = append(s.ruleChanges, event)
 	s.ruleIdentities = append(s.ruleIdentities, identity)
+	s.ruleContext = ctx
 	s.projectedAt = projectedAt
 	return nil
 }

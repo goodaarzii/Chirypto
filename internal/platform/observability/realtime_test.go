@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRealtimePrometheusExporterExposesBoundedOperationalMetrics(t *testing.T) {
@@ -32,6 +33,7 @@ func TestRealtimePrometheusExporterExposesBoundedOperationalMetrics(t *testing.T
 	metrics.RecordQuoteDelivery("sent")
 	metrics.RecordQuoteDelivery("failure-with-event-id-secret")
 	metrics.ConnectionClosed()
+	metrics.ObserveNATS("subscribe", "failure", time.Millisecond)
 
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/metrics", nil))
@@ -60,6 +62,7 @@ func TestRealtimePrometheusExporterExposesBoundedOperationalMetrics(t *testing.T
 		{name: "realtime_websocket_messages_total", value: "1", labels: []string{`type="unknown"`}},
 		{name: "realtime_websocket_quote_deliveries_total", value: "1", labels: []string{`outcome="sent"`}},
 		{name: "realtime_websocket_quote_deliveries_total", value: "1", labels: []string{`outcome="unknown"`}},
+		{name: "nats_operations_total", value: "1", labels: []string{`operation="subscribe"`, `outcome="failure"`}},
 	} {
 		if !hasMetricSample(text, sample.name, sample.value, sample.labels...) {
 			t.Errorf("metrics output missing %s sample with value %s and labels %v:\n%s", sample.name, sample.value, sample.labels, text)

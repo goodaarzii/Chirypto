@@ -10,6 +10,7 @@ import (
 
 	"github.com/goodaarzii/Chirypto/internal/platform/buildinfo"
 	"github.com/goodaarzii/Chirypto/internal/platform/config"
+	"github.com/goodaarzii/Chirypto/internal/platform/logging"
 	"github.com/goodaarzii/Chirypto/internal/platform/runtime"
 )
 
@@ -20,7 +21,7 @@ func main() {
 	}
 
 	if err := run(); err != nil {
-		slog.New(slog.NewJSONHandler(os.Stderr, nil)).Error("service stopped", "error", err)
+		slog.New(slog.NewJSONHandler(os.Stderr, nil)).Error("service stopped", "error_category", logging.SafeErrorCategory(err))
 		os.Exit(1)
 	}
 }

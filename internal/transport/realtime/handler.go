@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ import (
 	realtimeapp "github.com/goodaarzii/Chirypto/internal/app/realtime"
 	"github.com/goodaarzii/Chirypto/internal/platform/authjwt"
 	"github.com/goodaarzii/Chirypto/internal/platform/httpmiddleware"
+	"github.com/goodaarzii/Chirypto/internal/platform/logging"
 	apprealtime "github.com/goodaarzii/Chirypto/internal/realtime"
 )
 
@@ -26,6 +28,7 @@ const (
 	inboundMessageRatePerSecond    = 10
 	inboundMessageBurst            = 100
 	handshakeRateLimitAttempts     = 20
+	ipHandshakeRateLimitAttempts   = 60
 	maxRealtimeConnectionsPerUser  = 5
 	maxAssetsPerConnection         = 100
 	maxAssetsPerUser               = 100
@@ -144,6 +147,7 @@ type AssetLookup interface {
 
 type UserAssetLimiter interface {
 	AllowRealtimeHandshake(context.Context, uuid.UUID, int64, time.Duration) (bool, error)
+	AllowRealtimeIPHandshake(context.Context, string, int64, time.Duration) (bool, error)
 	AllowRealtimeMessage(context.Context, uuid.UUID, int, int) (bool, error)
 	ReserveRealtimeConnection(context.Context, uuid.UUID, uuid.UUID, int, time.Time) (bool, error)
 	ReleaseRealtimeConnection(context.Context, uuid.UUID, uuid.UUID) error
@@ -185,9 +189,13 @@ func NewHandlerWithHubAndAssetLookupAndMetricsAndUserAssetLimiter(ctx context.Co
 }
 
 func NewHandlerWithBrowserTickets(ctx context.Context, verifier *authjwt.Verifier, hub *apprealtime.Hub, assetLookup AssetLookup, metrics MetricsObserver, userAssetLimiter UserAssetLimiter, ticketRedeemer BrowserTicketRedeemer, allowedOrigins []string) http.Handler {
+	return NewHandlerWithBrowserTicketsAndTrustedProxies(ctx, verifier, hub, assetLookup, metrics, userAssetLimiter, ticketRedeemer, allowedOrigins, nil)
+}
+
+func NewHandlerWithBrowserTicketsAndTrustedProxies(ctx context.Context, verifier *authjwt.Verifier, hub *apprealtime.Hub, assetLookup AssetLookup, metrics MetricsObserver, userAssetLimiter UserAssetLimiter, ticketRedeemer BrowserTicketRedeemer, allowedOrigins []string, trustedProxyCIDRs []netip.Prefix) http.Handler {
 	return newHandlerWithBrowserTicketPolicy(
 		ctx, verifier, hub, assetLookup, websocketHeartbeatInterval, websocketHeartbeatTimeout,
-		metrics, userAssetLimiter, ticketRedeemer, allowedOrigins, inboundMessageRatePerSecond, inboundMessageBurst,
+		metrics, userAssetLimiter, ticketRedeemer, allowedOrigins, trustedProxyCIDRs, inboundMessageRatePerSecond, inboundMessageBurst,
 	)
 }
 
@@ -209,11 +217,11 @@ func newHandlerWithDependencies(ctx context.Context, verifier *authjwt.Verifier,
 func newHandlerWithMessageRatePolicy(ctx context.Context, verifier *authjwt.Verifier, hub *apprealtime.Hub, assetLookup AssetLookup, heartbeatInterval, heartbeatTimeout time.Duration, metrics MetricsObserver, userAssetLimiter UserAssetLimiter, messageRatePerSecond, messageBurst int) http.Handler {
 	return newHandlerWithBrowserTicketPolicy(
 		ctx, verifier, hub, assetLookup, heartbeatInterval, heartbeatTimeout, metrics, userAssetLimiter,
-		nil, nil, messageRatePerSecond, messageBurst,
+		nil, nil, nil, messageRatePerSecond, messageBurst,
 	)
 }
 
-func newHandlerWithBrowserTicketPolicy(ctx context.Context, verifier *authjwt.Verifier, hub *apprealtime.Hub, assetLookup AssetLookup, heartbeatInterval, heartbeatTimeout time.Duration, metrics MetricsObserver, userAssetLimiter UserAssetLimiter, ticketRedeemer BrowserTicketRedeemer, allowedOrigins []string, messageRatePerSecond, messageBurst int) http.Handler {
+func newHandlerWithBrowserTicketPolicy(ctx context.Context, verifier *authjwt.Verifier, hub *apprealtime.Hub, assetLookup AssetLookup, heartbeatInterval, heartbeatTimeout time.Duration, metrics MetricsObserver, userAssetLimiter UserAssetLimiter, ticketRedeemer BrowserTicketRedeemer, allowedOrigins []string, trustedProxyCIDRs []netip.Prefix, messageRatePerSecond, messageBurst int) http.Handler {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -233,6 +241,36 @@ func newHandlerWithBrowserTicketPolicy(ctx context.Context, verifier *authjwt.Ve
 			}
 			http.Error(w, "query parameters are not supported", http.StatusBadRequest)
 			return
+		}
+		if userAssetLimiter != nil {
+			clientIP, ok := httpmiddleware.ClientIP(r.RemoteAddr, r.Header.Values("X-Forwarded-For"), trustedProxyCIDRs)
+			if !ok {
+				if metrics != nil {
+					metrics.RecordHandshake("rate_limit_unavailable")
+				}
+				http.Error(w, "realtime service is temporarily unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			limitContext, cancelLimit := context.WithTimeout(r.Context(), handshakeRateLimitTimeout)
+			allowed, limitErr := userAssetLimiter.AllowRealtimeIPHandshake(
+				limitContext, clientIP.String(), ipHandshakeRateLimitAttempts, handshakeRateLimitWindow,
+			)
+			cancelLimit()
+			if limitErr != nil {
+				if metrics != nil {
+					metrics.RecordHandshake("rate_limit_unavailable")
+				}
+				http.Error(w, "realtime service is temporarily unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			if !allowed {
+				if metrics != nil {
+					metrics.RecordHandshake("rate_limited")
+				}
+				w.Header().Set("Retry-After", strconv.FormatInt(int64(handshakeRateLimitWindow/time.Second), 10))
+				http.Error(w, "too many realtime connection attempts", http.StatusTooManyRequests)
+				return
+			}
 		}
 		var verified authjwt.VerifiedClaims
 		originValues := r.Header.Values("Origin")
@@ -351,7 +389,7 @@ func newHandlerWithBrowserTicketPolicy(ctx context.Context, verifier *authjwt.Ve
 		releaseConnectionLease := func() {
 			cleanupContext, cancelCleanup := context.WithTimeout(context.Background(), assetReservationCleanupTimeout)
 			if err := userAssetLimiter.ReleaseRealtimeConnection(cleanupContext, verified.UserID, connectionID); err != nil {
-				connectionLogger.WarnContext(context.Background(), "release realtime connection admission failed", "error", err)
+				connectionLogger.WarnContext(context.Background(), "release realtime connection admission failed", "error_category", logging.SafeErrorCategory(err))
 			}
 			cancelCleanup()
 		}
@@ -415,7 +453,7 @@ func newHandlerWithBrowserTicketPolicy(ctx context.Context, verifier *authjwt.Ve
 			if userAssetLimiter != nil && reservationsAttempted {
 				cleanupContext, cancelCleanup := context.WithTimeout(context.Background(), assetReservationCleanupTimeout)
 				if err := userAssetLimiter.ReleaseConnection(cleanupContext, verified.UserID, connectionID); err != nil {
-					connectionLogger.WarnContext(connectionContext, "release realtime user asset reservations failed", "error", err)
+					connectionLogger.WarnContext(connectionContext, "release realtime user asset reservations failed", "error_category", logging.SafeErrorCategory(err))
 				}
 				cancelCleanup()
 			}
@@ -587,7 +625,7 @@ func newHandlerWithBrowserTicketPolicy(ctx context.Context, verifier *authjwt.Ve
 				if userAssetLimiter != nil && len(assetsToRelease) > 0 {
 					releaseContext, cancelRelease := context.WithTimeout(connectionContext, assetReservationTimeout)
 					if err := userAssetLimiter.Release(releaseContext, verified.UserID, connectionID, assetsToRelease); err != nil {
-						connectionLogger.WarnContext(connectionContext, "release realtime user asset reservations failed", "error", err)
+						connectionLogger.WarnContext(connectionContext, "release realtime user asset reservations failed", "error_category", logging.SafeErrorCategory(err))
 					}
 					cancelRelease()
 				}

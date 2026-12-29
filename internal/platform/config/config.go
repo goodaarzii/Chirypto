@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -41,6 +42,7 @@ type Config struct {
 	MarketDataGRPCServerTLS        GRPCServerTLSConfig
 	MarketDataPublicDisplayEnabled bool
 	MetricsAddress                 string
+	OTLPTraceEndpoint              string
 	DatabaseURL                    string
 	RedisURL                       string
 	NATSURL                        string
@@ -49,6 +51,7 @@ type Config struct {
 	AuthJWT                        JWTKeyConfig
 	RealtimeJWTVerificationKeys    map[string]ed25519.PublicKey
 	BrowserAllowedOrigins          []string
+	TrustedProxyCIDRs              []netip.Prefix
 	RefreshTokenKeys               RefreshTokenKeyConfig
 }
 
@@ -114,13 +117,8 @@ func loadFor(lookupEnv func(string) (string, bool), service Service) (Config, er
 		return Config{}, errors.New(envName + " must be a host:port with a port between 1 and 65535")
 	}
 	cfg.HTTPAddress = address
-	if service == MarketData || service == Realtime {
-		metricsAddress := "127.0.0.1:9091"
-		metricsEnvName := "CHIRYPTO_MARKETDATA_METRICS_ADDR"
-		if service == Realtime {
-			metricsAddress = "127.0.0.1:9092"
-			metricsEnvName = "CHIRYPTO_REALTIME_METRICS_ADDR"
-		}
+	if metricsEnvName, defaultMetricsAddress, hasMetrics := serviceMetricsAddress(service); hasMetrics {
+		metricsAddress := defaultMetricsAddress
 		metricsValue, metricsExists := lookupEnv(metricsEnvName)
 		if cfg.Environment == Production && !metricsExists {
 			return Config{}, errors.New(metricsEnvName + " must be set in production")
@@ -128,10 +126,20 @@ func loadFor(lookupEnv func(string) (string, bool), service Service) (Config, er
 		if metricsExists {
 			metricsAddress = strings.TrimSpace(metricsValue)
 		}
-		if err := validateAddress(metricsAddress); err != nil {
-			return Config{}, errors.New(metricsEnvName + " must be a host:port with a port between 1 and 65535")
+		if err := validateMetricsAddress(metricsAddress); err != nil {
+			return Config{}, errors.New(metricsEnvName + " must use a loopback or private host:port with a port between 1 and 65535")
 		}
 		cfg.MetricsAddress = metricsAddress
+	}
+	if endpoint, exists := lookupEnv(otelTraceEndpointEnv); exists && strings.TrimSpace(endpoint) != "" {
+		if cfg.Environment == Production {
+			return Config{}, errors.New(otelTraceEndpointEnv + " is supported only in development and test")
+		}
+		endpoint = strings.TrimSpace(endpoint)
+		if err := validatePrivateHostPort(endpoint); err != nil {
+			return Config{}, errors.New(otelTraceEndpointEnv + " must use a loopback or private host:port with a port between 1 and 65535")
+		}
+		cfg.OTLPTraceEndpoint = endpoint
 	}
 
 	cfg.DatabaseURL, err = dependencyURL(lookupEnv, databaseEnvironmentName(service), cfg.Environment, localDatabaseURL(lookupEnv, service), "PostgreSQL")
@@ -145,12 +153,17 @@ func loadFor(lookupEnv func(string) (string, bool), service Service) (Config, er
 		}
 	}
 	if serviceRequiresNATS(service) {
-		cfg.NATSURL, err = dependencyURL(lookupEnv, "CHIRYPTO_NATS_URL", cfg.Environment, localNATSURL(lookupEnv), "NATS")
+		envName := natsEnvironmentName(service)
+		cfg.NATSURL, err = dependencyURL(lookupEnv, envName, cfg.Environment, localNATSURL(lookupEnv, service), "NATS")
 		if err != nil {
 			return Config{}, err
 		}
 	}
 	if service == API || service == Realtime {
+		cfg.TrustedProxyCIDRs, err = loadTrustedProxyCIDRs(lookupEnv)
+		if err != nil {
+			return Config{}, err
+		}
 		cfg.BrowserAllowedOrigins, err = loadBrowserAllowedOrigins(lookupEnv, cfg.Environment)
 		if err != nil {
 			return Config{}, err
@@ -211,6 +224,39 @@ func loadFor(lookupEnv func(string) (string, bool), service Service) (Config, er
 		}
 	}
 	return cfg, nil
+}
+
+func loadTrustedProxyCIDRs(lookupEnv func(string) (string, bool)) ([]netip.Prefix, error) {
+	const envName = "CHIRYPTO_TRUSTED_PROXY_CIDRS"
+	raw, exists := lookupEnv(envName)
+	if !exists || strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	if len(raw) > 4096 {
+		return nil, errors.New(envName + " must be at most 4096 bytes")
+	}
+	parts := strings.Split(raw, ",")
+	if len(parts) > 32 {
+		return nil, errors.New(envName + " must contain at most 32 CIDRs")
+	}
+	prefixes := make([]netip.Prefix, 0, len(parts))
+	seen := make(map[netip.Prefix]struct{}, len(parts))
+	for _, part := range parts {
+		prefix, err := netip.ParsePrefix(strings.TrimSpace(part))
+		if err != nil {
+			return nil, errors.New(envName + " must contain valid CIDRs")
+		}
+		prefix = prefix.Masked()
+		if prefix.Bits() == 0 {
+			return nil, errors.New(envName + " must not trust all IP addresses")
+		}
+		if _, duplicate := seen[prefix]; duplicate {
+			return nil, errors.New(envName + " must not contain duplicate CIDRs")
+		}
+		seen[prefix] = struct{}{}
+		prefixes = append(prefixes, prefix)
+	}
+	return prefixes, nil
 }
 
 func loadBrowserAllowedOrigins(lookupEnv func(string) (string, bool), environment Environment) ([]string, error) {
@@ -552,10 +598,40 @@ func localRedisURL(lookupEnv func(string) (string, bool)) string {
 	}).String()
 }
 
-func localNATSURL(lookupEnv func(string) (string, bool)) string {
-	user, userExists := lookupEnv("CHIRYPTO_NATS_USER")
-	password, passwordExists := lookupEnv("CHIRYPTO_NATS_PASSWORD")
-	if !userExists || !passwordExists || user == "" || password == "" {
+func natsEnvironmentName(service Service) string {
+	switch service {
+	case API:
+		return "CHIRYPTO_API_NATS_URL"
+	case MarketData:
+		return "CHIRYPTO_MARKETDATA_NATS_URL"
+	case Realtime:
+		return "CHIRYPTO_REALTIME_NATS_URL"
+	case AlertWorker:
+		return "CHIRYPTO_ALERTWORKER_NATS_URL"
+	default:
+		return ""
+	}
+}
+
+func localNATSURL(lookupEnv func(string) (string, bool), service Service) string {
+	var user, passwordEnvironment string
+	switch service {
+	case API:
+		user, passwordEnvironment = "chirypto_api", "CHIRYPTO_NATS_API_PASSWORD"
+	case MarketData:
+		user, passwordEnvironment = "chirypto_marketdata", "CHIRYPTO_NATS_MARKETDATA_PASSWORD"
+	case Realtime:
+		user, passwordEnvironment = "chirypto_realtime", "CHIRYPTO_NATS_REALTIME_PASSWORD"
+	case AlertWorker:
+		user, passwordEnvironment = "chirypto_alertworker", "CHIRYPTO_NATS_ALERTWORKER_PASSWORD"
+	default:
+		return ""
+	}
+	password, passwordExists := lookupEnv(passwordEnvironment)
+	if !passwordExists || password == "" {
+		password, passwordExists = lookupEnv("CHIRYPTO_NATS_PASSWORD")
+	}
+	if !passwordExists || password == "" {
 		return ""
 	}
 	host := localHost(lookupEnv, "CHIRYPTO_NATS_HOST", "127.0.0.1")
@@ -593,6 +669,21 @@ func serviceAddress(service Service) (envName, defaultAddress string, ok bool) {
 		return "CHIRYPTO_REALTIME_HTTP_ADDR", "127.0.0.1:8082", true
 	case AlertWorker:
 		return "CHIRYPTO_ALERTWORKER_HTTP_ADDR", "127.0.0.1:8083", true
+	default:
+		return "", "", false
+	}
+}
+
+func serviceMetricsAddress(service Service) (envName, defaultAddress string, ok bool) {
+	switch service {
+	case MarketData:
+		return "CHIRYPTO_MARKETDATA_METRICS_ADDR", "127.0.0.1:9091", true
+	case Realtime:
+		return "CHIRYPTO_REALTIME_METRICS_ADDR", "127.0.0.1:9092", true
+	case API:
+		return "CHIRYPTO_API_METRICS_ADDR", "127.0.0.1:9093", true
+	case AlertWorker:
+		return "CHIRYPTO_ALERTWORKER_METRICS_ADDR", "127.0.0.1:9094", true
 	default:
 		return "", "", false
 	}
@@ -716,6 +807,30 @@ func validateAddress(address string) error {
 	}
 	return nil
 }
+
+func validateMetricsAddress(address string) error {
+	return validatePrivateHostPort(address)
+}
+
+func validatePrivateHostPort(address string) error {
+	if err := validateAddress(address); err != nil {
+		return err
+	}
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	if strings.EqualFold(host, "localhost") {
+		return nil
+	}
+	parsed, err := netip.ParseAddr(host)
+	if err != nil || (!parsed.IsLoopback() && !parsed.IsPrivate() && !parsed.IsLinkLocalUnicast()) {
+		return errors.New("metrics listener must bind to a loopback or private address")
+	}
+	return nil
+}
+
+const otelTraceEndpointEnv = "CHIRYPTO_OTEL_EXPORTER_OTLP_ENDPOINT"
 
 func load(lookupEnv func(string) (string, bool)) (Config, error) {
 	environment := Development

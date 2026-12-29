@@ -8,6 +8,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+
+	"github.com/goodaarzii/Chirypto/internal/market"
 )
 
 const (
@@ -49,6 +51,10 @@ type Cache interface {
 
 type QueryObserver interface {
 	ObserveMarketQuery(string, string, string, time.Duration)
+}
+
+type FreshnessObserver interface {
+	ObserveQuoteFreshness(market.ProviderID, market.Freshness, time.Duration)
 }
 
 type ReadResult[T any] struct {

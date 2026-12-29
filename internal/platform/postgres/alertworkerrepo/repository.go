@@ -16,6 +16,7 @@ import (
 	"github.com/goodaarzii/Chirypto/internal/app/alertworker"
 	"github.com/goodaarzii/Chirypto/internal/market"
 	"github.com/goodaarzii/Chirypto/internal/platform/postgres/alertdbgen"
+	"github.com/goodaarzii/Chirypto/internal/platform/telemetry"
 )
 
 type Repository struct {
@@ -405,7 +406,8 @@ func insertWorkerOutboxEvent(ctx context.Context, queries *alertdbgen.Queries, e
 		return fmt.Errorf("validate Alert Worker outbox event: %w", err)
 	}
 	if err := queries.CreateAlertWorkerOutboxEvent(ctx, alertdbgen.CreateAlertWorkerOutboxEventParams{
-		ID: uuidValue(event.ID), EventType: event.EventType, OccurredAt: timestampValue(event.OccurredAt), EventBody: event.Body,
+		ID: uuidValue(event.ID), EventType: event.EventType, OccurredAt: timestampValue(event.OccurredAt),
+		EventBody: event.Body, Traceparent: telemetry.TraceParent(ctx),
 	}); err != nil {
 		return fmt.Errorf("insert Alert Worker outbox event: %w", err)
 	}
@@ -473,7 +475,7 @@ func (r *Repository) ClaimPendingWorkerEvents(ctx context.Context, claimID uuid.
 		}
 		events = append(events, appalert.WorkerOutboxEvent{
 			ID: eventID, EventType: row.EventType, OccurredAt: row.OccurredAt.Time.UTC(),
-			Body: append([]byte(nil), row.EventBody...), Attempts: row.Attempts,
+			Body: append([]byte(nil), row.EventBody...), TraceParent: row.Traceparent, Attempts: row.Attempts,
 		})
 	}
 	return events, nil

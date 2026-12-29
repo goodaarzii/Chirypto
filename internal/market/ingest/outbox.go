@@ -23,7 +23,7 @@ type QuoteOutboxStore interface {
 }
 
 type QuoteEventPublisher interface {
-	Publish(context.Context, string, string, []byte) error
+	PublishWithTraceParent(context.Context, string, string, []byte, string) error
 }
 
 type OutboxRelayConfig struct {
@@ -161,7 +161,7 @@ func (r *OutboxRelay) RunOnce(ctx context.Context) (published int, relayErr erro
 			continue
 		}
 		publishCtx, cancelPublish := context.WithTimeout(ctx, r.config.PublishTimeout)
-		err := r.publisher.Publish(publishCtx, pending.Event.EventType, pending.Event.ID.String(), pending.Event.Body)
+		err := r.publisher.PublishWithTraceParent(publishCtx, pending.Event.EventType, pending.Event.ID.String(), pending.Event.Body, pending.Event.TraceParent)
 		cancelPublish()
 		if err != nil {
 			resultErr = errors.Join(resultErr, r.retry(ctx, pending, claimID, fmt.Errorf("publish market quote event %s: %w", pending.Event.ID, err)))

@@ -8,8 +8,8 @@ import (
 	"errors"
 	"io"
 	"mime"
-	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -46,11 +46,19 @@ type BrowserTicketIssuer interface {
 	Issue(context.Context, apprealtime.BrowserTicketPrincipal, string) (string, time.Time, error)
 }
 
+type BrowserCSRFStore interface {
+	StoreBrowserCSRFToken(context.Context, string, string, time.Duration) error
+	ValidateBrowserCSRFToken(context.Context, string, string) (bool, error)
+	DeleteBrowserCSRFToken(context.Context, string) error
+}
+
 type AuthHandler struct {
 	service               AuthService
 	limiter               RateLimiter
 	ticketIssuer          BrowserTicketIssuer
+	csrfStore             BrowserCSRFStore
 	allowedBrowserOrigins []string
+	trustedProxyCIDRs     []netip.Prefix
 }
 
 type credentialsRequest struct {
@@ -122,16 +130,37 @@ type browserTicketResponse struct {
 type principalContextKey struct{}
 
 func NewAuthHandler(service AuthService, limiter RateLimiter) *AuthHandler {
-	return &AuthHandler{service: service, limiter: limiter}
+	return NewAuthHandlerWithTrustedProxies(service, limiter, nil)
+}
+
+func NewAuthHandlerWithTrustedProxies(service AuthService, limiter RateLimiter, trustedProxyCIDRs []netip.Prefix) *AuthHandler {
+	return &AuthHandler{
+		service: service, limiter: limiter, trustedProxyCIDRs: append([]netip.Prefix(nil), trustedProxyCIDRs...),
+	}
 }
 
 func NewAuthHandlerWithBrowserTickets(service AuthService, limiter RateLimiter, ticketIssuer BrowserTicketIssuer, allowedOrigins []string) *AuthHandler {
+	return NewAuthHandlerWithBrowserTicketsAndTrustedProxies(service, limiter, ticketIssuer, allowedOrigins, nil)
+}
+
+func NewAuthHandlerWithBrowserTicketsAndTrustedProxies(service AuthService, limiter RateLimiter, ticketIssuer BrowserTicketIssuer, allowedOrigins []string, trustedProxyCIDRs []netip.Prefix) *AuthHandler {
 	return &AuthHandler{
 		service:               service,
 		limiter:               limiter,
 		ticketIssuer:          ticketIssuer,
 		allowedBrowserOrigins: append([]string(nil), allowedOrigins...),
+		trustedProxyCIDRs:     append([]netip.Prefix(nil), trustedProxyCIDRs...),
 	}
+}
+
+func NewAuthHandlerWithBrowserSessions(service AuthService, limiter RateLimiter, ticketIssuer BrowserTicketIssuer, allowedOrigins []string, csrfStore BrowserCSRFStore) *AuthHandler {
+	return NewAuthHandlerWithBrowserSessionsAndTrustedProxies(service, limiter, ticketIssuer, allowedOrigins, csrfStore, nil)
+}
+
+func NewAuthHandlerWithBrowserSessionsAndTrustedProxies(service AuthService, limiter RateLimiter, ticketIssuer BrowserTicketIssuer, allowedOrigins []string, csrfStore BrowserCSRFStore, trustedProxyCIDRs []netip.Prefix) *AuthHandler {
+	handler := NewAuthHandlerWithBrowserTicketsAndTrustedProxies(service, limiter, ticketIssuer, allowedOrigins, trustedProxyCIDRs)
+	handler.csrfStore = csrfStore
+	return handler
 }
 
 func (h *AuthHandler) RegisterRoutes(mux *http.ServeMux) {
@@ -140,8 +169,16 @@ func (h *AuthHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/auth/refresh", h.refresh)
 	mux.HandleFunc("/api/v1/auth/logout", h.logout)
 	mux.Handle("/api/v1/users/", h.RequireAuthentication(http.HandlerFunc(h.userResource)))
+	mux.Handle("/api/v1/me/profile", h.RequireAuthentication(http.HandlerFunc(h.selfProfile)))
 	mux.Handle("/api/v1/me/preferences", h.RequireAuthentication(http.HandlerFunc(h.selfPreferences)))
+	mux.Handle("/api/v1/me/sessions", h.RequireAuthentication(http.HandlerFunc(h.selfSessions)))
+	mux.Handle("/api/v1/me/sessions/", h.RequireAuthentication(http.HandlerFunc(h.selfRevokeSession)))
 	mux.Handle("/api/v1/me/realtime/ticket", h.browserTicketOriginGate(h.RequireAuthentication(http.HandlerFunc(h.issueRealtimeTicket))))
+	mux.Handle("/api/v1/auth/browser/register", h.browserSessionOriginGate(http.HandlerFunc(h.browserRegister)))
+	mux.Handle("/api/v1/auth/browser/login", h.browserSessionOriginGate(http.HandlerFunc(h.browserLogin)))
+	mux.Handle("/api/v1/auth/browser/refresh", h.browserSessionOriginGate(http.HandlerFunc(h.browserRefresh)))
+	mux.Handle("/api/v1/auth/browser/logout", h.browserSessionOriginGate(http.HandlerFunc(h.browserLogout)))
+	mux.Handle("/api/v1/auth/browser/csrf", h.browserSessionOriginGate(http.HandlerFunc(h.browserCSRF)))
 }
 
 func (h *AuthHandler) issueRealtimeTicket(w http.ResponseWriter, r *http.Request) {
@@ -234,7 +271,7 @@ func (h *AuthHandler) register(w http.ResponseWriter, r *http.Request) {
 		writeDecodeError(w, r, err)
 		return
 	}
-	if !h.allow(w, r, "register-ip", requestPeer(r), 5, time.Hour) {
+	if !h.allowIP(w, r, "register-ip", 5, time.Hour) {
 		return
 	}
 	if h.service == nil {
@@ -268,7 +305,7 @@ func (h *AuthHandler) login(w http.ResponseWriter, r *http.Request) {
 		writeDecodeError(w, r, err)
 		return
 	}
-	if !h.allow(w, r, "login-ip", requestPeer(r), 30, 15*time.Minute) {
+	if !h.allowIP(w, r, "login-ip", 30, 15*time.Minute) {
 		return
 	}
 	if email, err := identity.NormalizeEmail(request.Email); err == nil && !h.allow(w, r, "login-email", strings.ToLower(email), 8, 15*time.Minute) {
@@ -310,7 +347,7 @@ func (h *AuthHandler) refresh(w http.ResponseWriter, r *http.Request) {
 		writeFault(w, r, apierror.BadRequest, identity.ErrInvalidInput)
 		return
 	}
-	if !h.allow(w, r, "refresh-ip", requestPeer(r), 60, time.Minute) {
+	if !h.allowIP(w, r, "refresh-ip", 60, time.Minute) {
 		return
 	}
 	if h.service == nil {
@@ -342,7 +379,7 @@ func (h *AuthHandler) logout(w http.ResponseWriter, r *http.Request) {
 		writeBearerFault(w, r, apierror.Unauthenticated, identity.ErrInvalidToken)
 		return
 	}
-	if !h.allow(w, r, "logout-ip", requestPeer(r), 60, time.Minute) {
+	if !h.allowIP(w, r, "logout-ip", 60, time.Minute) {
 		return
 	}
 	if h.service == nil {
@@ -360,6 +397,7 @@ func (h *AuthHandler) logout(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -384,7 +422,28 @@ func (h *AuthHandler) profile(w http.ResponseWriter, r *http.Request) {
 		writeBearerFault(w, r, apierror.Unauthenticated, identity.ErrInvalidToken)
 		return
 	}
-	profile, err := h.service.GetProfile(r.Context(), principal.UserID, targetID)
+	h.writeProfile(w, r, principal.UserID, targetID)
+}
+
+func (h *AuthHandler) selfProfile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeFault(w, r, apierror.MethodNotAllowed, nil)
+		return
+	}
+	principal, ok := PrincipalFromContext(r.Context())
+	if !ok {
+		writeBearerFault(w, r, apierror.Unauthenticated, identity.ErrInvalidToken)
+		return
+	}
+	h.writeProfile(w, r, principal.UserID, principal.UserID)
+}
+
+func (h *AuthHandler) writeProfile(w http.ResponseWriter, r *http.Request, ownerID, targetID uuid.UUID) {
+	if h.service == nil {
+		writeFault(w, r, apierror.ServiceUnavailable, identity.ErrUnavailable)
+		return
+	}
+	profile, err := h.service.GetProfile(r.Context(), ownerID, targetID)
 	if err != nil {
 		switch {
 		case errors.Is(err, identity.ErrNotFound):
@@ -597,6 +656,15 @@ func (h *AuthHandler) listSessions(w http.ResponseWriter, r *http.Request, rawUs
 	}
 }
 
+func (h *AuthHandler) selfSessions(w http.ResponseWriter, r *http.Request) {
+	principal, ok := PrincipalFromContext(r.Context())
+	if !ok {
+		writeBearerFault(w, r, apierror.Unauthenticated, identity.ErrInvalidToken)
+		return
+	}
+	h.listSessions(w, r, principal.UserID.String())
+}
+
 func (h *AuthHandler) revokeUserSession(w http.ResponseWriter, r *http.Request, rawUserID, rawSessionID string) {
 	if r.Method != http.MethodDelete {
 		writeFault(w, r, apierror.MethodNotAllowed, nil)
@@ -624,7 +692,22 @@ func (h *AuthHandler) revokeUserSession(w http.ResponseWriter, r *http.Request, 
 		}
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *AuthHandler) selfRevokeSession(w http.ResponseWriter, r *http.Request) {
+	principal, ok := PrincipalFromContext(r.Context())
+	if !ok {
+		writeBearerFault(w, r, apierror.Unauthenticated, identity.ErrInvalidToken)
+		return
+	}
+	rawSessionID := strings.TrimPrefix(r.URL.Path, "/api/v1/me/sessions/")
+	if rawSessionID == "" || strings.Contains(rawSessionID, "/") {
+		writeFault(w, r, apierror.NotFound, nil)
+		return
+	}
+	h.revokeUserSession(w, r, principal.UserID.String(), rawSessionID)
 }
 
 func sessionPagination(r *http.Request) (int, int, error) {
@@ -706,6 +789,15 @@ func (h *AuthHandler) allow(w http.ResponseWriter, r *http.Request, purpose, sub
 	return true
 }
 
+func (h *AuthHandler) allowIP(w http.ResponseWriter, r *http.Request, purpose string, limit int64, window time.Duration) bool {
+	clientIP, ok := httpmiddleware.ClientIP(r.RemoteAddr, r.Header.Values("X-Forwarded-For"), h.trustedProxyCIDRs)
+	if !ok {
+		writeFault(w, r, apierror.ServiceUnavailable, identity.ErrUnavailable)
+		return false
+	}
+	return h.allow(w, r, purpose, clientIP.String(), limit, window)
+}
+
 func decodeJSON(w http.ResponseWriter, r *http.Request, destination any) error {
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
@@ -784,17 +876,6 @@ func refreshIdempotencyKey(r *http.Request) (uuid.UUID, bool) {
 		return uuid.Nil, false
 	}
 	return key, true
-}
-
-func requestPeer(r *http.Request) string {
-	peer := r.RemoteAddr
-	if host, _, err := net.SplitHostPort(peer); err == nil {
-		peer = host
-	}
-	if len(peer) > 256 {
-		peer = peer[:256]
-	}
-	return peer
 }
 
 func rateLimitKey(purpose, subject string) string {

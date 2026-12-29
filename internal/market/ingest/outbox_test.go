@@ -29,7 +29,8 @@ func TestOutboxRelayPublishesAndMarksClaimedEvents(t *testing.T) {
 	}
 	for i, pending := range []ClaimedQuoteEvent{first, second} {
 		call := publisher.calls[i]
-		if call.subject != QuoteUpdatedEventType || call.messageID != pending.Event.ID.String() || string(call.body) != string(pending.Event.Body) {
+		if call.subject != QuoteUpdatedEventType || call.messageID != pending.Event.ID.String() ||
+			string(call.body) != string(pending.Event.Body) || call.traceParent != pending.Event.TraceParent {
 			t.Errorf("publish call %d = %+v, want event ID %s and matching body", i, call, pending.Event.ID)
 		}
 		if store.published[i].eventID != pending.Event.ID || store.published[i].claimID != store.claimID {
@@ -176,15 +177,16 @@ type quoteEventPublisherStub struct {
 	err   error
 }
 
-func (s *quoteEventPublisherStub) Publish(_ context.Context, subject, messageID string, body []byte) error {
-	s.calls = append(s.calls, publishCall{subject: subject, messageID: messageID, body: append([]byte(nil), body...)})
+func (s *quoteEventPublisherStub) PublishWithTraceParent(_ context.Context, subject, messageID string, body []byte, traceParent string) error {
+	s.calls = append(s.calls, publishCall{subject: subject, messageID: messageID, body: append([]byte(nil), body...), traceParent: traceParent})
 	return s.err
 }
 
 type publishCall struct {
-	subject   string
-	messageID string
-	body      []byte
+	subject     string
+	messageID   string
+	body        []byte
+	traceParent string
 }
 
 type publishedMark struct {
@@ -204,6 +206,7 @@ func pendingQuoteEvent(t *testing.T, attempts int32) ClaimedQuoteEvent {
 	if err != nil {
 		t.Fatalf("create quote event: %v", err)
 	}
+	event.TraceParent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 	return ClaimedQuoteEvent{Event: event, Attempts: attempts}
 }
 

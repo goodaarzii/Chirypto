@@ -23,11 +23,12 @@ const (
 )
 
 type RuleOutboxEvent struct {
-	ID         uuid.UUID
-	EventType  string
-	OccurredAt time.Time
-	Body       []byte
-	Attempts   int32
+	ID          uuid.UUID
+	EventType   string
+	OccurredAt  time.Time
+	Body        []byte
+	TraceParent string
+	Attempts    int32
 }
 
 type RuleChangeEvent struct {

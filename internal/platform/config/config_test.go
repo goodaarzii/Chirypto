@@ -86,13 +86,14 @@ func TestLoadRejectsInvalidSettings(t *testing.T) {
 
 func TestLoadForUsesDistinctServiceAddresses(t *testing.T) {
 	tests := []struct {
-		service Service
-		want    string
+		service     Service
+		want        string
+		wantMetrics string
 	}{
-		{service: API, want: "127.0.0.1:8080"},
-		{service: MarketData, want: "127.0.0.1:8081"},
-		{service: Realtime, want: "127.0.0.1:8082"},
-		{service: AlertWorker, want: "127.0.0.1:8083"},
+		{service: API, want: "127.0.0.1:8080", wantMetrics: "127.0.0.1:9093"},
+		{service: MarketData, want: "127.0.0.1:8081", wantMetrics: "127.0.0.1:9091"},
+		{service: Realtime, want: "127.0.0.1:8082", wantMetrics: "127.0.0.1:9092"},
+		{service: AlertWorker, want: "127.0.0.1:8083", wantMetrics: "127.0.0.1:9094"},
 	}
 
 	for _, tt := range tests {
@@ -104,6 +105,9 @@ func TestLoadForUsesDistinctServiceAddresses(t *testing.T) {
 			if got.HTTPAddress != tt.want {
 				t.Errorf("HTTP address = %q, want %q", got.HTTPAddress, tt.want)
 			}
+			if got.MetricsAddress != tt.wantMetrics {
+				t.Errorf("metrics address = %q, want %q", got.MetricsAddress, tt.wantMetrics)
+			}
 			if (tt.service == API || tt.service == Realtime || tt.service == AlertWorker) && got.MarketDataGRPCAddress != "127.0.0.1:9090" {
 				t.Errorf("Market Data gRPC address = %q, want default 127.0.0.1:9090", got.MarketDataGRPCAddress)
 			}
@@ -114,6 +118,38 @@ func TestLoadForUsesDistinctServiceAddresses(t *testing.T) {
 				t.Errorf("gRPC listen address = %q, want default 127.0.0.1:9090", got.GRPCAddress)
 			}
 		})
+	}
+}
+
+func TestLoadTrustedProxyCIDRs(t *testing.T) {
+	got, err := loadTrustedProxyCIDRs(lookup(map[string]string{
+		"CHIRYPTO_TRUSTED_PROXY_CIDRS": "10.0.0.0/8, 2001:db8::/32",
+	}))
+	if err != nil {
+		t.Fatalf("load trusted proxies: %v", err)
+	}
+	if len(got) != 2 || got[0].String() != "10.0.0.0/8" || got[1].String() != "2001:db8::/32" {
+		t.Fatalf("trusted proxies = %v", got)
+	}
+
+	for _, raw := range []string{"10.0.0.1", "10.0.0.0/8,", "10.0.0.0/8,10.0.0.0/8", "0.0.0.0/0", "not-a-cidr"} {
+		t.Run(raw, func(t *testing.T) {
+			if _, err := loadTrustedProxyCIDRs(lookup(map[string]string{"CHIRYPTO_TRUSTED_PROXY_CIDRS": raw})); err == nil {
+				t.Fatalf("invalid trusted proxy list %q was accepted", raw)
+			}
+		})
+	}
+}
+
+func TestLoadForAppliesTrustedProxyCIDRsToPublicHTTPServices(t *testing.T) {
+	for _, service := range []Service{API, Realtime} {
+		got, err := loadFor(lookup(map[string]string{"CHIRYPTO_TRUSTED_PROXY_CIDRS": "10.20.0.0/16"}), service)
+		if err != nil {
+			t.Fatalf("load %s config: %v", service, err)
+		}
+		if len(got.TrustedProxyCIDRs) != 1 || got.TrustedProxyCIDRs[0].String() != "10.20.0.0/16" {
+			t.Errorf("%s trusted proxy CIDRs = %v", service, got.TrustedProxyCIDRs)
+		}
 	}
 }
 
@@ -153,14 +189,14 @@ func TestLoadForValidatesMarketDataMetricsAddressAndRequiresItInProduction(t *te
 		"CHIRYPTO_ENVIRONMENT":             "test",
 		"CHIRYPTO_MARKETDATA_DATABASE_URL": "postgres://market:secret@localhost:5432/market_db?sslmode=disable",
 	}
-	for _, address := range []string{"", "not-an-address", "127.0.0.1:0", "127.0.0.1:65536"} {
+	for _, address := range []string{"", "not-an-address", "127.0.0.1:0", "127.0.0.1:65536", "0.0.0.0:9091", "8.8.8.8:9091"} {
 		values := make(map[string]string, len(base)+1)
 		for key, value := range base {
 			values[key] = value
 		}
 		values["CHIRYPTO_MARKETDATA_METRICS_ADDR"] = address
 		_, err := loadFor(lookup(values), MarketData)
-		if err == nil || err.Error() != "CHIRYPTO_MARKETDATA_METRICS_ADDR must be a host:port with a port between 1 and 65535" {
+		if err == nil || err.Error() != "CHIRYPTO_MARKETDATA_METRICS_ADDR must use a loopback or private host:port with a port between 1 and 65535" {
 			t.Errorf("metrics address %q error = %v, want validation error", address, err)
 		}
 	}
@@ -197,7 +233,7 @@ func TestLoadForRealtimeMetricsAddressAndProductionRequirement(t *testing.T) {
 	}
 
 	values["CHIRYPTO_REALTIME_METRICS_ADDR"] = "not-an-address"
-	if _, err := loadFor(lookup(values), Realtime); err == nil || err.Error() != "CHIRYPTO_REALTIME_METRICS_ADDR must be a host:port with a port between 1 and 65535" {
+	if _, err := loadFor(lookup(values), Realtime); err == nil || err.Error() != "CHIRYPTO_REALTIME_METRICS_ADDR must use a loopback or private host:port with a port between 1 and 65535" {
 		t.Fatalf("invalid realtime metrics address error = %v", err)
 	}
 
@@ -207,6 +243,91 @@ func TestLoadForRealtimeMetricsAddressAndProductionRequirement(t *testing.T) {
 	}), Realtime)
 	if err == nil || err.Error() != "CHIRYPTO_REALTIME_METRICS_ADDR must be set in production" {
 		t.Fatalf("missing production realtime metrics address error = %v", err)
+	}
+}
+
+func TestLoadForAPIMetricsAddressesAndProductionRequirements(t *testing.T) {
+	tests := []struct {
+		service       Service
+		httpEnv       string
+		metricsEnv    string
+		defaultMetric string
+	}{
+		{service: API, httpEnv: "CHIRYPTO_API_HTTP_ADDR", metricsEnv: "CHIRYPTO_API_METRICS_ADDR", defaultMetric: "127.0.0.1:9093"},
+		{service: AlertWorker, httpEnv: "CHIRYPTO_ALERTWORKER_HTTP_ADDR", metricsEnv: "CHIRYPTO_ALERTWORKER_METRICS_ADDR", defaultMetric: "127.0.0.1:9094"},
+	}
+
+	for _, tt := range tests {
+		t.Run(string(tt.service), func(t *testing.T) {
+			values := map[string]string{"CHIRYPTO_ENVIRONMENT": "test"}
+			got, err := loadFor(lookup(values), tt.service)
+			if err != nil {
+				t.Fatalf("load default metrics config: %v", err)
+			}
+			if got.MetricsAddress != tt.defaultMetric {
+				t.Fatalf("default metrics address = %q, want %q", got.MetricsAddress, tt.defaultMetric)
+			}
+
+			values[tt.metricsEnv] = "127.0.0.1:9199"
+			got, err = loadFor(lookup(values), tt.service)
+			if err != nil {
+				t.Fatalf("load configured metrics address: %v", err)
+			}
+			if got.MetricsAddress != "127.0.0.1:9199" {
+				t.Fatalf("configured metrics address = %q, want 127.0.0.1:9199", got.MetricsAddress)
+			}
+
+			for _, address := range []string{"0.0.0.0:9199", "8.8.8.8:9199"} {
+				values[tt.metricsEnv] = address
+				if _, err := loadFor(lookup(values), tt.service); err == nil || err.Error() != tt.metricsEnv+" must use a loopback or private host:port with a port between 1 and 65535" {
+					t.Errorf("public metrics address %q error = %v", address, err)
+				}
+			}
+
+			values[tt.metricsEnv] = "invalid"
+			if _, err := loadFor(lookup(values), tt.service); err == nil || err.Error() != tt.metricsEnv+" must use a loopback or private host:port with a port between 1 and 65535" {
+				t.Fatalf("invalid metrics address error = %v", err)
+			}
+
+			productionValues := map[string]string{
+				"CHIRYPTO_ENVIRONMENT": "production",
+				tt.httpEnv:             "127.0.0.1:8080",
+			}
+			if _, err := loadFor(lookup(productionValues), tt.service); err == nil || err.Error() != tt.metricsEnv+" must be set in production" {
+				t.Fatalf("missing production metrics address error = %v", err)
+			}
+		})
+	}
+}
+
+func TestLoadForValidatesOptionalPrivateOTLPTraceEndpoint(t *testing.T) {
+	values := map[string]string{
+		"CHIRYPTO_ENVIRONMENT": "test",
+		otelTraceEndpointEnv:   " 127.0.0.1:4317 ",
+	}
+	got, err := loadFor(lookup(values), API)
+	if err != nil {
+		t.Fatalf("load OTLP endpoint config: %v", err)
+	}
+	if got.OTLPTraceEndpoint != "127.0.0.1:4317" {
+		t.Fatalf("OTLP trace endpoint = %q, want 127.0.0.1:4317", got.OTLPTraceEndpoint)
+	}
+
+	for _, endpoint := range []string{"not-an-address", "0.0.0.0:4317", "8.8.8.8:4317"} {
+		values[otelTraceEndpointEnv] = endpoint
+		if _, err := loadFor(lookup(values), API); err == nil || err.Error() != otelTraceEndpointEnv+" must use a loopback or private host:port with a port between 1 and 65535" {
+			t.Errorf("invalid OTLP endpoint %q error = %v", endpoint, err)
+		}
+	}
+
+	productionValues := map[string]string{
+		"CHIRYPTO_ENVIRONMENT":      "production",
+		"CHIRYPTO_API_HTTP_ADDR":    "127.0.0.1:8080",
+		"CHIRYPTO_API_METRICS_ADDR": "127.0.0.1:9093",
+		otelTraceEndpointEnv:        "127.0.0.1:4317",
+	}
+	if _, err := loadFor(lookup(productionValues), API); err == nil || err.Error() != otelTraceEndpointEnv+" is supported only in development and test" {
+		t.Fatalf("production OTLP endpoint error = %v", err)
 	}
 }
 
@@ -380,10 +501,11 @@ func TestLoadForRequiresListenAddressInProduction(t *testing.T) {
 	values := map[string]string{
 		"CHIRYPTO_ENVIRONMENT":            "production",
 		"CHIRYPTO_API_HTTP_ADDR":          want,
+		"CHIRYPTO_API_METRICS_ADDR":       "127.0.0.1:9093",
 		"CHIRYPTO_API_DATABASE_URL":       "postgres://app:secret@postgres/app_db?sslmode=verify-full",
 		"CHIRYPTO_MARKETDATA_GRPC_TARGET": "marketdata:9090",
 		"CHIRYPTO_REDIS_URL":              "rediss://:secret@redis:6379/0",
-		"CHIRYPTO_NATS_URL":               "tls://nats:secret@nats:4222",
+		"CHIRYPTO_API_NATS_URL":           "tls://api:secret@nats:4222",
 	}
 	for key, value := range testGRPCClientTLSConfiguration() {
 		values[key] = value
@@ -407,10 +529,11 @@ func TestLoadForRequiresConfiguredJWTKeysInProduction(t *testing.T) {
 	values := map[string]string{
 		"CHIRYPTO_ENVIRONMENT":            "production",
 		"CHIRYPTO_API_HTTP_ADDR":          "0.0.0.0:8080",
+		"CHIRYPTO_API_METRICS_ADDR":       "127.0.0.1:9093",
 		"CHIRYPTO_API_DATABASE_URL":       "postgres://app:secret@postgres/app_db?sslmode=verify-full",
 		"CHIRYPTO_MARKETDATA_GRPC_TARGET": "marketdata:9090",
 		"CHIRYPTO_REDIS_URL":              "rediss://:secret@redis:6379/0",
-		"CHIRYPTO_NATS_URL":               "tls://nats:secret@nats:4222",
+		"CHIRYPTO_API_NATS_URL":           "tls://api:secret@nats:4222",
 	}
 	for key, value := range testGRPCClientTLSConfiguration() {
 		values[key] = value
@@ -526,9 +649,9 @@ func TestAlertWorkerRequiresDedicatedMarketDataGRPCMTLSInProduction(t *testing.T
 	values := map[string]string{
 		"CHIRYPTO_ENVIRONMENT":              "production",
 		"CHIRYPTO_ALERTWORKER_HTTP_ADDR":    "0.0.0.0:8083",
-		"CHIRYPTO_ALERTWORKER_METRICS_ADDR": "127.0.0.1:9093",
+		"CHIRYPTO_ALERTWORKER_METRICS_ADDR": "127.0.0.1:9094",
 		"CHIRYPTO_ALERTWORKER_DATABASE_URL": "postgres://alert:secret@postgres/alert_db?sslmode=verify-full",
-		"CHIRYPTO_NATS_URL":                 "tls://nats:secret@nats:4222",
+		"CHIRYPTO_ALERTWORKER_NATS_URL":     "tls://alertworker:secret@nats:4222",
 	}
 	if _, err := loadFor(lookup(values), AlertWorker); err == nil || err.Error() != "CHIRYPTO_MARKETDATA_GRPC_TARGET must be set in production" {
 		t.Fatalf("missing target error = %v", err)
@@ -568,7 +691,7 @@ func TestRealtimeRequiresPublicJWTVerificationKeysInProduction(t *testing.T) {
 		"CHIRYPTO_REALTIME_HTTP_ADDR":     "0.0.0.0:8082",
 		"CHIRYPTO_REALTIME_METRICS_ADDR":  "127.0.0.1:9092",
 		"CHIRYPTO_REDIS_URL":              "rediss://:secret@redis:6379/0",
-		"CHIRYPTO_NATS_URL":               "tls://nats:secret@nats:4222",
+		"CHIRYPTO_REALTIME_NATS_URL":      "tls://realtime:secret@nats:4222",
 		"CHIRYPTO_MARKETDATA_GRPC_TARGET": "marketdata:9090",
 	}
 	for key, value := range testRealtimeGRPCClientTLSConfiguration() {
@@ -586,7 +709,7 @@ func TestRealtimeRequiresProductionMarketDataGRPCAndMTLS(t *testing.T) {
 		"CHIRYPTO_REALTIME_HTTP_ADDR":    "0.0.0.0:8082",
 		"CHIRYPTO_REALTIME_METRICS_ADDR": "127.0.0.1:9092",
 		"CHIRYPTO_REDIS_URL":             "rediss://:secret@redis:6379/0",
-		"CHIRYPTO_NATS_URL":              "tls://nats:secret@nats:4222",
+		"CHIRYPTO_REALTIME_NATS_URL":     "tls://realtime:secret@nats:4222",
 	}
 	if _, err := loadFor(lookup(values), Realtime); err == nil || err.Error() != "CHIRYPTO_MARKETDATA_GRPC_TARGET must be set in production" {
 		t.Fatalf("missing target error = %v, want required Market Data gRPC target", err)
@@ -605,10 +728,11 @@ func TestLoadForRequiresRefreshDerivationKeysInProduction(t *testing.T) {
 	values := map[string]string{
 		"CHIRYPTO_ENVIRONMENT":            "production",
 		"CHIRYPTO_API_HTTP_ADDR":          "0.0.0.0:8080",
+		"CHIRYPTO_API_METRICS_ADDR":       "127.0.0.1:9093",
 		"CHIRYPTO_API_DATABASE_URL":       "postgres://app:secret@postgres/app_db?sslmode=verify-full",
 		"CHIRYPTO_MARKETDATA_GRPC_TARGET": "marketdata:9090",
 		"CHIRYPTO_REDIS_URL":              "rediss://:secret@redis:6379/0",
-		"CHIRYPTO_NATS_URL":               "tls://nats:secret@nats:4222",
+		"CHIRYPTO_API_NATS_URL":           "tls://api:secret@nats:4222",
 	}
 	for key, value := range testGRPCClientTLSConfiguration() {
 		values[key] = value
@@ -628,8 +752,8 @@ func TestLoadForBuildsDevelopmentDependencyURLsFromLocalCredentials(t *testing.T
 	values := map[string]string{
 		"CHIRYPTO_APP_DB_PASSWORD":    "app password",
 		"CHIRYPTO_REDIS_PASSWORD":     "redis password",
-		"CHIRYPTO_NATS_USER":          "local-user",
 		"CHIRYPTO_NATS_PASSWORD":      "nats password",
+		"CHIRYPTO_NATS_URL":           "nats://shared:password@nats.example.test:4222",
 		"CHIRYPTO_MARKET_DB_PASSWORD": "market-password",
 		"CHIRYPTO_ALERT_DB_PASSWORD":  "alert-password",
 	}
@@ -647,6 +771,10 @@ func TestLoadForBuildsDevelopmentDependencyURLsFromLocalCredentials(t *testing.T
 			t.Errorf("%s URL is invalid: %q, err=%v", name, rawURL, err)
 		}
 	}
+	apiNATSURL, err := url.Parse(got.NATSURL)
+	if err != nil || apiNATSURL.User.Username() != "chirypto_api" || apiNATSURL.Host != "127.0.0.1:4222" {
+		t.Errorf("API NATS identity = %q, want chirypto_api", got.NATSURL)
+	}
 	if got.GRPCAddress != "" {
 		t.Errorf("API gRPC listen address = %q, want empty", got.GRPCAddress)
 	}
@@ -660,6 +788,10 @@ func TestLoadForBuildsDevelopmentDependencyURLsFromLocalCredentials(t *testing.T
 	}
 	if realtime.DatabaseURL != "" || realtime.RedisURL == "" || realtime.NATSURL == "" {
 		t.Errorf("unexpected Realtime dependencies: database=%t redis=%t nats=%t", realtime.DatabaseURL != "", realtime.RedisURL != "", realtime.NATSURL != "")
+	}
+	realtimeNATSURL, err := url.Parse(realtime.NATSURL)
+	if err != nil || realtimeNATSURL.User.Username() != "chirypto_realtime" || realtimeNATSURL.Host != "127.0.0.1:4222" {
+		t.Errorf("Realtime NATS identity = %q, want chirypto_realtime", realtime.NATSURL)
 	}
 }
 
@@ -679,6 +811,7 @@ func TestProductionRejectsEmptyOrInsecureDependencyURLs(t *testing.T) {
 	values := map[string]string{
 		"CHIRYPTO_ENVIRONMENT":      "production",
 		"CHIRYPTO_API_HTTP_ADDR":    "0.0.0.0:8080",
+		"CHIRYPTO_API_METRICS_ADDR": "127.0.0.1:9093",
 		"CHIRYPTO_API_DATABASE_URL": " ",
 	}
 	if _, err := loadFor(lookup(values), API); err == nil || err.Error() != "CHIRYPTO_API_DATABASE_URL must be set in production" {
@@ -690,17 +823,32 @@ func TestProductionRejectsEmptyOrInsecureDependencyURLs(t *testing.T) {
 	}
 }
 
+func TestProductionRequiresServiceSpecificNATSURL(t *testing.T) {
+	values := map[string]string{
+		"CHIRYPTO_ENVIRONMENT":      "production",
+		"CHIRYPTO_API_HTTP_ADDR":    "0.0.0.0:8080",
+		"CHIRYPTO_API_METRICS_ADDR": "127.0.0.1:9093",
+		"CHIRYPTO_API_DATABASE_URL": "postgres://app:secret@postgres/app_db?sslmode=verify-full",
+		"CHIRYPTO_REDIS_URL":        "rediss://:secret@redis:6379/0",
+		"CHIRYPTO_NATS_URL":         "tls://shared:secret@nats:4222",
+	}
+	if _, err := loadFor(lookup(values), API); err == nil || err.Error() != "CHIRYPTO_API_NATS_URL must be set in production" {
+		t.Fatalf("shared production NATS URL error = %v, want required API-specific URL", err)
+	}
+}
+
 func TestLoadForRequiresProductionDependencyAndGRPCSettings(t *testing.T) {
 	apiValues := map[string]string{
-		"CHIRYPTO_ENVIRONMENT":   "production",
-		"CHIRYPTO_API_HTTP_ADDR": "0.0.0.0:8080",
+		"CHIRYPTO_ENVIRONMENT":      "production",
+		"CHIRYPTO_API_HTTP_ADDR":    "0.0.0.0:8080",
+		"CHIRYPTO_API_METRICS_ADDR": "127.0.0.1:9093",
 	}
 	if _, err := loadFor(lookup(apiValues), API); err == nil || err.Error() != "CHIRYPTO_API_DATABASE_URL must be set in production" {
 		t.Fatalf("API error = %v, want required database URL", err)
 	}
 	apiValues["CHIRYPTO_API_DATABASE_URL"] = "postgres://app:secret@postgres/app_db?sslmode=verify-full"
 	apiValues["CHIRYPTO_REDIS_URL"] = "rediss://:secret@redis:6379/0"
-	apiValues["CHIRYPTO_NATS_URL"] = "tls://nats:secret@nats:4222"
+	apiValues["CHIRYPTO_API_NATS_URL"] = "tls://api:secret@nats:4222"
 	if _, err := loadFor(lookup(apiValues), API); err == nil || err.Error() != "CHIRYPTO_MARKETDATA_GRPC_TARGET must be set in production" {
 		t.Fatalf("API error = %v, want required Market Data gRPC target", err)
 	}
@@ -718,10 +866,10 @@ func TestLoadForRequiresProductionDependencyAndGRPCSettings(t *testing.T) {
 	marketValues := map[string]string{
 		"CHIRYPTO_ENVIRONMENT":             "production",
 		"CHIRYPTO_MARKETDATA_HTTP_ADDR":    "0.0.0.0:8081",
-		"CHIRYPTO_MARKETDATA_METRICS_ADDR": "0.0.0.0:9091",
+		"CHIRYPTO_MARKETDATA_METRICS_ADDR": "127.0.0.1:9091",
 		"CHIRYPTO_MARKETDATA_DATABASE_URL": "postgres://market:secret@postgres/market_db?sslmode=verify-full",
 		"CHIRYPTO_REDIS_URL":               "rediss://:secret@redis:6379/0",
-		"CHIRYPTO_NATS_URL":                "tls://nats:secret@nats:4222",
+		"CHIRYPTO_MARKETDATA_NATS_URL":     "tls://marketdata:secret@nats:4222",
 	}
 	if _, err := loadFor(lookup(marketValues), MarketData); err == nil || err.Error() != "CHIRYPTO_MARKETDATA_GRPC_ADDR must be set in production" {
 		t.Fatalf("Market Data error = %v, want required gRPC address", err)
@@ -741,7 +889,7 @@ func TestLoadForRequiresProductionDependencyAndGRPCSettings(t *testing.T) {
 	realtimeValues := map[string]string{
 		"CHIRYPTO_ENVIRONMENT":           "production",
 		"CHIRYPTO_REALTIME_HTTP_ADDR":    "0.0.0.0:8082",
-		"CHIRYPTO_REALTIME_METRICS_ADDR": "0.0.0.0:9092",
+		"CHIRYPTO_REALTIME_METRICS_ADDR": "127.0.0.1:9092",
 	}
 	if _, err := loadFor(lookup(realtimeValues), Realtime); err == nil || err.Error() != "CHIRYPTO_REDIS_URL must be set in production" {
 		t.Fatalf("Realtime error = %v, want required Redis URL", err)

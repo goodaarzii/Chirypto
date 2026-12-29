@@ -77,9 +77,9 @@ SET price = EXCLUDED.price,
 WHERE latest_quotes.event_time < EXCLUDED.event_time;
 
 -- name: CreateMarketOutboxEvent :exec
-INSERT INTO market_outbox_events (id, event_type, occurred_at, event_body)
+INSERT INTO market_outbox_events (id, event_type, occurred_at, event_body, traceparent)
 VALUES (
-    sqlc.arg(id), sqlc.arg(event_type), sqlc.arg(occurred_at), sqlc.arg(event_body)::jsonb
+    sqlc.arg(id), sqlc.arg(event_type), sqlc.arg(occurred_at), sqlc.arg(event_body)::jsonb, sqlc.arg(traceparent)
 );
 
 -- name: ClaimMarketOutboxEvents :many
@@ -99,7 +99,7 @@ SET lease_token = sqlc.arg(lease_token),
     attempts = event.attempts + 1
 FROM claimable
 WHERE event.id = claimable.id
-RETURNING event.id, event.event_type, event.occurred_at, event.event_body, event.attempts;
+RETURNING event.id, event.event_type, event.occurred_at, event.event_body, event.traceparent, event.attempts;
 
 -- name: MarkMarketOutboxEventPublished :execrows
 UPDATE market_outbox_events

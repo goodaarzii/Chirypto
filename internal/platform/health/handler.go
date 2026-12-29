@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/goodaarzii/Chirypto/internal/platform/httpmiddleware"
+	"github.com/goodaarzii/Chirypto/internal/platform/logging"
 )
 
 const readinessTimeout = 2 * time.Second
@@ -59,6 +60,6 @@ func writeResponse(logger *slog.Logger, w http.ResponseWriter, status int, body 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	if _, err := w.Write([]byte(body)); err != nil {
-		logger.Warn("could not write health response", "error", err)
+		logger.Warn("could not write health response", "error_category", logging.SafeErrorCategory(err))
 	}
 }

@@ -23,7 +23,8 @@ func TestRuleOutboxRelayPublishesAndMarksOnlyAfterPublisherReturns(t *testing.T)
 	}
 	for index, event := range []RuleOutboxEvent{first, second} {
 		call := publisher.calls[index]
-		if call.subject != event.EventType || call.messageID != event.ID.String() || string(call.body) != string(event.Body) {
+		if call.subject != event.EventType || call.messageID != event.ID.String() ||
+			string(call.body) != string(event.Body) || call.traceParent != event.TraceParent {
 			t.Errorf("publish call %d=%+v, want event %s", index, call, event.ID)
 		}
 		if store.published[index].eventID != event.ID || store.published[index].claimID != store.claimID {
@@ -100,6 +101,7 @@ func pendingRuleEvent(t *testing.T, attempts int32) RuleOutboxEvent {
 	if err != nil {
 		t.Fatal(err)
 	}
+	event.TraceParent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 	event.Attempts = attempts
 	return event
 }
@@ -157,9 +159,10 @@ type ruleOutboxRetry struct {
 }
 
 type rulePublishCall struct {
-	subject   string
-	messageID string
-	body      []byte
+	subject     string
+	messageID   string
+	body        []byte
+	traceParent string
 }
 
 type ruleEventPublisherStub struct {
@@ -167,7 +170,7 @@ type ruleEventPublisherStub struct {
 	err   error
 }
 
-func (p *ruleEventPublisherStub) Publish(_ context.Context, subject, messageID string, body []byte) error {
-	p.calls = append(p.calls, rulePublishCall{subject: subject, messageID: messageID, body: append([]byte(nil), body...)})
+func (p *ruleEventPublisherStub) PublishWithTraceParent(_ context.Context, subject, messageID string, body []byte, traceParent string) error {
+	p.calls = append(p.calls, rulePublishCall{subject: subject, messageID: messageID, body: append([]byte(nil), body...), traceParent: traceParent})
 	return p.err
 }

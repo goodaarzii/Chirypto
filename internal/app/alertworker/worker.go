@@ -20,6 +20,35 @@ type PullConsumer interface {
 	Fetch(context.Context, int, time.Duration) ([]Delivery, error)
 }
 
+type ProcessingOutcome uint8
+
+const (
+	ProcessingSucceeded ProcessingOutcome = iota + 1
+	ProcessingFailed
+	ProcessingCanceled
+)
+
+type RetryOutcome uint8
+
+const (
+	RetryScheduled RetryOutcome = iota + 1
+	RetryFailed
+	RetryDeadLettered
+)
+
+type AcknowledgementOutcome uint8
+
+const (
+	AcknowledgementSucceeded AcknowledgementOutcome = iota + 1
+	AcknowledgementFailed
+)
+
+type MetricsObserver interface {
+	ObserveProcessing(time.Duration, ProcessingOutcome)
+	ObserveRetry(RetryOutcome)
+	ObserveAcknowledgement(AcknowledgementOutcome)
+}
+
 type WorkerConfig struct {
 	BatchSize             int
 	FetchWait             time.Duration
@@ -50,20 +79,25 @@ type Worker struct {
 	processor *Processor
 	config    WorkerConfig
 	onError   func(error)
+	metrics   MetricsObserver
 }
 
-func NewWorker(consumer PullConsumer, processor *Processor, config WorkerConfig, onError func(error)) (*Worker, error) {
+func NewWorker(consumer PullConsumer, processor *Processor, config WorkerConfig, onError func(error), metrics ...MetricsObserver) (*Worker, error) {
 	if consumer == nil || processor == nil || onError == nil || config.BatchSize < 1 || config.BatchSize > 100 ||
 		config.FetchWait <= 0 || config.FetchWait > 30*time.Second || config.RetryDelay <= 0 ||
 		config.RetryMax < config.RetryDelay || config.MaxDeliveryAttempts < 1 ||
 		config.ProcessTimeout <= 0 || config.AckTimeout <= 0 || config.ErrorBackoff <= 0 || config.InboxRetention <= 0 ||
-		config.InboxCleanupInterval <= 0 || config.InboxCleanupBatchSize < 1 || config.InboxCleanupBatchSize > 10000 {
+		config.InboxCleanupInterval <= 0 || config.InboxCleanupBatchSize < 1 || config.InboxCleanupBatchSize > 10000 || len(metrics) > 1 {
 		return nil, errors.New("alert worker configuration is invalid")
 	}
 	if config.Now == nil {
 		config.Now = time.Now
 	}
-	return &Worker{consumer: consumer, processor: processor, config: config, onError: onError}, nil
+	var metricsObserver MetricsObserver
+	if len(metrics) == 1 {
+		metricsObserver = metrics[0]
+	}
+	return &Worker{consumer: consumer, processor: processor, config: config, onError: onError, metrics: metricsObserver}, nil
 }
 
 func (w *Worker) Run(ctx context.Context) error {
@@ -113,54 +147,111 @@ func (w *Worker) Run(ctx context.Context) error {
 				w.onError(errors.New("alert worker consumer returned a nil delivery"))
 				continue
 			}
-			if err := ctx.Err(); err != nil {
+			if !w.processDelivery(ctx, delivery) {
 				return nil
 			}
-			subject, body := delivery.Subject(), delivery.Data()
-			processCtx, cancelProcess := context.WithTimeout(ctx, w.config.ProcessTimeout)
-			processErr := w.processor.Process(processCtx, subject, body)
-			cancelProcess()
-			if processErr != nil {
-				if ctx.Err() != nil {
-					return nil
-				}
-				deliveryCount := delivery.DeliveryCount()
-				if deliveryCount == 0 {
-					deliveryCount = 1
-				}
-				if deliveryCount >= w.config.MaxDeliveryAttempts {
-					deadLetterCtx, cancelDeadLetter := context.WithTimeout(ctx, w.config.AckTimeout)
-					deadLetterErr := w.processor.DeadLetter(deadLetterCtx, subject, body, deliveryCount, workerFailureCode(processErr), w.config.Now().UTC())
-					cancelDeadLetter()
-					if deadLetterErr == nil {
-						if termErr := delivery.Term(); termErr == nil {
-							w.onError(processErr)
-							continue
-						} else {
-							deadLetterErr = fmt.Errorf("terminate dead-lettered alert event: %w", termErr)
-						}
-					}
-					if nakErr := delivery.NakWithDelay(w.config.RetryMax); nakErr != nil {
-						w.onError(errors.Join(processErr, deadLetterErr, fmt.Errorf("negative acknowledge failed alert event: %w", nakErr)))
-					} else {
-						w.onError(errors.Join(processErr, deadLetterErr))
-					}
-					continue
-				}
-				delay := retryDelay(w.config.RetryDelay, w.config.RetryMax, deliveryCount)
-				if nakErr := delivery.NakWithDelay(delay); nakErr != nil {
-					w.onError(errors.Join(processErr, fmt.Errorf("negatively acknowledge alert event: %w", nakErr)))
-				} else {
-					w.onError(processErr)
-				}
-				continue
-			}
-			ackCtx, cancelAck := context.WithTimeout(ctx, w.config.AckTimeout)
-			if err := delivery.Ack(ackCtx); err != nil {
-				w.onError(fmt.Errorf("acknowledge alert worker event: %w", err))
-			}
-			cancelAck()
 		}
+	}
+}
+
+func (w *Worker) processDelivery(ctx context.Context, delivery Delivery) bool {
+	eventCtx := ctx
+	finishTrace := func(error) {}
+	if traced, ok := delivery.(interface {
+		TraceContext() context.Context
+		FinishTrace(error)
+	}); ok {
+		if tracedCtx := traced.TraceContext(); tracedCtx != nil {
+			eventCtx = tracedCtx
+		}
+		finishTrace = traced.FinishTrace
+	}
+	var traceErr error
+	defer func() { finishTrace(traceErr) }()
+	if err := ctx.Err(); err != nil {
+		traceErr = err
+		return false
+	}
+	subject, body := delivery.Subject(), delivery.Data()
+	processCtx, cancelProcess := context.WithTimeout(eventCtx, w.config.ProcessTimeout)
+	processStarted := time.Now()
+	processErr := w.processor.Process(processCtx, subject, body)
+	processDuration := time.Since(processStarted)
+	cancelProcess()
+	if processErr != nil {
+		traceErr = processErr
+		if ctx.Err() != nil {
+			w.observeProcessing(processDuration, ProcessingCanceled)
+			return false
+		}
+		w.observeProcessing(processDuration, ProcessingFailed)
+		deliveryCount := delivery.DeliveryCount()
+		if deliveryCount == 0 {
+			deliveryCount = 1
+		}
+		if deliveryCount >= w.config.MaxDeliveryAttempts {
+			deadLetterCtx, cancelDeadLetter := context.WithTimeout(ctx, w.config.AckTimeout)
+			deadLetterErr := w.processor.DeadLetter(deadLetterCtx, subject, body, deliveryCount, workerFailureCode(processErr), w.config.Now().UTC())
+			cancelDeadLetter()
+			if deadLetterErr == nil {
+				if termErr := delivery.Term(); termErr == nil {
+					w.observeRetry(RetryDeadLettered)
+					w.onError(processErr)
+					return true
+				} else {
+					deadLetterErr = fmt.Errorf("terminate dead-lettered alert event: %w", termErr)
+				}
+			}
+			if nakErr := delivery.NakWithDelay(w.config.RetryMax); nakErr != nil {
+				w.observeRetry(RetryFailed)
+				traceErr = errors.Join(processErr, deadLetterErr, nakErr)
+				w.onError(errors.Join(processErr, deadLetterErr, fmt.Errorf("negative acknowledge failed alert event: %w", nakErr)))
+			} else {
+				w.observeRetry(RetryScheduled)
+				traceErr = errors.Join(processErr, deadLetterErr)
+				w.onError(errors.Join(processErr, deadLetterErr))
+			}
+			return true
+		}
+		delay := retryDelay(w.config.RetryDelay, w.config.RetryMax, deliveryCount)
+		if nakErr := delivery.NakWithDelay(delay); nakErr != nil {
+			w.observeRetry(RetryFailed)
+			traceErr = errors.Join(processErr, nakErr)
+			w.onError(errors.Join(processErr, fmt.Errorf("negatively acknowledge alert event: %w", nakErr)))
+		} else {
+			w.observeRetry(RetryScheduled)
+			w.onError(processErr)
+		}
+		return true
+	}
+	w.observeProcessing(processDuration, ProcessingSucceeded)
+	ackCtx, cancelAck := context.WithTimeout(eventCtx, w.config.AckTimeout)
+	if err := delivery.Ack(ackCtx); err != nil {
+		traceErr = err
+		w.observeAcknowledgement(AcknowledgementFailed)
+		w.onError(fmt.Errorf("acknowledge alert worker event: %w", err))
+	} else {
+		w.observeAcknowledgement(AcknowledgementSucceeded)
+	}
+	cancelAck()
+	return true
+}
+
+func (w *Worker) observeProcessing(duration time.Duration, outcome ProcessingOutcome) {
+	if w.metrics != nil {
+		w.metrics.ObserveProcessing(duration, outcome)
+	}
+}
+
+func (w *Worker) observeRetry(outcome RetryOutcome) {
+	if w.metrics != nil {
+		w.metrics.ObserveRetry(outcome)
+	}
+}
+
+func (w *Worker) observeAcknowledgement(outcome AcknowledgementOutcome) {
+	if w.metrics != nil {
+		w.metrics.ObserveAcknowledgement(outcome)
 	}
 }
 

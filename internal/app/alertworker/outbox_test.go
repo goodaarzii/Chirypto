@@ -25,7 +25,8 @@ func TestOutboxRelayPublishesAndMarksOnlyAfterBrokerAcknowledgement(t *testing.T
 	}
 	for index, event := range []appalert.WorkerOutboxEvent{first, second} {
 		call := publisher.calls[index]
-		if call.subject != event.EventType || call.messageID != event.ID.String() || string(call.body) != string(event.Body) {
+		if call.subject != event.EventType || call.messageID != event.ID.String() ||
+			string(call.body) != string(event.Body) || call.traceParent != event.TraceParent {
 			t.Errorf("publish call %d=%+v", index, call)
 		}
 		if store.published[index].eventID != event.ID || store.published[index].claimID != store.claimID {
@@ -105,6 +106,7 @@ func pendingWorkerOutboxEvent(t *testing.T, attempts int32) appalert.WorkerOutbo
 	if err != nil {
 		t.Fatal(err)
 	}
+	trigger.TraceParent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 	trigger.Attempts = attempts
 	return trigger
 }
@@ -158,9 +160,10 @@ type workerOutboxRetry struct {
 }
 
 type workerEventPublishCall struct {
-	subject   string
-	messageID string
-	body      []byte
+	subject     string
+	messageID   string
+	body        []byte
+	traceParent string
 }
 
 type workerEventPublisherStub struct {
@@ -168,7 +171,7 @@ type workerEventPublisherStub struct {
 	err   error
 }
 
-func (p *workerEventPublisherStub) Publish(_ context.Context, subject, messageID string, body []byte) error {
-	p.calls = append(p.calls, workerEventPublishCall{subject: subject, messageID: messageID, body: append([]byte(nil), body...)})
+func (p *workerEventPublisherStub) PublishWithTraceParent(_ context.Context, subject, messageID string, body []byte, traceParent string) error {
+	p.calls = append(p.calls, workerEventPublishCall{subject: subject, messageID: messageID, body: append([]byte(nil), body...), traceParent: traceParent})
 	return p.err
 }

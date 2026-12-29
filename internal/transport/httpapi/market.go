@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/goodaarzii/Chirypto/internal/app/marketread"
 	"github.com/goodaarzii/Chirypto/internal/market"
 	"github.com/goodaarzii/Chirypto/internal/platform/apierror"
+	"github.com/goodaarzii/Chirypto/internal/platform/httpmiddleware"
 	"github.com/goodaarzii/Chirypto/internal/transport/marketgrpc"
 )
 
@@ -25,6 +27,8 @@ const (
 	marketMaximumPageSize = marketread.MaximumPageSize
 	marketMaximumOffset   = marketread.MaximumPageOffset
 	marketMaximumSearch   = marketread.MaximumSearchSize
+	marketRequestLimit    = 120
+	marketRequestWindow   = time.Minute
 )
 
 type MarketReadClient interface {
@@ -39,19 +43,52 @@ type MarketReadClient interface {
 type MarketHandler struct {
 	client               MarketReadClient
 	publicDisplayEnabled bool
+	limiter              RateLimiter
+	trustedProxyCIDRs    []netip.Prefix
 }
 
-func NewMarketHandler(client MarketReadClient, publicDisplayEnabled bool) *MarketHandler {
-	return &MarketHandler{client: client, publicDisplayEnabled: publicDisplayEnabled}
+func NewMarketHandler(client MarketReadClient, publicDisplayEnabled bool, limiter RateLimiter, trustedProxyCIDRs []netip.Prefix) *MarketHandler {
+	return &MarketHandler{
+		client: client, publicDisplayEnabled: publicDisplayEnabled, limiter: limiter, trustedProxyCIDRs: trustedProxyCIDRs,
+	}
 }
 
 func (h *MarketHandler) RegisterRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("/api/v1/market/overview", h.overview)
-	mux.HandleFunc("/api/v1/market/assets", h.assets)
-	mux.HandleFunc("/api/v1/market/assets/{asset_id}", h.asset)
-	mux.HandleFunc("/api/v1/market/assets/{asset_id}/quote", h.quote)
-	mux.HandleFunc("/api/v1/market/assets/{asset_id}/candles", h.candles)
-	mux.HandleFunc("/api/v1/market/movers", h.movers)
+	mux.HandleFunc("/api/v1/market/overview", h.limitRequests(h.overview))
+	mux.HandleFunc("/api/v1/market/assets", h.limitRequests(h.assets))
+	mux.HandleFunc("/api/v1/market/assets/{asset_id}", h.limitRequests(h.asset))
+	mux.HandleFunc("/api/v1/market/assets/{asset_id}/quote", h.limitRequests(h.quote))
+	mux.HandleFunc("/api/v1/market/assets/{asset_id}/candles", h.limitRequests(h.candles))
+	mux.HandleFunc("/api/v1/market/movers", h.limitRequests(h.movers))
+}
+
+func (h *MarketHandler) limitRequests(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			next(w, r)
+			return
+		}
+		if h.limiter == nil {
+			writeFault(w, r, apierror.ServiceUnavailable, errors.New("market rate limiter is unavailable"))
+			return
+		}
+		clientIP, ok := httpmiddleware.ClientIP(r.RemoteAddr, r.Header.Values("X-Forwarded-For"), h.trustedProxyCIDRs)
+		if !ok {
+			writeFault(w, r, apierror.ServiceUnavailable, errors.New("market client address is unavailable"))
+			return
+		}
+		allowed, err := h.limiter.Allow(r.Context(), rateLimitKey("market-ip", clientIP.String()), marketRequestLimit, marketRequestWindow)
+		if err != nil {
+			writeFault(w, r, apierror.ServiceUnavailable, err)
+			return
+		}
+		if !allowed {
+			w.Header().Set("Retry-After", strconv.Itoa(int(marketRequestWindow/time.Second)))
+			writeFault(w, r, apierror.RateLimited, nil)
+			return
+		}
+		next(w, r)
+	}
 }
 
 func (h *MarketHandler) overview(w http.ResponseWriter, r *http.Request) {

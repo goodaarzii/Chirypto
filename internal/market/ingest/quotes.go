@@ -20,10 +20,11 @@ const (
 )
 
 type QuoteEvent struct {
-	ID         uuid.UUID
-	EventType  string
-	OccurredAt time.Time
-	Body       []byte
+	ID          uuid.UUID
+	EventType   string
+	OccurredAt  time.Time
+	Body        []byte
+	TraceParent string
 }
 
 func (e QuoteEvent) Validate() error {

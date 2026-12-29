@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -20,6 +21,7 @@ type Realtime struct {
 	handshakes        metric.Int64Counter
 	inboundMessages   metric.Int64Counter
 	quoteDeliveries   metric.Int64Counter
+	nats              *natsMetrics
 }
 
 func NewRealtime() (*Realtime, http.Handler, error) {
@@ -55,6 +57,9 @@ func NewRealtime() (*Realtime, http.Handler, error) {
 	); err != nil {
 		return nil, nil, closeMeterProvider(provider, err)
 	}
+	if metrics.nats, err = newNATSMetrics(meter); err != nil {
+		return nil, nil, closeMeterProvider(provider, err)
+	}
 	return metrics, promhttp.HandlerFor(registry, promhttp.HandlerOpts{}), nil
 }
 
@@ -66,6 +71,12 @@ func (m *Realtime) Shutdown(ctx context.Context) error {
 		return errors.New("realtime metrics shutdown context is required")
 	}
 	return m.provider.Shutdown(ctx)
+}
+
+func (m *Realtime) ObserveNATS(operation, outcome string, duration time.Duration) {
+	if m != nil {
+		m.nats.observe(operation, outcome, duration)
+	}
 }
 
 func (m *Realtime) RecordHandshake(outcome string) {

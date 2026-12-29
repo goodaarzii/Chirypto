@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -35,6 +36,28 @@ func TestRegisterReturnsNoStoreBearerTokenResponse(t *testing.T) {
 	}
 	if service.registerCalls != 1 {
 		t.Fatalf("register calls = %d, want 1", service.registerCalls)
+	}
+}
+
+func TestLoginIPBudgetUsesTrustedForwardedAddress(t *testing.T) {
+	limiter := &fakeRateLimiter{allowed: true}
+	mux := http.NewServeMux()
+	NewAuthHandlerWithTrustedProxies(
+		&fakeAuthService{loginPair: testTokenPair()}, limiter, []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
+	).RegisterRoutes(mux)
+
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"email":"person@example.com","password":"a sufficiently long password"}`))
+	request.RemoteAddr = "10.0.0.8:8080"
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("X-Forwarded-For", "203.0.113.7")
+	response := httptest.NewRecorder()
+	mux.ServeHTTP(response, request)
+
+	if response.Code != http.StatusOK {
+		t.Fatalf("login status = %d, want %d: %s", response.Code, http.StatusOK, response.Body.String())
+	}
+	if len(limiter.keys) == 0 || limiter.keys[0] != rateLimitKey("login-ip", "203.0.113.7") {
+		t.Fatalf("login IP rate-limit keys = %v, want first key for trusted client", limiter.keys)
 	}
 }
 
@@ -327,6 +350,11 @@ func TestProfileRouteRequiresAuthentication(t *testing.T) {
 	if response.Code != http.StatusUnauthorized || response.Header().Get("WWW-Authenticate") == "" {
 		t.Fatalf("unauthenticated profile status=%d challenge=%q body=%s", response.Code, response.Header().Get("WWW-Authenticate"), response.Body.String())
 	}
+	response = serveAuthRequest(t, &fakeAuthService{}, &fakeRateLimiter{allowed: true}, http.MethodGet,
+		"/api/v1/me/profile", "", "", nil)
+	if response.Code != http.StatusUnauthorized || response.Header().Get("WWW-Authenticate") == "" {
+		t.Fatalf("unauthenticated self profile status=%d challenge=%q body=%s", response.Code, response.Header().Get("WWW-Authenticate"), response.Body.String())
+	}
 }
 
 func TestProfileRouteEnforcesOwnerAndReturnsCurrentProfile(t *testing.T) {
@@ -351,6 +379,14 @@ func TestProfileRouteEnforcesOwnerAndReturnsCurrentProfile(t *testing.T) {
 	}
 	if service.profileOwnerID != ownerID || service.profileTargetID != ownerID {
 		t.Fatalf("profile owner/target = %s/%s, want authenticated user %s", service.profileOwnerID, service.profileTargetID, ownerID)
+	}
+	selfProfile := serveAuthRequest(t, service, &fakeRateLimiter{allowed: true}, http.MethodGet,
+		"/api/v1/me/profile", "", "", headers)
+	if selfProfile.Code != http.StatusOK || selfProfile.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("self profile status=%d cache-control=%q body=%s", selfProfile.Code, selfProfile.Header().Get("Cache-Control"), selfProfile.Body.String())
+	}
+	if service.profileOwnerID != ownerID || service.profileTargetID != ownerID {
+		t.Fatalf("self profile owner/target = %s/%s, want authenticated user %s", service.profileOwnerID, service.profileTargetID, ownerID)
 	}
 
 	crossUser := serveAuthRequest(t, service, &fakeRateLimiter{allowed: true}, http.MethodGet,
@@ -557,6 +593,45 @@ func TestSessionRoutesRequireAuthentication(t *testing.T) {
 		if response.Code != http.StatusUnauthorized || response.Header().Get("WWW-Authenticate") == "" {
 			t.Errorf("%s %s status=%d challenge=%q", test.method, test.path, response.Code, response.Header().Get("WWW-Authenticate"))
 		}
+	}
+	for _, test := range []struct {
+		method string
+		path   string
+	}{{method: http.MethodGet, path: "/api/v1/me/sessions"},
+		{method: http.MethodDelete, path: "/api/v1/me/sessions/" + sessionID.String()}} {
+		response := serveAuthRequest(t, &fakeAuthService{}, &fakeRateLimiter{allowed: true}, test.method, test.path, "", "", nil)
+		if response.Code != http.StatusUnauthorized || response.Header().Get("WWW-Authenticate") == "" {
+			t.Errorf("%s %s status=%d challenge=%q", test.method, test.path, response.Code, response.Header().Get("WWW-Authenticate"))
+		}
+	}
+}
+
+func TestSelfSessionRoutesDeriveOwnerFromAuthenticatedPrincipal(t *testing.T) {
+	ownerID, currentID, revokedID := uuid.New(), uuid.New(), uuid.New()
+	service := &fakeAuthService{
+		claims: identity.AccessClaims{UserID: ownerID, SessionID: currentID},
+		sessionPage: identity.SessionPage{
+			Sessions: []identity.Session{{ID: currentID, CreatedAt: time.Now().UTC(), LastUsedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(identity.SessionLifetime).UTC()}},
+			Limit:    identity.DefaultSessionPageSize,
+			Offset:   0,
+		},
+	}
+	headers := http.Header{"Authorization": []string{"Bearer access-secret"}}
+	listed := serveAuthRequest(t, service, &fakeRateLimiter{allowed: true}, http.MethodGet, "/api/v1/me/sessions?limit=25&offset=0", "", "", headers)
+	if listed.Code != http.StatusOK || listed.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("self session list status=%d cache-control=%q body=%s", listed.Code, listed.Header().Get("Cache-Control"), listed.Body.String())
+	}
+	if service.sessionOwnerID != ownerID || service.sessionTargetID != ownerID || service.sessionLimit != 25 || service.sessionOffset != 0 {
+		t.Fatalf("self session list owner/target/page = %s/%s/%d/%d", service.sessionOwnerID, service.sessionTargetID, service.sessionLimit, service.sessionOffset)
+	}
+
+	revoked := serveAuthRequest(t, service, &fakeRateLimiter{allowed: true}, http.MethodDelete,
+		"/api/v1/me/sessions/"+revokedID.String(), "", "", headers)
+	if revoked.Code != http.StatusNoContent {
+		t.Fatalf("self session revoke status=%d body=%s", revoked.Code, revoked.Body.String())
+	}
+	if service.revokeOwnerID != ownerID || service.revokeTargetID != ownerID || service.revokeSessionID != revokedID {
+		t.Fatalf("self session revoke owner/target/session = %s/%s/%s", service.revokeOwnerID, service.revokeTargetID, service.revokeSessionID)
 	}
 }
 

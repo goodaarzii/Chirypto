@@ -37,7 +37,7 @@ func TestLiveNATSQuoteReachesSubscribedWebSocket(t *testing.T) {
 	t.Cleanup(func() { _ = natsClient.Close() })
 
 	subscriptionErrors := make(chan error, 1)
-	unsubscribe, err := natsClient.Subscribe(ctx, messaging.MarketQuoteUpdatedSubject, func(body []byte) {
+	unsubscribe, err := natsClient.Subscribe(ctx, messaging.MarketQuoteUpdatedSubject, func(_ context.Context, body []byte) {
 		quote, err := apprealtime.DecodeQuoteEvent(body)
 		if err == nil {
 			err = hub.Publish(quote)

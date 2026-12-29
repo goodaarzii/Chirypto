@@ -10,6 +10,14 @@ The current backend slice provides:
 | `POST` | `/api/v1/auth/login` | Verify credentials and create a session |
 | `POST` | `/api/v1/auth/refresh` | Rotate or recover the matching idempotent refresh result |
 | `POST` | `/api/v1/auth/logout` | Revoke the session family identified by the bearer access token |
+| `POST` | `/api/v1/auth/browser/register` | Register a browser session using an HttpOnly refresh cookie |
+| `POST` | `/api/v1/auth/browser/login` | Start a browser session using an HttpOnly refresh cookie |
+| `POST` | `/api/v1/auth/browser/csrf` | Issue an in-memory synchronizer token for a refresh cookie |
+| `POST` | `/api/v1/auth/browser/refresh` | Rotate the browser refresh cookie with CSRF and idempotency checks |
+| `POST` | `/api/v1/auth/browser/logout` | Revoke the browser session and clear its refresh cookie |
+| `GET` | `/api/v1/me/profile` | Read the authenticated user's account profile |
+| `GET` | `/api/v1/me/sessions` | List a bounded page of the authenticated user's active sessions |
+| `DELETE` | `/api/v1/me/sessions/{session_id}` | Revoke one owned session identified by its resource ID |
 | `POST` | `/api/v1/me/realtime/ticket` | Issue a short-lived, single-use browser WebSocket ticket |
 | `GET` | `/api/v1/me/preferences` | Read the authenticated user's typed preferences |
 | `PUT` | `/api/v1/me/preferences` | Replace all of the authenticated user's typed preferences |
@@ -28,21 +36,21 @@ The current backend slice provides:
 
 ## Self-service API direction (partially implemented)
 
-The existing profile, legacy preference, and session routes include `{user_id}` in the path. The API validates the bearer token and rejects a path ID that does not match the authenticated principal; the path ID is not treated as authorization. New `/api/v1/me/watchlists` and `/api/v1/me/preferences` routes derive ownership from the validated principal. The proposed `/api/v1/me/profile` and `/api/v1/me/sessions` contract remains future work; see [ADR 0006](decisions/0006-self-service-api-identity.md).
+The existing profile, legacy preference, and session routes include `{user_id}` in the path. The API validates the bearer token and rejects a path ID that does not match the authenticated principal; the path ID is not treated as authorization. The `/api/v1/me/profile`, `/api/v1/me/preferences`, `/api/v1/me/sessions`, and `/api/v1/me/watchlists` routes derive ownership from the validated principal. The legacy ID-based routes remain compatible; see [ADR 0032](decisions/0032-self-service-profile-and-session-routes.md) and [ADR 0006](decisions/0006-self-service-api-identity.md).
 
-Before a frontend builds profile or session flows against these APIs, settle and implement the remaining self-service contract. The proposed routes are `/api/v1/me/profile` and `/api/v1/me/sessions` (with `/api/v1/me/sessions/{session_id}` for revocation); the server derives the user ID from the validated token/session context, so the client sends no separate user ID. Keep resource identifiers such as `session_id` when they identify the object being operated on, and enforce ownership server-side. Add the new routes compatibly, update OpenAPI and tests, and make any deprecation of the existing `/users/{user_id}/...` routes a deliberate contract decision.
+`GET /api/v1/me/profile`, `GET /api/v1/me/sessions`, and `DELETE /api/v1/me/sessions/{session_id}` are implemented compatibly. The server derives ownership from the validated principal; `session_id` identifies only the selected session, and repository operations remain owner-scoped. The older `/users/{user_id}/...` routes remain available pending a separate deprecation decision.
 
 Administrative operations on other users are a separate future capability: use a clearly administrative route boundary and explicit server-side role/permission checks, with audit coverage. Do not add admin endpoints or roles without a concrete requirement, and never rely on a user ID in the request as proof of authorization.
 
-Registration and login return a short-lived access JWT and an opaque refresh token in a `Cache-Control: no-store` JSON response. Logout requires `Authorization: Bearer <access-token>`. Refresh requires a JSON `refresh_token` and an `Idempotency-Key` header containing a client-generated UUID v4. A client must persist and reuse the same idempotency key when retrying that refresh attempt.
+The native JSON registration and login routes return a short-lived access JWT and opaque refresh token in a `Cache-Control: no-store` response. They remain available to native clients and API tooling. Browser clients use only the `/auth/browser/*` routes; they must never persist the native JSON refresh token.
 
 ### Browser WebSocket ticket handoff
 
 `POST /api/v1/me/realtime/ticket` requires an active bearer-authenticated session and exactly one `Origin` from `CHIRYPTO_BROWSER_ALLOWED_ORIGINS`. The endpoint applies a shared 20-per-user-per-minute limit and returns a no-store, 256-bit random ticket; Redis stores only its SHA-256 digest, with a maximum 30-second lifetime. The ticket is single-use and bound to the authenticated user/session, exact Origin, and access JWT expiry. API and Realtime must use the same comma-separated allowlist; empty configuration disables this flow. Production entries must be exact HTTPS origins; no wildcard or path is accepted.
 
-The browser presents the ticket as `chirypto-ticket.<ticket>` alongside `chirypto.v1` in the WebSocket `Sec-WebSocket-Protocol` header. The gateway consumes it atomically, enforces the same Origin, and returns only `chirypto.v1`. Never put tickets in URLs or logs; redact `Sec-WebSocket-Protocol` at any proxy that records request headers. This handoff is not cookie login/refresh: the browser needs an access JWT held only in memory and must not persist the refresh token from the current JSON login response. Full browser session cookies remain a separate client-authentication milestone.
+The browser presents the ticket as `chirypto-ticket.<ticket>` alongside `chirypto.v1` in the WebSocket `Sec-WebSocket-Protocol` header. The gateway consumes it atomically, enforces the same Origin, and returns only `chirypto.v1`. Never put tickets in URLs or logs; redact `Sec-WebSocket-Protocol` at any proxy that records request headers. The browser obtains its short-lived access JWT from the cookie session and holds it only in memory.
 
-Profile reads require a valid bearer access token and an active PostgreSQL session. The requested `user_id` must match the user in the token; the application service rejects mismatched owner IDs before persistence, and the repository query also constrains both IDs. Missing and cross-user profiles return the same `404`. The response is `Cache-Control: no-store`. This is a read-only account profile (ID, email, creation time); email remains unverified.
+Profile reads require a valid bearer access token and an active PostgreSQL session. `GET /api/v1/me/profile` derives both owner and target from the principal; the compatible `/api/v1/users/{user_id}/profile` route rejects a mismatched path ID. The application service rejects mismatched owner IDs before persistence, and the repository query also constrains both IDs. Missing and cross-user profiles return the same `404`. The response is `Cache-Control: no-store`. This is a read-only account profile (ID, email, creation time); email remains unverified.
 
 Watchlist operations require the same active bearer session. The caller's owner ID always comes from the validated principal; each watchlist mutation is owner-scoped in the repository, and missing and other-owner watchlists return the same `404`. The API allows at most 20 watchlists per user and 100 unique canonical asset IDs per watchlist; names are trimmed, non-empty, and at most 64 Unicode code points. Writes serialize on the owner row so concurrent requests cannot exceed either cap or leave inconsistent item positions. Each authenticated user is limited to 60 watchlist requests per minute, with a hashed user identifier in the rate-limit key.
 
@@ -50,7 +58,7 @@ Watchlist operations require the same active bearer session. The caller's owner 
 
 Preference reads and updates require the same active bearer session and owner check at both the application and repository boundaries; cross-user requests return the same `404` as a missing user. `GET` and `PUT` responses use `Cache-Control: no-store`. The `/api/v1/me/preferences` route derives the owner from the principal and replaces all preference fields; the compatible `/api/v1/users/{user_id}/preferences` route still updates only `default_quote_currency`, preserving the other stored choices. Defaults are USD, system theme, compact mode disabled, notifications disabled, and immediate frequency. Themes are system/light/dark; notification frequency is immediate/daily/never. Currency updates accept exactly three ASCII letters and normalize them to uppercase; this does not assert provider support. Notification fields are preferences only and do not trigger delivery or alert evaluation.
 
-Session management uses the same ownership rule: the path `user_id` must match the authenticated principal, and repository queries/revocation constrain sessions by that owner. Listing returns unrevoked, unexpired sessions ordered by creation time descending, with `limit` defaulting to 50 (maximum 100) and `offset` defaulting to 0 (maximum 10000); `has_more` indicates another page. Each item includes its ID and lifecycle timestamps, and marks the session associated with the current access token. Responses are `Cache-Control: no-store`. Deleting a session is idempotent and returns `204` even if the session ID is unknown; revocation takes effect on subsequent requests using that session. Device names/user-agent data are not stored or exposed.
+Session management uses principal-derived ownership on `/api/v1/me/sessions` and `/api/v1/me/sessions/{session_id}`; compatible legacy routes additionally require the path `user_id` to match the principal. Repository queries/revocation constrain sessions by that owner. Listing returns unrevoked, unexpired sessions ordered by creation time descending, with `limit` defaulting to 50 (maximum 100) and `offset` defaulting to 0 (maximum 10000); `has_more` indicates another page. Each item includes its ID and lifecycle timestamps, and marks the session associated with the current access token. Responses are `Cache-Control: no-store`. Deleting a session is idempotent and returns `204` even if the session ID is unknown; revocation takes effect on subsequent requests using that session. Device names/user-agent data are not stored or exposed.
 
 Authentication security events are persisted in the API-owned `auth_audit_events` table: `registration_succeeded`, `login_succeeded`, `login_failed`, `refresh_rotated`, `refresh_reuse_detected`, and `session_revoked`. Events contain only the type, optional internal user/session IDs, and UTC event time. Failed login rows deliberately contain no account identifier so unknown-account and incorrect-password attempts are not distinguishable in the audit data; no email, source IP, password, access token, refresh token, or idempotency key is stored. Successful state changes and refresh replay revocation write their audit event in the same PostgreSQL transaction; failed-login audit writes are standalone and login fails closed if the audit write fails. The API does not expose audit records. This is an application-level audit trail, not a tamper-proof archive; database-level access control, retention, review, and export policies remain operational follow-up work.
 
@@ -74,10 +82,11 @@ Auth bodies must be `application/json`, contain no unknown fields, and stay at o
 
 - registration: 5 requests per source IP per hour;
 - login: 30 per source IP and 8 per normalized email per 15 minutes;
-- refresh and logout: 60 per source IP per minute.
+- refresh and logout: 60 per source IP per minute;
+- browser CSRF bootstrap: 60 per source IP per minute.
 - watchlist and self-service preference routes: 60 per authenticated user per minute, using a hashed user ID in the rate-limit key.
 
-Rate-limit keys contain SHA-256 digests of the source IP, email, or authenticated user ID, not raw values. The API does not trust `X-Forwarded-For`; when deployed behind a proxy, configure the network boundary so clients cannot spoof the immediate peer and plan a trusted-proxy policy before changing this behavior.
+Rate-limit keys contain SHA-256 digests of the source IP, email, or authenticated user ID, not raw values. The application uses the socket peer by default and ignores `X-Forwarded-For`; when `CHIRYPTO_TRUSTED_PROXY_CIDRS` is configured, it considers the forwarded chain only if the immediate socket peer matches a configured CIDR, then walks from the nearest hop to the first non-trusted address. Configure only actual ingress/proxy CIDRs and ensure the ingress overwrites or appends the header consistently. See [infrastructure guidance](08-kubernetes-and-infrastructure.md) for deployment requirements.
 
 ## Key configuration and rotation
 
@@ -124,15 +133,17 @@ Run such generation only in a trusted local environment; send output directly to
 
 For JWT rotation, deploy the new public key to the verification ring before switching the active signer, then retain the old public key for at least the access-token lifetime. For refresh derivation rotation, deploy the new key alongside old keys, switch the active key ID, and retain prior keys for at least 30 days after last use. Never rotate by reusing the JWT key as the HMAC key.
 
-## Client credential-storage designs
+For suspected exposure, emergency containment, verification, and owner-specific deployment steps, see the [security incident and credential-rotation runbook](security-runbook.md).
 
-These are designs for later client work, not behavior implemented by the current bearer API. The current registration and login responses return both credentials as JSON and must not be used by a browser client that persists the response.
+## Client credential storage
+
+The current native bearer API returns both credentials as JSON. Browser clients must use the dedicated cookie endpoints below and must never persist a response from the native JSON registration/login endpoints.
 
 ### Browser
 
-For a browser client, add a dedicated cookie-based auth contract rather than persisting the current JSON refresh token. Keep the short-lived access JWT in memory only. Set the refresh token only as a `__Host-chirypto_refresh` cookie with `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`, and no `Domain`; do not include it in JSON. Browser login/registration must set this cookie, refresh must rotate it, and logout must revoke the family and clear it. The API continues to store only the refresh-token hash.
+Browser login and registration use `POST /api/v1/auth/browser/login` and `/register`. The access JWT and synchronizer CSRF token are returned in no-store JSON and must remain in process memory. The refresh token is only set as a `__Host-chirypto_refresh` cookie with `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`, no `Domain`, and a 30-day maximum age; it is never returned in JSON. The API continues to store only the refresh-token hash.
 
-Cookie-authenticated state-changing requests require a CSRF token and a strict `Origin` allowlist; `SameSite` is defense in depth, not the sole CSRF control. Keep `GET` requests free of state changes, use HTTPS, set `Cache-Control: no-store`, and configure credentialed CORS only for explicit trusted origins (never `*`). Before implementing this design, choose the CSRF token exchange and browser endpoint contract, then update OpenAPI and add CSRF/Origin negative tests. The current JSON bearer endpoints remain available to native clients and API tooling.
+After reload, `POST /api/v1/auth/browser/csrf` issues a new synchronizer token bound to the refresh-cookie digest; Redis stores only its SHA-256 hash for at most 24 hours. Refresh and logout require the token in `X-CSRF-Token` and one exact `Origin` from `CHIRYPTO_BROWSER_ALLOWED_ORIGINS`. Login, register, CSRF bootstrap, refresh, and logout all reject untrusted or missing origins. CORS is credentialed only for configured exact origins; `GET` requests do not change state. Refresh also requires an `Idempotency-Key` UUID v4 and rotates the cookie; logout revokes the bearer session family and clears the cookie. For retry recovery, the browser persists only this non-secret UUID operation key in `localStorage`, clears it after a successful refresh/login/logout, and serializes same-origin refreshes with the Web Locks API where available; access tokens, refresh tokens, and CSRF tokens are never written to browser storage. See [ADR 0031](decisions/0031-browser-cookie-session-and-csrf.md).
 
 ### Native mobile
 
@@ -148,4 +159,4 @@ Before enabling password recovery, send a purpose-bound single-use token only to
 
 ## Not implemented / deployment caveats
 
-Browser cookie endpoints and mobile secure-storage integration remain unimplemented; their Phase 5 designs are recorded in [ADR 0005](decisions/0005-client-credential-storage.md). Email verification, password reset, MFA, audit review/export/retention controls, and ownership checks for future resource types remain outside this phase. Ownership enforcement currently covers account-profile reads, watchlists, preferences, and session management. Registration does not establish mailbox ownership. PostgreSQL migrations and repository integration behavior have been exercised against a temporary local PostgreSQL database, but production security review and deployment validation remain necessary.
+Mobile secure-storage integration remains unimplemented; its design is recorded in [ADR 0005](decisions/0005-client-credential-storage.md). Email verification, password reset, MFA, audit review/export/retention controls, and ownership checks for future resource types remain outside this phase. Ownership enforcement currently covers account-profile reads, watchlists, preferences, and session management. Registration does not establish mailbox ownership. PostgreSQL migrations and repository integration behavior have been exercised against a temporary local PostgreSQL database, but production security review and deployment validation remain necessary.

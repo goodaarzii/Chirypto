@@ -28,7 +28,7 @@ SET lease_token = $1,
     attempts = event.attempts + 1
 FROM claimable
 WHERE event.id = claimable.id
-RETURNING event.id, event.event_type, event.occurred_at, event.event_body, event.attempts
+RETURNING event.id, event.event_type, event.occurred_at, event.event_body, event.traceparent, event.attempts
 `
 
 type ClaimMarketOutboxEventsParams struct {
@@ -39,11 +39,12 @@ type ClaimMarketOutboxEventsParams struct {
 }
 
 type ClaimMarketOutboxEventsRow struct {
-	ID         pgtype.UUID        `json:"id"`
-	EventType  string             `json:"event_type"`
-	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
-	EventBody  []byte             `json:"event_body"`
-	Attempts   int32              `json:"attempts"`
+	ID          pgtype.UUID        `json:"id"`
+	EventType   string             `json:"event_type"`
+	OccurredAt  pgtype.Timestamptz `json:"occurred_at"`
+	EventBody   []byte             `json:"event_body"`
+	Traceparent string             `json:"traceparent"`
+	Attempts    int32              `json:"attempts"`
 }
 
 func (q *Queries) ClaimMarketOutboxEvents(ctx context.Context, arg ClaimMarketOutboxEventsParams) ([]ClaimMarketOutboxEventsRow, error) {
@@ -65,6 +66,7 @@ func (q *Queries) ClaimMarketOutboxEvents(ctx context.Context, arg ClaimMarketOu
 			&i.EventType,
 			&i.OccurredAt,
 			&i.EventBody,
+			&i.Traceparent,
 			&i.Attempts,
 		); err != nil {
 			return nil, err
@@ -78,17 +80,18 @@ func (q *Queries) ClaimMarketOutboxEvents(ctx context.Context, arg ClaimMarketOu
 }
 
 const createMarketOutboxEvent = `-- name: CreateMarketOutboxEvent :exec
-INSERT INTO market_outbox_events (id, event_type, occurred_at, event_body)
+INSERT INTO market_outbox_events (id, event_type, occurred_at, event_body, traceparent)
 VALUES (
-    $1, $2, $3, $4::jsonb
+    $1, $2, $3, $4::jsonb, $5
 )
 `
 
 type CreateMarketOutboxEventParams struct {
-	ID         pgtype.UUID        `json:"id"`
-	EventType  string             `json:"event_type"`
-	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
-	EventBody  []byte             `json:"event_body"`
+	ID          pgtype.UUID        `json:"id"`
+	EventType   string             `json:"event_type"`
+	OccurredAt  pgtype.Timestamptz `json:"occurred_at"`
+	EventBody   []byte             `json:"event_body"`
+	Traceparent string             `json:"traceparent"`
 }
 
 func (q *Queries) CreateMarketOutboxEvent(ctx context.Context, arg CreateMarketOutboxEventParams) error {
@@ -97,6 +100,7 @@ func (q *Queries) CreateMarketOutboxEvent(ctx context.Context, arg CreateMarketO
 		arg.EventType,
 		arg.OccurredAt,
 		arg.EventBody,
+		arg.Traceparent,
 	)
 	return err
 }

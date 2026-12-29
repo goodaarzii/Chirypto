@@ -16,6 +16,7 @@ import (
 	"github.com/goodaarzii/Chirypto/internal/market"
 	"github.com/goodaarzii/Chirypto/internal/market/ingest"
 	"github.com/goodaarzii/Chirypto/internal/platform/postgres/marketdbgen"
+	"github.com/goodaarzii/Chirypto/internal/platform/telemetry"
 )
 
 type Repository struct {
@@ -70,7 +71,7 @@ func (r *Repository) PersistLatestQuote(ctx context.Context, quote market.Quote,
 	}
 	if err := queries.CreateMarketOutboxEvent(ctx, marketdbgen.CreateMarketOutboxEventParams{
 		ID: uuidValue(event.ID), EventType: event.EventType,
-		OccurredAt: timestampValue(event.OccurredAt), EventBody: event.Body,
+		OccurredAt: timestampValue(event.OccurredAt), EventBody: event.Body, Traceparent: telemetry.TraceParent(ctx),
 	}); err != nil {
 		return false, fmt.Errorf("insert market quote outbox event: %w", err)
 	}
@@ -267,7 +268,8 @@ func (r *Repository) ClaimPendingQuoteEvents(ctx context.Context, claimID uuid.U
 		}
 		events = append(events, ingest.ClaimedQuoteEvent{
 			Event: ingest.QuoteEvent{
-				ID: eventID, EventType: row.EventType, OccurredAt: row.OccurredAt.Time.UTC(), Body: append([]byte(nil), row.EventBody...),
+				ID: eventID, EventType: row.EventType, OccurredAt: row.OccurredAt.Time.UTC(),
+				Body: append([]byte(nil), row.EventBody...), TraceParent: row.Traceparent,
 			},
 			Attempts: row.Attempts,
 		})

@@ -35,6 +35,9 @@ type MarketData struct {
 	providerCircuitFailure metric.Int64Gauge
 	marketQueryRequests    metric.Int64Counter
 	marketQueryDuration    metric.Float64Histogram
+	freshnessObservations  metric.Int64Counter
+	freshnessAge           metric.Float64Histogram
+	nats                   *natsMetrics
 }
 
 func NewMarketData() (*MarketData, http.Handler, error) {
@@ -88,6 +91,15 @@ func NewMarketData() (*MarketData, http.Handler, error) {
 	if metrics.marketQueryDuration, err = meter.Float64Histogram("market_query_duration_seconds", metric.WithUnit("s"), metric.WithDescription("Market read query duration in seconds")); err != nil {
 		return nil, nil, closeMeterProvider(provider, err)
 	}
+	if metrics.freshnessObservations, err = meter.Int64Counter("market_quote_freshness_observations", metric.WithDescription("Market quote observations by canonical freshness classification and provider")); err != nil {
+		return nil, nil, closeMeterProvider(provider, err)
+	}
+	if metrics.freshnessAge, err = meter.Float64Histogram("market_quote_freshness_age_seconds", metric.WithUnit("s"), metric.WithDescription("Market quote age in seconds from event time by canonical freshness classification and provider")); err != nil {
+		return nil, nil, closeMeterProvider(provider, err)
+	}
+	if metrics.nats, err = newNATSMetrics(meter); err != nil {
+		return nil, nil, closeMeterProvider(provider, err)
+	}
 	return metrics, promhttp.HandlerFor(registry, promhttp.HandlerOpts{}), nil
 }
 
@@ -105,14 +117,40 @@ func (m *MarketData) Shutdown(ctx context.Context) error {
 	return m.provider.Shutdown(ctx)
 }
 
+func (m *MarketData) ObserveNATS(operation, outcome string, duration time.Duration) {
+	if m != nil {
+		m.nats.observe(operation, outcome, duration)
+	}
+}
+
+func (m *MarketData) ObserveQuoteFreshness(provider market.ProviderID, freshness market.Freshness, age time.Duration) {
+	if m == nil {
+		return
+	}
+	freshnessValue := boundedMarketFreshness(freshness)
+	if freshnessValue == "unknown" {
+		return
+	}
+	if age < 0 {
+		age = 0
+	}
+	attributes := metric.WithAttributes(
+		attribute.String("provider", boundedMarketProvider(provider)),
+		attribute.String("freshness", freshnessValue),
+	)
+	ctx := context.Background()
+	m.freshnessObservations.Add(ctx, 1, attributes)
+	m.freshnessAge.Record(ctx, age.Seconds(), attributes)
+}
+
 func (m *MarketData) ObserveCollection(provider market.ProviderID, dataset string, duration time.Duration, err error) {
 	if m == nil || duration < 0 {
 		return
 	}
 	ctx := context.Background()
 	attrs := []attribute.KeyValue{
-		attribute.String("provider", string(provider)),
-		attribute.String("dataset", dataset),
+		attribute.String("provider", boundedMarketProvider(provider)),
+		attribute.String("dataset", boundedMarketDataset(dataset)),
 		attribute.String("outcome", outcome(err)),
 	}
 	m.polls.Add(ctx, 1, metric.WithAttributes(attrs...))
@@ -165,7 +203,7 @@ func (m *MarketData) RecordPersisted(provider market.ProviderID, dataset string,
 		return
 	}
 	m.recordsPersisted.Add(context.Background(), int64(count), metric.WithAttributes(
-		attribute.String("provider", string(provider)), attribute.String("dataset", dataset),
+		attribute.String("provider", boundedMarketProvider(provider)), attribute.String("dataset", boundedMarketDataset(dataset)),
 	))
 }
 
@@ -174,7 +212,7 @@ func (m *MarketData) RecordMarketDataRejected(provider market.ProviderID, reason
 		return
 	}
 	m.qualityRejections.Add(context.Background(), 1, metric.WithAttributes(
-		attribute.String("provider", string(provider)), attribute.String("reason", string(reason)),
+		attribute.String("provider", boundedMarketProvider(provider)), attribute.String("reason", boundedMarketRejectionReason(reason)),
 	))
 }
 
@@ -225,9 +263,47 @@ func (m *MarketData) RecordProviderHealth(provider market.ProviderID, state stri
 		stateValue = 2
 	}
 	ctx := context.Background()
-	attrs := metric.WithAttributes(attribute.String("provider", string(provider)))
+	attrs := metric.WithAttributes(attribute.String("provider", boundedMarketProvider(provider)))
 	m.providerCircuitState.Record(ctx, stateValue, attrs)
 	m.providerCircuitFailure.Record(ctx, int64(consecutiveFailures), attrs)
+}
+
+func boundedMarketProvider(provider market.ProviderID) string {
+	switch provider {
+	case "coinlore.v2", "fixture.v1":
+		return string(provider)
+	default:
+		return "unknown"
+	}
+}
+
+func boundedMarketDataset(dataset string) string {
+	switch dataset {
+	case ingest.CollectionQuotes, ingest.CollectionCandles:
+		return dataset
+	default:
+		return "unknown"
+	}
+}
+
+func boundedMarketRejectionReason(reason market.RejectionReason) string {
+	switch reason {
+	case market.RejectionInvalidMapping, market.RejectionInvalidDecimal, market.RejectionInvalidCurrency,
+		market.RejectionInvalidTime, market.RejectionFutureTime, market.RejectionInvalidQuote,
+		market.RejectionInvalidCandle, market.RejectionInvalidProviderAsset:
+		return string(reason)
+	default:
+		return "unknown"
+	}
+}
+
+func boundedMarketFreshness(freshness market.Freshness) string {
+	switch freshness {
+	case market.FreshnessFresh, market.FreshnessDelayed, market.FreshnessStale:
+		return string(freshness)
+	default:
+		return "unknown"
+	}
 }
 
 func outcome(err error) string {

@@ -11,6 +11,10 @@ import (
 
 	"github.com/goodaarzii/Chirypto/internal/market"
 	"github.com/goodaarzii/Chirypto/internal/market/quota"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -60,6 +64,54 @@ func TestRequestBudgetCanBeSharedAcrossAdapters(t *testing.T) {
 	}
 	if requests != 1 {
 		t.Fatalf("provider requests = %d, want only the first adapter request", requests)
+	}
+}
+
+func TestCoinLoreRequestSpanPropagatesTraceWithoutRecordingURL(t *testing.T) {
+	previousProvider := otel.GetTracerProvider()
+	previousPropagator := otel.GetTextMapPropagator()
+	exporter := tracetest.NewInMemoryExporter()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sdktrace.NewSimpleSpanProcessor(exporter)))
+	otel.SetTracerProvider(provider)
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	t.Cleanup(func() {
+		if err := provider.Shutdown(context.Background()); err != nil {
+			t.Errorf("shutdown test tracer provider: %v", err)
+		}
+		otel.SetTracerProvider(previousProvider)
+		otel.SetTextMapPropagator(previousPropagator)
+	})
+
+	adapter := newTestAdapterWithTransport(t, func(request *http.Request) (*http.Response, error) {
+		if request.Header.Get("traceparent") == "" {
+			t.Error("CoinLore request did not propagate W3C trace context")
+		}
+		return jsonResponse(http.StatusOK, `{"data":[{"id":"90","symbol":"BTC","name":"Bitcoin"}]}`), nil
+	})
+	ctx, parent := otel.Tracer("coinlore-test").Start(context.Background(), "market data collection")
+	parentSpanContext := parent.SpanContext()
+	if _, err := adapter.FetchAssets(ctx); err != nil {
+		t.Fatalf("fetch provider assets: %v", err)
+	}
+	parent.End()
+
+	spans := exporter.GetSpans()
+	if len(spans) != 2 {
+		t.Fatalf("recorded spans = %d, want parent and provider request", len(spans))
+	}
+	var requestSpan *tracetest.SpanStub
+	for index := range spans {
+		if spans[index].Name == "CoinLore HTTP request" {
+			requestSpan = &spans[index]
+		}
+	}
+	if requestSpan == nil || requestSpan.Parent.SpanID() != parentSpanContext.SpanID() || requestSpan.SpanContext.TraceID() != parentSpanContext.TraceID() {
+		t.Fatalf("provider span is not connected to its caller: %+v", spans)
+	}
+	for _, attribute := range requestSpan.Attributes {
+		if strings.HasPrefix(string(attribute.Key), "url.") {
+			t.Errorf("provider span unexpectedly records URL attribute %q", attribute.Key)
+		}
 	}
 }
 

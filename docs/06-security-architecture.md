@@ -60,7 +60,7 @@ Trust boundaries:
 - Never log credential values.
 
 ### Browser
-Use Secure, HttpOnly, SameSite cookies for browser refresh credentials; never persist long-lived bearer tokens in `localStorage`. Add CSRF controls and strict Origin checking for state-changing requests. The Realtime Gateway separately supports one-time WebSocket tickets issued after active-session validation and bound to a strict exact Origin allowlist; this does not implement browser login/refresh cookies. See [ADR 0005](decisions/0005-client-credential-storage.md), [ADR 0025](decisions/0025-realtime-browser-ticket-authentication.md), and [authentication.md](authentication.md).
+Use the Secure, HttpOnly, SameSite browser refresh cookie and synchronizer-CSRF/strict-Origin contract in [ADR 0031](decisions/0031-browser-cookie-session-and-csrf.md); never persist access, refresh, CSRF, or WebSocket-ticket credentials in browser storage. The only persisted browser value is a non-secret UUID v4 refresh-operation idempotency key used to recover uncertain rotations. Browser WebSocket tickets remain short-lived, single-use, and bound to the exact allowed Origin; see [ADR 0025](decisions/0025-realtime-browser-ticket-authentication.md) and [authentication.md](authentication.md).
 
 ### Mobile
 Use Android Keystore-backed secure storage and iOS Keychain through an approved platform library. Do not place refresh tokens in ordinary preferences, logs, backups or analytics events. The proposed native-client behavior is recorded in [ADR 0005](decisions/0005-client-credential-storage.md); no mobile integration exists yet.
@@ -81,7 +81,7 @@ Use Android Keystore-backed secure storage and iOS Keychain through an approved 
 - HTTPS only outside local development.
 - Rate-limit by IP, user, route and sensitive operation as appropriate.
 - Apply body-size limits and strict content-type checks.
-- Bound pagination, query ranges, asset subscriptions per connection and per authenticated WebSocket user, authenticated WebSocket handshake attempts, active connections and inbound messages per user, and response sizes.
+- Bound pagination, query ranges, public market reads per derived client IP, unauthenticated WebSocket handshake attempts per derived client IP, asset subscriptions per connection and per authenticated WebSocket user, authenticated WebSocket handshake attempts, active connections and inbound messages per user, and response sizes.
 - Set request/read/write/idle timeouts.
 - Validate path/query/body values.
 - Use CORS allowlists for browser clients; never wildcard credentialed origins.
@@ -124,8 +124,8 @@ The initial product does not fetch arbitrary user-supplied URLs. Keep it that wa
 - API cannot write Market Data tables.
 - Market Data cannot read user credentials.
 - Alert Worker accesses only its owned database and broker subjects required for evaluation.
-- Redis uses authentication/ACLs and private networking; Realtime uses it for single-use browser-ticket redemption, per-user handshake and inbound-message rate limits, active-connection leases, and bounded, expiring subscription reservations, and fails closed when Redis cannot enforce a control.
-- Enforce invalid/unauthenticated WebSocket handshake IP limits at the TLS ingress using trusted source-IP data; the Realtime application must not trust arbitrary forwarded-IP headers.
+- Redis uses authentication/ACLs and private networking; the API uses it for market-read IP budgets and rate-limited operations, while Realtime uses it for pre-authentication IP and per-user handshake/inbound-message rate limits, active-connection leases, and bounded, expiring subscription reservations. These controls fail closed when Redis cannot enforce them.
+- Apply WebSocket handshake IP limits in the application and at the TLS ingress using trusted source-IP data. The application uses the socket peer by default and accepts forwarded-IP chains only when the direct peer matches explicitly configured trusted-proxy CIDRs; it must not trust arbitrary forwarded-IP headers. Verify production ingress limits and proxy CIDRs before exposure.
 - NATS has authentication, authorization, TLS and subject-level permissions.
 - NATS clients do not use administrator credentials.
 - PostgreSQL, Redis and NATS are not public internet services.
@@ -158,7 +158,7 @@ The initial product does not fetch arbitrary user-supplied URLs. Keep it that wa
 
 ## 12. Security test cases
 
-Required negative cases include: missing/expired/invalid token; refresh-token replay; access to another user's resource; role escalation by changing request payload; request body too large; malformed JSON/invalid decimal/extreme time range; rate-limit bypass attempts; WebSocket per-user handshake, message, active-connection, and subscription budget bypass across connections/replicas; Redis outage during handshake, ticket redemption, message limiting, connection admission, or reservation; ticket replay and Origin mismatch; WebSocket Origin not allowed; too many subscriptions or oversized WebSocket messages; provider redirect to private IP; database account lacks another service's table permissions; NATS identity cannot publish/subscribe outside allowed subjects; container runs as non-root and cannot write to root filesystem; pod cannot reach disallowed namespace/service.
+Required negative cases include: missing/expired/invalid token; refresh-token replay; access to another user's resource; role escalation by changing request payload; request body too large; malformed JSON/invalid decimal/extreme time range; rate-limit bypass attempts; spoofed forwarded-IP values from untrusted peers; WebSocket per-IP and per-user handshake, message, active-connection, and subscription budget bypass across connections/replicas; Redis outage during handshake, ticket redemption, message limiting, connection admission, or reservation; ticket replay and Origin mismatch; WebSocket Origin not allowed; too many subscriptions or oversized WebSocket messages; provider redirect to private IP; database account lacks another service's table permissions; NATS identity cannot publish/subscribe outside allowed subjects; container runs as non-root and cannot write to root filesystem; pod cannot reach disallowed namespace/service.
 
 ## 13. Security review cadence
 

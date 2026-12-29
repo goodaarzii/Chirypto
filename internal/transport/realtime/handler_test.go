@@ -406,6 +406,44 @@ func TestHandshakeRateLimitRejectsExcessAttempts(t *testing.T) {
 	}
 }
 
+func TestHandshakeIPBudgetRejectsUnauthenticatedAttemptsBeforeAuth(t *testing.T) {
+	limiter := newTestUserAssetLimiter()
+	limiter.ipHandshakeDenied = true
+	handler := NewHandlerWithBrowserTicketsAndTrustedProxies(
+		context.Background(), nil, apprealtime.NewHub(), nil, nil, limiter, nil, nil, nil,
+	)
+	request := httptest.NewRequest(http.MethodGet, "/ws", nil)
+	request.RemoteAddr = "198.51.100.8:4000"
+	request.Header.Set("X-Forwarded-For", "203.0.113.9")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusTooManyRequests || response.Header().Get("Retry-After") != "60" {
+		t.Fatalf("unauthenticated handshake status=%d Retry-After=%q, want 429 and 60", response.Code, response.Header().Get("Retry-After"))
+	}
+	if limiter.ipHandshakeAddress != "198.51.100.8" || limiter.ipHandshakeAttempts != 1 {
+		t.Fatalf("IP handshake limiter saw address=%q attempts=%d", limiter.ipHandshakeAddress, limiter.ipHandshakeAttempts)
+	}
+	if len(limiter.handshakeAttempts) != 0 {
+		t.Fatalf("IP-limited request reached authenticated limiter: %v", limiter.handshakeAttempts)
+	}
+}
+
+func TestHandshakeIPBudgetFailsClosedWhenRedisIsUnavailable(t *testing.T) {
+	limiter := newTestUserAssetLimiter()
+	limiter.ipHandshakeErr = errors.New("private Redis error")
+	handler := NewHandlerWithBrowserTicketsAndTrustedProxies(
+		context.Background(), nil, apprealtime.NewHub(), nil, nil, limiter, nil, nil, nil,
+	)
+	request := httptest.NewRequest(http.MethodGet, "/ws", nil)
+	request.RemoteAddr = "198.51.100.8:4000"
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusServiceUnavailable || strings.Contains(response.Body.String(), "private Redis error") {
+		t.Fatalf("IP limiter failure status=%d body=%q", response.Code, response.Body.String())
+	}
+}
+
 func TestHandshakeRateLimitFailsClosedWhenRedisIsUnavailable(t *testing.T) {
 	verifier, privateKey := newTestVerifier(t)
 	issuedAt := time.Now().UTC().Truncate(time.Second)
@@ -1627,6 +1665,10 @@ type testUserAssetLimiter struct {
 	connectionReleaseOnce      sync.Once
 	handshakeDenied            bool
 	handshakeErr               error
+	ipHandshakeDenied          bool
+	ipHandshakeErr             error
+	ipHandshakeAddress         string
+	ipHandshakeAttempts        int
 	handshakeAttempts          map[uuid.UUID]int
 	messageAttempts            map[uuid.UUID]int
 	messageLimit               int
@@ -1657,6 +1699,20 @@ func (l *testUserAssetLimiter) AllowRealtimeHandshake(ctx context.Context, userI
 		return false, l.handshakeErr
 	}
 	return !l.handshakeDenied, nil
+}
+
+func (l *testUserAssetLimiter) AllowRealtimeIPHandshake(ctx context.Context, address string, _ int64, _ time.Duration) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ipHandshakeAddress = address
+	l.ipHandshakeAttempts++
+	if l.ipHandshakeErr != nil {
+		return false, l.ipHandshakeErr
+	}
+	return !l.ipHandshakeDenied, nil
 }
 
 func (l *testUserAssetLimiter) AllowRealtimeMessage(ctx context.Context, userID uuid.UUID, _, _ int) (bool, error) {

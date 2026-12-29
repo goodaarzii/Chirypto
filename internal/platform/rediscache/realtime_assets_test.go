@@ -29,6 +29,13 @@ func TestRealtimeHandshakeRateLimitRequiresAuthenticatedUser(t *testing.T) {
 	}
 }
 
+func TestRealtimeIPHandshakeRateLimitRequiresValidAddress(t *testing.T) {
+	var client *Client
+	if _, err := client.AllowRealtimeIPHandshake(context.Background(), "not-an-ip", 60, time.Minute); err == nil {
+		t.Fatal("IP handshake rate limit accepted an uninitialized client and invalid address")
+	}
+}
+
 func TestRealtimeConnectionAdmissionRequiresValidReservation(t *testing.T) {
 	var client *Client
 	leaseExpiry := time.Now().UTC().Add(time.Minute)
@@ -152,6 +159,20 @@ func TestRealtimeHandshakeRateLimitIsSharedAcrossClients(t *testing.T) {
 	}
 	if allowed, err := replicaClient.AllowRealtimeHandshake(ctx, uuid.New(), 20, time.Minute); err != nil || !allowed {
 		t.Fatalf("handshake for different user = %t, %v; want allowed", allowed, err)
+	}
+
+	clientIP := "203.0.113.17"
+	for attempt := 0; attempt < 3; attempt++ {
+		allowed, err := client.AllowRealtimeIPHandshake(ctx, clientIP, 3, time.Minute)
+		if err != nil || !allowed {
+			t.Fatalf("IP handshake attempt %d = %t, %v; want allowed", attempt+1, allowed, err)
+		}
+	}
+	if allowed, err := replicaClient.AllowRealtimeIPHandshake(ctx, clientIP, 3, time.Minute); err != nil || allowed {
+		t.Fatalf("IP handshake over shared limit = %t, %v; want denied", allowed, err)
+	}
+	if allowed, err := replicaClient.AllowRealtimeIPHandshake(ctx, "203.0.113.18", 3, time.Minute); err != nil || !allowed {
+		t.Fatalf("IP handshake for different client = %t, %v; want allowed", allowed, err)
 	}
 }
 

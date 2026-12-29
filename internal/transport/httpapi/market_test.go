@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -259,12 +260,38 @@ func TestMarketHandlersRejectNonGetMethods(t *testing.T) {
 	}
 }
 
+func TestMarketRequestBudgetIsSharedAndFailsClosed(t *testing.T) {
+	client := &marketClientStub{}
+	limiter := &fakeRateLimiter{allowed: false}
+	response := serveMarketRequestWithLimiter(t, client, limiter, true, http.MethodGet, "/api/v1/market/overview", "198.51.100.8:4000", nil)
+	if response.Code != http.StatusTooManyRequests {
+		t.Fatalf("limited market status = %d, want 429: %s", response.Code, response.Body.String())
+	}
+	if response.Header().Get("Retry-After") != "60" {
+		t.Fatalf("Retry-After = %q, want 60", response.Header().Get("Retry-After"))
+	}
+	if client.overviewRequest != nil || len(limiter.keys) != 1 || !strings.Contains(limiter.keys[0], "market-ip") || strings.Contains(limiter.keys[0], "198.51.100.8") {
+		t.Fatalf("limited request reached client=%t or limiter keys=%v", client.overviewRequest != nil, limiter.keys)
+	}
+
+	limiter = &fakeRateLimiter{err: context.DeadlineExceeded}
+	response = serveMarketRequestWithLimiter(t, client, limiter, true, http.MethodGet, "/api/v1/market/overview", "198.51.100.8:4000", nil)
+	if response.Code != http.StatusServiceUnavailable || client.overviewRequest != nil {
+		t.Fatalf("unavailable limiter status = %d, request reached client=%t", response.Code, client.overviewRequest != nil)
+	}
+}
+
 func serveMarketRequest(t *testing.T, client *marketClientStub, enabled bool, method, target string) *httptest.ResponseRecorder {
+	return serveMarketRequestWithLimiter(t, client, &fakeRateLimiter{allowed: true}, enabled, method, target, "192.0.2.10:1234", nil)
+}
+
+func serveMarketRequestWithLimiter(t *testing.T, client *marketClientStub, limiter RateLimiter, enabled bool, method, target, remoteAddr string, trustedProxies []netip.Prefix) *httptest.ResponseRecorder {
 	t.Helper()
 	request := httptest.NewRequest(method, target, nil)
+	request.RemoteAddr = remoteAddr
 	response := httptest.NewRecorder()
 	mux := http.NewServeMux()
-	NewMarketHandler(client, enabled).RegisterRoutes(mux)
+	NewMarketHandler(client, enabled, limiter, trustedProxies).RegisterRoutes(mux)
 	mux.ServeHTTP(response, request)
 	return response
 }

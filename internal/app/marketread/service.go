@@ -192,9 +192,17 @@ func (s *Service) GetQuote(ctx context.Context, assetID uuid.UUID, quoteCurrency
 	if err := quote.Validate(); err != nil || quote.AssetID != assetID || quote.QuoteCurrency != quoteCurrency {
 		return ReadResult[market.Quote]{}, ErrInvalidStoredData
 	}
-	freshness, err := market.ClassifyFreshness(quote.EventTime, s.clock().UTC(), market.DefaultFreshnessPolicy())
+	now := s.clock().UTC()
+	freshness, err := market.ClassifyFreshness(quote.EventTime, now, market.DefaultFreshnessPolicy())
 	if err != nil {
 		return ReadResult[market.Quote]{}, ErrInvalidStoredData
+	}
+	if observer, ok := s.observer.(FreshnessObserver); ok {
+		age := now.Sub(quote.EventTime)
+		if age < 0 {
+			age = 0
+		}
+		observer.ObserveQuoteFreshness(quote.ProviderID, freshness, age)
 	}
 	quote.Freshness = freshness
 	return ReadResult[market.Quote]{Value: quote, IsStaleCache: result.IsStaleCache}, nil

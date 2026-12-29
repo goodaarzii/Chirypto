@@ -17,7 +17,7 @@ type RuleOutboxStore interface {
 }
 
 type RuleEventPublisher interface {
-	Publish(context.Context, string, string, []byte) error
+	PublishWithTraceParent(context.Context, string, string, []byte, string) error
 }
 
 type RuleOutboxRelayConfig struct {
@@ -130,7 +130,7 @@ func (r *RuleOutboxRelay) RunOnce(ctx context.Context) (published int, relayErr 
 			continue
 		}
 		publishCtx, cancelPublish := context.WithTimeout(ctx, r.config.PublishTimeout)
-		err := r.publisher.Publish(publishCtx, event.EventType, event.ID.String(), event.Body)
+		err := r.publisher.PublishWithTraceParent(publishCtx, event.EventType, event.ID.String(), event.Body, event.TraceParent)
 		cancelPublish()
 		if err != nil {
 			resultErr = errors.Join(resultErr, r.retry(ctx, event, claimID, fmt.Errorf("publish alert rule event %s: %w", event.ID, err)))

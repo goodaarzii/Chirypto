@@ -1,6 +1,6 @@
 # ADR 0006: Self-service API identity and resource addressing
 
-- Status: Proposed; planning direction only, no API contract change
+- Status: Partially implemented; profile and session routes accepted in ADR 0032
 - Date: 2026-12-14
 
 ## Context

@@ -18,9 +18,9 @@ VALUES (
 );
 
 -- name: CreateAlertWorkerOutboxEvent :exec
-INSERT INTO alert_worker_outbox_events (id, event_type, occurred_at, event_body)
+INSERT INTO alert_worker_outbox_events (id, event_type, occurred_at, event_body, traceparent)
 VALUES (
-    sqlc.arg(id), sqlc.arg(event_type), sqlc.arg(occurred_at), sqlc.arg(event_body)::jsonb
+    sqlc.arg(id), sqlc.arg(event_type), sqlc.arg(occurred_at), sqlc.arg(event_body)::jsonb, sqlc.arg(traceparent)
 );
 
 -- name: ClaimAlertWorkerOutboxEvents :many
@@ -40,7 +40,7 @@ SET lease_token = sqlc.arg(lease_token),
     attempts = event.attempts + 1
 FROM claimable
 WHERE event.id = claimable.id
-RETURNING event.id, event.event_type, event.occurred_at, event.event_body, event.attempts;
+RETURNING event.id, event.event_type, event.occurred_at, event.event_body, event.traceparent, event.attempts;
 
 -- name: MarkAlertWorkerOutboxEventPublished :execrows
 UPDATE alert_worker_outbox_events

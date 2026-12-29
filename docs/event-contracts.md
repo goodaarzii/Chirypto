@@ -2,6 +2,8 @@
 
 The common JSON Schema envelope is `api/events/v1/envelope.schema.json`. Each event carries a stable event ID, event type, schema version, occurrence time, producer, correlation ID, optional causation ID, and an event-specific payload. Producers must not include credentials, secrets, or unnecessary personal data in the envelope or payload.
 
+W3C trace context is transport metadata, not part of the JSON envelope or event payload. Producers retain only `traceparent` in the durable outbox row and publish it as a NATS message header; consumers extract it to continue tracing. Baggage is not accepted or forwarded, and malformed trace context does not affect event processing. See [ADR 0035](decisions/0035-end-to-end-trace-context.md).
+
 Initial NATS subjects follow the architecture document:
 
 - `market.quote.updated.v1`
@@ -13,6 +15,8 @@ Initial NATS subjects follow the architecture document:
 - `notification.delivery.updated.v1`
 
 Operators must provision a JetStream stream named `CHIRYPTO_EVENTS` covering the subjects listed above. The API and workers do not create or alter stream configuration; the stream's storage quota and retention must cover the deployment's expected broker/consumer outage window, or messages can expire after their producer outbox has been marked published.
+
+Each runtime uses a distinct NATS username and broker permissions are the boundary for subject access: Market Data publishes only `market.quote.updated.v1`; the API publishes only alert-rule upsert/delete events and manages only `chirypto-api-alert-history-v1`; the Alert Worker publishes only alert-triggered and notification-delivery events and manages only `chirypto-alertworker-v1`; Realtime subscribes only to `market.quote.updated.v1` and cannot publish. JetStream clients additionally receive only the stream/consumer API subjects, acknowledgements, and reply inboxes required by those durable consumers. The local Compose policy is `db/nats/nats.conf`; deployments must reproduce and test equivalent permissions for their broker version and topology. Each process must use its own `CHIRYPTO_<SERVICE>_NATS_URL` in production; application services do not use the legacy shared `CHIRYPTO_NATS_URL` setting.
 
 `market.quote.updated.v1` uses the payload schema in `api/events/v1/market.quote.updated.v1.schema.json`. Its price is an exact decimal string, and its payload preserves provider identity, provider event time, receive/process times, and freshness. The Market Data relay publishes to the subject named by `event_type`, uses `event_id` as JetStream's message ID, and marks the outbox row published only after JetStream acknowledges it. A crash between broker acknowledgement and the database update can produce a duplicate, so consumers must deduplicate by event identity. Relay rows use expiring database leases and capped exponential retry delays and remain durable while the broker is unavailable. The Realtime Gateway uses an independent Core NATS subscription per process for best-effort live fan-out; it does not create a durable consumer or acknowledge events, and clients recover missed updates from REST snapshots. Its bounded event-ID cache suppresses recent duplicates but does not promise exactly-once delivery.
 

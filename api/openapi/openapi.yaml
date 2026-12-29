@@ -4,13 +4,270 @@ info:
   version: 1.0.0
   description: >-
     Password registration, session, profile, preference, watchlist, and alert endpoints for the Public API.
-    Browser-cookie sessions, email verification, password recovery,
-    and MFA are not implemented. Market read responses expose USD data with provider attribution and freshness;
+    Browser-cookie sessions are implemented with a synchronizer CSRF token and strict Origin allowlist.
+    Email verification, password recovery, and MFA are not implemented. Market read responses expose USD data with provider attribution and freshness;
     production display remains disabled until provider terms have been reviewed and the owner explicitly enables it.
 jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
 servers:
   - url: /api/v1
 paths:
+  /auth/browser/register:
+    post:
+      security: []
+      operationId: registerBrowserSession
+      summary: Register and start a browser session
+      description: Requires one exact allowlisted Origin. The refresh token is set only in a Secure, HttpOnly, SameSite=Lax __Host cookie and is never returned in JSON.
+      parameters:
+        - name: Origin
+          in: header
+          required: true
+          schema:
+            type: string
+            format: uri
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CredentialsRequest'
+      responses:
+        '201':
+          description: Account and browser session created
+          headers:
+            Set-Cookie:
+              description: HttpOnly refresh token cookie; Secure, SameSite=Lax, Path=/, no Domain.
+              schema:
+                type: string
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrowserSessionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /auth/browser/login:
+    post:
+      security: []
+      operationId: loginBrowserSession
+      summary: Start a browser session
+      description: Requires one exact allowlisted Origin. The refresh token is set only in a Secure, HttpOnly, SameSite=Lax __Host cookie and is never returned in JSON.
+      parameters:
+        - name: Origin
+          in: header
+          required: true
+          schema:
+            type: string
+            format: uri
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CredentialsRequest'
+      responses:
+        '200':
+          description: Browser session created
+          headers:
+            Set-Cookie:
+              description: HttpOnly refresh token cookie; Secure, SameSite=Lax, Path=/, no Domain.
+              schema:
+                type: string
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrowserSessionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /auth/browser/csrf:
+    post:
+      security: []
+      operationId: issueBrowserCSRFToken
+      summary: Issue a CSRF token for a refresh cookie
+      description: Requires an exact allowlisted Origin and the browser refresh cookie. Stores only a hash bound to the refresh-token digest; the returned token must be kept in memory and sent in X-CSRF-Token for refresh and logout.
+      parameters:
+        - name: Origin
+          in: header
+          required: true
+          schema:
+            type: string
+            format: uri
+        - name: __Host-chirypto_refresh
+          in: cookie
+          required: true
+          schema:
+            type: string
+            minLength: 43
+            maxLength: 43
+      responses:
+        '200':
+          description: New CSRF token issued
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrowserCSRFResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /auth/browser/refresh:
+    post:
+      security: []
+      operationId: refreshBrowserSession
+      summary: Rotate a browser refresh cookie
+      description: Requires an exact allowlisted Origin, refresh cookie, CSRF header, and the same UUID v4 Idempotency-Key for retries. Returns the access JWT and rotated CSRF token in no-store JSON; the refresh token remains in the cookie.
+      parameters:
+        - name: Origin
+          in: header
+          required: true
+          schema:
+            type: string
+            format: uri
+        - name: __Host-chirypto_refresh
+          in: cookie
+          required: true
+          schema:
+            type: string
+            minLength: 43
+            maxLength: 43
+        - name: X-CSRF-Token
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 43
+            maxLength: 43
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Session refreshed or matching idempotent result recovered
+          headers:
+            Set-Cookie:
+              description: Rotated HttpOnly refresh token cookie.
+              schema:
+                type: string
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrowserSessionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /auth/browser/logout:
+    post:
+      security:
+        - AccessToken: []
+      operationId: logoutBrowserSession
+      summary: Revoke a browser session and clear its refresh cookie
+      description: Requires an active bearer access token, the corresponding refresh cookie, matching CSRF token, and exact allowlisted Origin.
+      parameters:
+        - name: Origin
+          in: header
+          required: true
+          schema:
+            type: string
+            format: uri
+        - name: __Host-chirypto_refresh
+          in: cookie
+          required: true
+          schema:
+            type: string
+            minLength: 43
+            maxLength: 43
+        - name: X-CSRF-Token
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 43
+            maxLength: 43
+      responses:
+        '204':
+          description: Session revoked and refresh cookie cleared
+          headers:
+            Set-Cookie:
+              description: Expired HttpOnly refresh cookie.
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /auth/register:
     post:
       security: []
@@ -706,6 +963,33 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /me/profile:
+    get:
+      operationId: getMyProfile
+      summary: Read the authenticated user's profile
+      description: Derives the profile owner from the validated bearer principal; the client supplies no user ID.
+      security:
+        - AccessToken: []
+      responses:
+        '200':
+          description: Current user's account profile
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserProfile'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /me/preferences:
     get:
       operationId: getMyPreferences
@@ -765,6 +1049,86 @@ paths:
           $ref: '#/components/responses/PayloadTooLarge'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /me/sessions:
+    get:
+      operationId: listMySessions
+      summary: List the authenticated user's active sessions
+      description: Derives the owner from the validated bearer principal. Results are ordered newest first and bounded by limit and offset.
+      security:
+        - AccessToken: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 10000
+            default: 0
+      responses:
+        '200':
+          description: Bounded page of active sessions
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /me/sessions/{session_id}:
+    delete:
+      operationId: revokeMySession
+      summary: Revoke one of the authenticated user's sessions
+      description: Derives the owner from the validated principal and uses session_id only to identify the selected resource. Repeating deletion is safe.
+      security:
+        - AccessToken: []
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Session revoked, or the session ID was not found
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
         '500':
           $ref: '#/components/responses/InternalError'
         '503':
@@ -845,7 +1209,7 @@ paths:
       security: []
       operationId: getMarketOverview
       summary: Read canonical asset and quote freshness coverage
-      description: Returns counts for canonical assets and their latest approved-provider USD quotes. No market-cap total is inferred. Production responses return SERVICE_UNAVAILABLE until provider display is explicitly enabled after the separate terms review.
+      description: Returns counts for canonical assets and their latest approved-provider USD quotes. No market-cap total is inferred. All public market routes share a limit of 120 requests per minute per derived client IP. Production responses return SERVICE_UNAVAILABLE until provider display is explicitly enabled after the separate terms review.
       parameters:
         - name: quote_currency
           in: query
@@ -865,6 +1229,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/MarketRateLimited'
         '500':
           $ref: '#/components/responses/InternalError'
         '503':
@@ -874,7 +1240,7 @@ paths:
       security: []
       operationId: listMarketAssets
       summary: List or search canonical assets
-      description: Returns canonical assets having at least one approved provider mapping. Symbols are labels and are not unique; results are deterministically ordered and paginated.
+      description: Returns canonical assets having at least one approved provider mapping. Symbols are labels and are not unique; results are deterministically ordered and paginated. All public market routes share a limit of 120 requests per minute per derived client IP.
       parameters:
         - name: search
           in: query
@@ -910,6 +1276,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/MarketRateLimited'
         '500':
           $ref: '#/components/responses/InternalError'
         '503':
@@ -919,6 +1287,7 @@ paths:
       security: []
       operationId: getMarketAsset
       summary: Read a canonical asset by stable UUID
+      description: All public market routes share a limit of 120 requests per minute per derived client IP.
       parameters:
         - name: asset_id
           in: path
@@ -939,6 +1308,8 @@ paths:
           $ref: '#/components/responses/NotFound'
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/MarketRateLimited'
         '500':
           $ref: '#/components/responses/InternalError'
         '503':
@@ -948,7 +1319,7 @@ paths:
       security: []
       operationId: getMarketQuote
       summary: Read the latest approved-provider quote for an asset
-      description: Returns exact price text, provider attribution, source and processing timestamps, and freshness recomputed at response time. Only stored USD quotes are supported.
+      description: Returns exact price text, provider attribution, source and processing timestamps, and freshness recomputed at response time. Only stored USD quotes are supported. All public market routes share a limit of 120 requests per minute per derived client IP.
       parameters:
         - name: asset_id
           in: path
@@ -976,6 +1347,8 @@ paths:
           $ref: '#/components/responses/NotFound'
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/MarketRateLimited'
         '500':
           $ref: '#/components/responses/InternalError'
         '503':
@@ -985,7 +1358,7 @@ paths:
       security: []
       operationId: getMarketCandles
       summary: Read bounded USD daily candle history
-      description: Returns stored `1d` bars in the half-open UTC range `[start_time, end_time)`. Missing bars remain absent. Each returned record preserves its provider identity; multiple approved providers can produce separate records for the same open time and must not be merged by clients.
+      description: Returns stored `1d` bars in the half-open UTC range `[start_time, end_time)`. Missing bars remain absent. Each returned record preserves its provider identity; multiple approved providers can produce separate records for the same open time and must not be merged by clients. All public market routes share a limit of 120 requests per minute per derived client IP.
       parameters:
         - name: asset_id
           in: path
@@ -1050,6 +1423,8 @@ paths:
           $ref: '#/components/responses/NotFound'
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/MarketRateLimited'
         '500':
           $ref: '#/components/responses/InternalError'
         '503':
@@ -1059,7 +1434,7 @@ paths:
       security: []
       operationId: getMarketMovers
       summary: Rank gainers or losers by daily candle change
-      description: Returns one mover per approved provider-specific series. The formula is `(latest_close - comparison_close) / comparison_close * 100`, rounded to six decimal places with midpoint ties away from zero. The latest complete UTC daily close is compared with the close exactly 1, 7, or 30 days earlier; all intervening daily bars must be present for that same provider and provider asset. Exact zero changes are excluded. Results are ordered by rounded percentage change and then stable asset/provider identifiers.
+      description: Returns one mover per approved provider-specific series. The formula is `(latest_close - comparison_close) / comparison_close * 100`, rounded to six decimal places with midpoint ties away from zero. The latest complete UTC daily close is compared with the close exactly 1, 7, or 30 days earlier; all intervening daily bars must be present for that same provider and provider asset. Exact zero changes are excluded. Results are ordered by rounded percentage change and then stable asset/provider identifiers. All public market routes share a limit of 120 requests per minute per derived client IP.
       parameters:
         - name: direction
           in: query
@@ -1107,6 +1482,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/MarketRateLimited'
         '500':
           $ref: '#/components/responses/InternalError'
         '503':
@@ -1312,6 +1689,43 @@ components:
           type: string
           pattern: '^[A-Za-z0-9_-]{43}$'
           writeOnly: true
+    BrowserSessionResponse:
+      type: object
+      additionalProperties: false
+      required: [user_id, token_type, access_token, expires_in, csrf_token]
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        token_type:
+          type: string
+          const: Bearer
+        access_token:
+          type: string
+          description: Short-lived JWT; hold only in process memory and never persist it.
+        expires_in:
+          type: integer
+          const: 900
+        csrf_token:
+          type: string
+          minLength: 43
+          maxLength: 43
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          description: Synchronizer token; hold only in process memory and send in X-CSRF-Token.
+    BrowserCSRFResponse:
+      type: object
+      additionalProperties: false
+      required: [csrf_token]
+      properties:
+        csrf_token:
+          type: string
+          minLength: 43
+          maxLength: 43
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          description: Synchronizer token; hold only in process memory and send in X-CSRF-Token.
     UserProfile:
       type: object
       additionalProperties: false
@@ -2067,6 +2481,19 @@ components:
             $ref: '#/components/schemas/ErrorEnvelope'
     RateLimited:
       description: Request rate limit exceeded
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    MarketRateLimited:
+      description: Public market request budget exceeded; retry after the indicated delay.
+      headers:
+        Retry-After:
+          required: true
+          description: Seconds to wait before retrying.
+          schema:
+            type: string
+            const: '60'
       content:
         application/json:
           schema:

@@ -122,4 +122,5 @@ type AlertWorkerOutboxEvent struct {
 	NextAttemptAt  pgtype.Timestamptz `json:"next_attempt_at"`
 	LeaseToken     pgtype.UUID        `json:"lease_token"`
 	LeaseExpiresAt pgtype.Timestamptz `json:"lease_expires_at"`
+	Traceparent    string             `json:"traceparent"`
 }
