@@ -27,6 +27,7 @@ Do not claim tests pass unless you ran them and can report the result. Do not cl
 - Do not perform broad refactors while implementing a small feature.
 - Do not edit the roadmap to mark unfinished work complete.
 - If a requirement is ambiguous or an irreversible decision is needed, state the assumption and ask the project owner.
+- The owner has chosen to postpone production deployment until the final deployment/release stage; no production host has been selected. Do not ask the owner to provision a server or block locally verifiable work on production evidence. Keep deployment-dependent checks explicitly deferred and unverified, not passed, and revisit them before public exposure; postponing deployment does not complete their roadmap phase.
 
 ## 3. Architecture boundaries
 
