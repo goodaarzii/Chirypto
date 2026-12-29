@@ -449,19 +449,19 @@ func (s *Service) newSession(userID uuid.UUID, email string, now time.Time) (Tok
 		return TokenPair{}, SessionRecord{}, fmt.Errorf("issue access token: %w", err)
 	}
 	return TokenPair{
-			UserID:       userID,
-			Email:        email,
-			AccessToken:  accessToken,
-			RefreshToken: refreshToken,
-			ExpiresIn:    int64(accessExpiresAt.Sub(now).Seconds()),
-		}, SessionRecord{
-			ID:               sessionID,
-			UserID:           userID,
-			CreatedAt:        now,
-			ExpiresAt:        now.Add(SessionLifetime),
-			RefreshTokenID:   refreshRecord.ID,
-			RefreshTokenHash: refreshRecord.Hash,
-		}, nil
+		UserID:       userID,
+		Email:        email,
+		AccessToken:  accessToken,
+		RefreshToken: refreshToken,
+		ExpiresIn:    int64(accessExpiresAt.Sub(now).Seconds()),
+	}, SessionRecord{
+		ID:               sessionID,
+		UserID:           userID,
+		CreatedAt:        now,
+		ExpiresAt:        now.Add(SessionLifetime),
+		RefreshTokenID:   refreshRecord.ID,
+		RefreshTokenHash: refreshRecord.Hash,
+	}, nil
 }
 
 func newRefreshToken(sessionID uuid.UUID, now time.Time) (string, RefreshTokenRecord, error) {

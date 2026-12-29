@@ -142,14 +142,14 @@ func testTLSFiles(t *testing.T) (config.GRPCServerTLSConfig, config.GRPCClientTL
 	clientCertificateFile := writeTestFile(t, directory, "client.pem", clientCertificate)
 	clientKeyFile := writeTestFile(t, directory, "client-key.pem", clientKey)
 	return config.GRPCServerTLSConfig{
-			CertificateFile: serverCertificateFile,
-			PrivateKeyFile:  serverKeyFile,
-			ClientCAFile:    caFile,
-		}, config.GRPCClientTLSConfig{
-			RootCAFile:      caFile,
-			CertificateFile: clientCertificateFile,
-			PrivateKeyFile:  clientKeyFile,
-		}, caPEM
+		CertificateFile: serverCertificateFile,
+		PrivateKeyFile:  serverKeyFile,
+		ClientCAFile:    caFile,
+	}, config.GRPCClientTLSConfig{
+		RootCAFile:      caFile,
+		CertificateFile: clientCertificateFile,
+		PrivateKeyFile:  clientKeyFile,
+	}, caPEM
 }
 
 func issueTestCertificate(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey, now time.Time, commonName string, usage x509.ExtKeyUsage, serial int64) ([]byte, []byte) {

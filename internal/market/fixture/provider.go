@@ -131,13 +131,13 @@ func DemoCatalog() ([]market.Asset, []market.ProviderAssetMapping) {
 	tokenAMappingAssetID := tokenAID
 	tokenBMappingAssetID := tokenBID
 	return []market.Asset{
-			{ID: bitcoinID, Symbol: "BTC", Name: "Bitcoin sample", AssetType: market.AssetTypeCrypto},
-			{ID: tokenAID, Symbol: "TEST", Name: "Sample Token A", AssetType: market.AssetTypeCrypto},
-			{ID: tokenBID, Symbol: "TEST", Name: "Sample Token B", AssetType: market.AssetTypeCrypto},
-		}, []market.ProviderAssetMapping{
-			{ProviderID: ProviderID, ProviderAssetID: "bitcoin-demo", AssetID: &bitcoinMappingAssetID, Status: market.MappingApproved, SourceSymbol: "BTC", SourceName: "Bitcoin sample", ReviewedAt: &bitcoinReviewedAt},
-			{ProviderID: ProviderID, ProviderAssetID: "token-a-demo", AssetID: &tokenAMappingAssetID, Status: market.MappingApproved, SourceSymbol: "TEST", SourceName: "Sample Token A", ReviewedAt: &tokenAReviewedAt},
-			{ProviderID: ProviderID, ProviderAssetID: "token-b-demo", AssetID: &tokenBMappingAssetID, Status: market.MappingApproved, SourceSymbol: "TEST", SourceName: "Sample Token B", ReviewedAt: &tokenBReviewedAt},
-			{ProviderID: ProviderID, ProviderAssetID: "unmapped-demo", Status: market.MappingPendingReview, SourceSymbol: "PENDING", SourceName: "Unmapped Sample Asset"},
-		}
+		{ID: bitcoinID, Symbol: "BTC", Name: "Bitcoin sample", AssetType: market.AssetTypeCrypto},
+		{ID: tokenAID, Symbol: "TEST", Name: "Sample Token A", AssetType: market.AssetTypeCrypto},
+		{ID: tokenBID, Symbol: "TEST", Name: "Sample Token B", AssetType: market.AssetTypeCrypto},
+	}, []market.ProviderAssetMapping{
+		{ProviderID: ProviderID, ProviderAssetID: "bitcoin-demo", AssetID: &bitcoinMappingAssetID, Status: market.MappingApproved, SourceSymbol: "BTC", SourceName: "Bitcoin sample", ReviewedAt: &bitcoinReviewedAt},
+		{ProviderID: ProviderID, ProviderAssetID: "token-a-demo", AssetID: &tokenAMappingAssetID, Status: market.MappingApproved, SourceSymbol: "TEST", SourceName: "Sample Token A", ReviewedAt: &tokenAReviewedAt},
+		{ProviderID: ProviderID, ProviderAssetID: "token-b-demo", AssetID: &tokenBMappingAssetID, Status: market.MappingApproved, SourceSymbol: "TEST", SourceName: "Sample Token B", ReviewedAt: &tokenBReviewedAt},
+		{ProviderID: ProviderID, ProviderAssetID: "unmapped-demo", Status: market.MappingPendingReview, SourceSymbol: "PENDING", SourceName: "Unmapped Sample Asset"},
+	}
 }
