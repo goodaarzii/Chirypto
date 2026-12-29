@@ -26,6 +26,13 @@ Phase 19 needs a repeatable, auditable image release path. The repository alread
 
 ## Operator verification
 
+Before the first release, the repository owner must complete this repository-side preflight:
+
+- Create an active tag ruleset targeting `v*`. Restrict updates and deletions, and limit tag creation and any bypass to approved release maintainers.
+- Keep the repository or organization default `GITHUB_TOKEN` permissions read-only. Confirm the workflow can write only to the intended GHCR packages through its job-scoped `packages: write` permission; restrict package administration and do not add a PAT.
+- After a tag-triggered run succeeds, confirm the `chirypto-release-<version>` artifact exists and contains all six image references and digests. Check the workflow summary for the corresponding source commit before treating the artifact as deployable.
+- If promotion fails after some version tags were created, inspect the run and registry before any recovery attempt. Do not delete or overwrite a partial release as an automatic retry strategy.
+
 Before deployment, verify an image digest from the release values artifact with the same repository, workflow, and tag identity used by the signing job. For example, set `RELEASE_VERSION`, `IMAGE_REF`, and `DIGEST` to values from the approved release, then run:
 
 ```sh
@@ -39,6 +46,9 @@ The repository path and release tag are trust-policy inputs; do not broaden them
 ## References
 
 - [GitHub: Publishing Docker images](https://docs.github.com/en/actions/publishing-packages/publishing-docker-images)
+- [GitHub: Available rules for rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
+- [GitHub: Managing Actions settings and `GITHUB_TOKEN` permissions](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository)
+- [GitHub: Publishing and installing a package with Actions](https://docs.github.com/en/packages/managing-github-packages-using-github-actions-workflows/publishing-and-installing-a-package-with-github-actions)
 - [Docker Buildx: SBOM and provenance attestations](https://docs.docker.com/build/metadata/attestations/)
 - [Sigstore: Cosign in CI](https://docs.sigstore.dev/quickstart/quickstart-ci/)
 - [Trivy: GitHub Actions](https://github.com/aquasecurity/trivy-action)
