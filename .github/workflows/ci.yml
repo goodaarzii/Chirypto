@@ -46,6 +46,9 @@ jobs:
       - name: Test GHCR release tag validation
         run: bash ./scripts/test-release-tag-validation.sh
 
+      - name: Test GHCR digest-pinned values rendering
+        run: bash ./scripts/test-release-values-rendering.sh
+
       - name: Build service entry points
         run: go build -ldflags "-X github.com/goodaarzii/Chirypto/internal/platform/buildinfo.Version=${GITHUB_REF_NAME} -X github.com/goodaarzii/Chirypto/internal/platform/buildinfo.Commit=${GITHUB_SHA}" ./cmd/...
 
@@ -374,22 +377,10 @@ jobs:
         env:
           RELEASE_VERSION: ${{ github.ref_name }}
         run: |
-          {
-            printf 'image:\n  tag: "%s"\n  pullPolicy: IfNotPresent\n  digests:\n' "$RELEASE_VERSION"
-            for name in api marketdata realtime alertworker migrator nats-bootstrap; do
-              record="$RUNNER_TEMP/release-digests/release-${name}.json"
-              chart_name="$(jq -er '.chartName' "$record")"
-              digest="$(jq -er '.digest' "$record")"
-              printf '    %s: "%s"\n' "$chart_name" "$digest"
-            done
-            printf 'images:\n'
-            for name in api marketdata realtime alertworker migrator nats-bootstrap; do
-              record="$RUNNER_TEMP/release-digests/release-${name}.json"
-              chart_name="$(jq -er '.chartName' "$record")"
-              image_ref="$(jq -er '.image' "$record")"
-              printf '  %s: "%s"\n' "$chart_name" "$image_ref"
-            done
-          } > "$RUNNER_TEMP/release-values.yaml"
+          bash ./scripts/render-release-values.sh \
+            "$RUNNER_TEMP/release-digests" "$RELEASE_VERSION" \
+            "$GITHUB_REPOSITORY" "$GITHUB_SHA" \
+            "$RUNNER_TEMP/release-values.yaml"
           {
             printf '### GHCR release %s\n\n' "$RELEASE_VERSION"
             printf 'Each image passed the Go/contract/secret gates and the high/critical vulnerability scan. Deploy using these scanned digests:\n\n'
