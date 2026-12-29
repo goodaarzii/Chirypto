@@ -4,9 +4,15 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if (-not (Get-Command curl.exe -ErrorAction SilentlyContinue)) {
-    throw 'curl.exe is required for the local HTTPS ingress smoke test.'
+$curlCommand = Get-Command 'curl.exe' -ErrorAction SilentlyContinue
+if ($null -eq $curlCommand) {
+    $curlCommand = Get-Command 'curl' -ErrorAction SilentlyContinue
 }
+if ($null -eq $curlCommand) {
+    throw 'curl is required for the HTTPS ingress smoke test.'
+}
+$curlExecutable = $curlCommand.Source
+$nullOutput = if ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) { 'NUL' } else { '/dev/null' }
 if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
     throw 'go is required for the authenticated local WSS smoke test.'
 }
@@ -27,7 +33,7 @@ function Get-HttpStatus {
         [Parameter(Mandatory = $true)][string[]]$CurlArguments,
         [Parameter(Mandatory = $true)][string]$Description
     )
-    $status = & curl.exe @CurlArguments
+    $status = & $curlExecutable @CurlArguments
     if ($LASTEXITCODE -ne 0) {
         throw "$Description request failed at the transport layer."
     }
@@ -61,15 +67,15 @@ foreach ($dependency in @('postgres', 'redis', 'nats')) {
 }
 
 $healthStatus = Get-ExpectedHttpStatus -CurlArguments @(
-    '-k', '--silent', '--show-error', '--output', 'NUL', '--write-out', '%{http_code}', "$BaseUrl/health/ready"
+    '-k', '--silent', '--show-error', '--output', $nullOutput, '--write-out', '%{http_code}', "$BaseUrl/health/ready"
 ) -Description 'HTTPS readiness' -ExpectedStatus '200'
 
 $marketStatus = Get-ExpectedHttpStatus -CurlArguments @(
-    '-k', '--silent', '--show-error', '--output', 'NUL', '--write-out', '%{http_code}', "$BaseUrl/api/v1/market/overview?quote_currency=USD"
+    '-k', '--silent', '--show-error', '--output', $nullOutput, '--write-out', '%{http_code}', "$BaseUrl/api/v1/market/overview?quote_currency=USD"
 ) -Description 'Public API market overview' -ExpectedStatus '200'
 
 $websocketStatus = Get-ExpectedHttpStatus -CurlArguments @(
-    '-k', '--silent', '--show-error', '--http1.1', '--output', 'NUL', '--write-out', '%{http_code}',
+    '-k', '--silent', '--show-error', '--http1.1', '--output', $nullOutput, '--write-out', '%{http_code}',
     '--header', 'Origin: https://localhost:8443',
     '--header', 'Connection: Upgrade',
     '--header', 'Upgrade: websocket',

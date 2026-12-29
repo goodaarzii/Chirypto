@@ -1,5 +1,7 @@
 param(
     [switch]$SkipImageBuild,
+    [switch]$SkipLocalImageLoad,
+    [string[]]$AdditionalValues = @(),
     [string]$ClusterName = 'chirypto'
 )
 
@@ -105,6 +107,11 @@ foreach ($requiredCommand in @('docker', 'kind', 'kubectl', 'helm', 'go')) {
     }
 }
 $EnvironmentValues = Assert-LocalEnvironment
+foreach ($AdditionalValuesPath in $AdditionalValues) {
+    if (-not (Test-Path -LiteralPath $AdditionalValuesPath -PathType Leaf)) {
+        throw "Additional Helm values file not found: $AdditionalValuesPath"
+    }
+}
 
 $images = @(
     @{ Target = 'api'; Name = 'chirypto/api:phase17-local' },
@@ -155,8 +162,10 @@ Invoke-Checked 'helm' @(
 Invoke-Checked 'kubectl' @('--context', $Context, 'wait', '--for=condition=Established', 'crd/ciliumnetworkpolicies.cilium.io', '--timeout=2m')
 Invoke-Checked 'kubectl' @('--context', $Context, '--namespace', 'kube-system', 'rollout', 'status', 'daemonset/cilium', '--timeout=5m')
 
-foreach ($image in $images) {
-    Invoke-Checked 'kind' @('load', 'docker-image', $image.Name, '--name', $ClusterName)
+if (-not $SkipLocalImageLoad) {
+    foreach ($image in $images) {
+        Invoke-Checked 'kind' @('load', 'docker-image', $image.Name, '--name', $ClusterName)
+    }
 }
 
 foreach ($namespace in @($AppNamespace, $DataNamespace)) {
@@ -307,6 +316,9 @@ $helmBaseArguments = @(
     '--values', $ValuesPath,
     '--wait', '--wait-for-jobs', '--timeout', '10m'
 )
+foreach ($AdditionalValuesPath in $AdditionalValues) {
+    $helmBaseArguments += @('--values', $AdditionalValuesPath)
+}
 Invoke-Checked 'helm' ($helmBaseArguments + @('--set', 'backend.enabled=false', '--set', 'migrations.enabled=false'))
 Invoke-Checked 'helm' ($helmBaseArguments + @('--set', 'backend.enabled=false', '--set', 'migrations.enabled=true'))
 Invoke-Checked 'helm' ($helmBaseArguments + @('--set', 'backend.enabled=true', '--set', 'migrations.enabled=false'))

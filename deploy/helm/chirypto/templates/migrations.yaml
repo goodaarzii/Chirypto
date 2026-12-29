@@ -23,6 +23,10 @@ spec:
     spec:
       serviceAccountName: {{ include "chirypto.workloadName" (dict "root" $root "suffix" (printf "migrate-%s" $service)) }}
       automountServiceAccountToken: false
+      {{- with $root.Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       restartPolicy: Never
       securityContext:
         runAsNonRoot: true

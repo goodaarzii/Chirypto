@@ -30,6 +30,10 @@ spec:
     spec:
       serviceAccountName: {{ include "chirypto.workloadName" (dict "root" $root "suffix" $name) }}
       automountServiceAccountToken: false
+      {{- with $root.Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       terminationGracePeriodSeconds: {{ $workload.terminationGracePeriodSeconds | default 30 }}
       securityContext:
         runAsNonRoot: true

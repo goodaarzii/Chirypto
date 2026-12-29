@@ -19,6 +19,10 @@ spec:
     spec:
       serviceAccountName: {{ include "chirypto.workloadName" (dict "root" . "suffix" "nats-bootstrap") }}
       automountServiceAccountToken: false
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       restartPolicy: Never
       securityContext:
         runAsNonRoot: true

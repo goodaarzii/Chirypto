@@ -55,6 +55,7 @@ resourceQuotas:
 image:
   tag: dev
   pullPolicy: IfNotPresent
+  pullSecrets: []
   digests: {}
 
 images:
