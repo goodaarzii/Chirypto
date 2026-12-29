@@ -640,6 +640,12 @@ Apply and verify cluster/application security controls.
 - Workloads operate without privileged access.
 - Negative network and RBAC tests prove intended restrictions.
 
+### Local acceptance evidence (2026-12-29)
+- `task k8s:lint` passed Helm lint and template rendering.
+- `task k8s:up` passed against the local Cilium-backed `kind-chirypto` cluster: all application and data workloads became ready, HTTPS/readiness and authenticated WSS checks passed, and the live security test confirmed denied app/data paths, Collector-only approved-provider egress, denied unapproved egress, restricted workload RBAC, and Restricted Pod Security Admission enforcement.
+- `task k8s:acceptance` passed API pod recovery and a local image-tag rolling update; `task k8s:smoke` and `task k8s:security:test` passed again after the chart image was restored. The local Phase 18 exit criteria are met; production CNI enforcement, ingress/TLS, secrets, and deployment remain deferred and unverified.
+- No HPA is justified without local metrics or a measured scaling basis. The chart renders PDBs only for workloads with configured redundancy; the single-replica local cluster has none. Registry scanning remains Phase 19 work.
+
 ## Phase 19 — CI/CD and release engineering
 
 ### Goal
