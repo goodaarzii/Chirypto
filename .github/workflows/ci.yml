@@ -4,7 +4,13 @@ on:
   push:
     branches:
       - main
+    tags:
+      - 'v*'
   pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -70,6 +76,11 @@ jobs:
         if: github.event_name == 'pull_request'
         run: go run github.com/bufbuild/buf/cmd/buf@v1.75.0 breaking api/proto --against '.git#branch=${{ github.event.pull_request.base.ref }},subdir=api/proto'
 
+      - name: Lint and render Helm chart
+        run: |
+          go run helm.sh/helm/v4/cmd/helm@v4.3.3 lint deploy/helm/chirypto --values deploy/helm/chirypto/values-local.yaml
+          go run helm.sh/helm/v4/cmd/helm@v4.3.3 template chirypto deploy/helm/chirypto --namespace chirypto-app --values deploy/helm/chirypto/values-local.yaml
+
   secret-scan:
     name: Secret scan
     runs-on: ubuntu-latest
@@ -86,3 +97,295 @@ jobs:
         uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  release-candidates:
+    name: Build and scan ${{ matrix.image }}
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - check
+      - secret-scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: api
+            target: api
+          - image: marketdata
+            target: marketdata
+          - image: realtime
+            target: realtime
+          - image: alertworker
+            target: alertworker
+          - image: migrator
+            target: migrator
+          - image: nats-bootstrap
+            target: nats-bootstrap
+    steps:
+      - name: Check out source without persisting credentials
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Validate release tag and derive image reference
+        id: image
+        shell: bash
+        env:
+          IMAGE_NAME: ${{ matrix.image }}
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo 'Release tags must use stable vMAJOR.MINOR.PATCH form.' >&2
+            exit 1
+          fi
+          repository="${GITHUB_REPOSITORY,,}"
+          image="ghcr.io/${repository}/${IMAGE_NAME}"
+          echo "ref=$image" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR with the job-scoped token
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Refuse to overwrite an existing version tag
+        shell: bash
+        env:
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+        run: |
+          if docker buildx imagetools inspect "$IMAGE_REF:$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "Release image tag already exists; refusing to overwrite $IMAGE_REF:$GITHUB_REF_NAME." >&2
+            exit 1
+          fi
+
+      - name: Build and push multi-architecture candidate with SBOM and provenance
+        id: build
+        shell: bash
+        env:
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+          IMAGE_TARGET: ${{ matrix.target }}
+        run: |
+          metadata_file="$RUNNER_TEMP/${IMAGE_TARGET}-build-metadata.json"
+          candidate_tag="candidate-${GITHUB_REF_NAME}-${GITHUB_SHA}"
+          docker buildx build \
+            --file Dockerfile \
+            --target "$IMAGE_TARGET" \
+            --platform linux/amd64,linux/arm64 \
+            --build-arg "BUILD_VERSION=$GITHUB_REF_NAME" \
+            --build-arg "BUILD_COMMIT=$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.version=$GITHUB_REF_NAME" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --sbom=true \
+            --provenance=mode=max \
+            --metadata-file "$metadata_file" \
+            --tag "$IMAGE_REF:$candidate_tag" \
+            --push \
+            .
+          digest="$(jq -er '."containerimage.digest"' "$metadata_file")"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo 'Buildx did not return a valid image digest.' >&2
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "candidate_tag=$candidate_tag" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve platform manifest digests
+        id: manifests
+        shell: bash
+        env:
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          index="$(docker buildx imagetools inspect --raw "$IMAGE_REF@$IMAGE_DIGEST")"
+          for architecture in amd64 arm64; do
+            digest="$(printf '%s' "$index" | jq -er --arg architecture "$architecture" '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $architecture) | .digest')"
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "Build index does not contain exactly one linux/$architecture manifest." >&2
+              exit 1
+            fi
+            echo "${architecture}_digest=$digest" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: Scan linux/amd64 manifest
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.image.outputs.ref }}@${{ steps.manifests.outputs.amd64_digest }}
+          format: table
+          exit-code: '1'
+          severity: CRITICAL,HIGH
+          scanners: vuln
+          version: v0.77.0
+
+      - name: Scan linux/arm64 manifest
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.image.outputs.ref }}@${{ steps.manifests.outputs.arm64_digest }}
+          format: table
+          exit-code: '1'
+          severity: CRITICAL,HIGH
+          scanners: vuln
+          version: v0.77.0
+
+      - name: Record scanned digest for the gated promotion job
+        shell: bash
+        env:
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+          IMAGE_NAME: ${{ matrix.image }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          CANDIDATE_TAG: ${{ steps.build.outputs.candidate_tag }}
+        run: |
+          chart_name="$IMAGE_NAME"
+          if [[ "$chart_name" == 'nats-bootstrap' ]]; then
+            chart_name='natsBootstrap'
+          fi
+          jq -n \
+            --arg image "$IMAGE_REF" \
+            --arg name "$IMAGE_NAME" \
+            --arg chart_name "$chart_name" \
+            --arg digest "$IMAGE_DIGEST" \
+            --arg candidate "$CANDIDATE_TAG" \
+            --arg version "$GITHUB_REF_NAME" \
+            --arg commit "$GITHUB_SHA" \
+            '{image: $image, name: $name, chartName: $chart_name, digest: $digest, candidate: $candidate, version: $version, commit: $commit}' \
+            > "$RUNNER_TEMP/release-${IMAGE_NAME}.json"
+
+      - name: Upload scanned image digest record
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-digest-${{ matrix.image }}
+          path: ${{ runner.temp }}/release-${{ matrix.image }}.json
+          if-no-files-found: error
+          retention-days: 90
+
+  promote-release:
+    name: Promote, sign, and publish Helm values
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: release-candidates
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Log in to GHCR with the job-scoped token
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Download scanned digest records
+        uses: actions/download-artifact@e455989ae00f5bdd4054f05d3e972c6bf8a62dc5 # v8.0.2
+        with:
+          pattern: release-digest-*
+          path: ${{ runner.temp }}/release-digests
+          merge-multiple: true
+
+      - name: Validate complete scan set and refuse tag overwrite
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ github.ref_name }}
+        run: |
+          for name in api marketdata realtime alertworker migrator nats-bootstrap; do
+            record="$RUNNER_TEMP/release-digests/release-${name}.json"
+            if [[ ! -f "$record" ]]; then
+              echo "Missing scanned image record for $name; refusing partial release." >&2
+              exit 1
+            fi
+            jq -e --arg version "$RELEASE_VERSION" --arg commit "$GITHUB_SHA" \
+              '.version == $version and .commit == $commit and (.digest | test("^sha256:[0-9a-f]{64}$"))' \
+              "$record" >/dev/null
+            image_ref="$(jq -er '.image' "$record")"
+            digest="$(jq -er '.digest' "$record")"
+            docker buildx imagetools inspect "$image_ref@$digest" >/dev/null
+            if docker buildx imagetools inspect "$image_ref:$RELEASE_VERSION" >/dev/null 2>&1; then
+              echo "Release image tag already exists; refusing to overwrite $image_ref:$RELEASE_VERSION." >&2
+              exit 1
+            fi
+          done
+
+      - name: Promote all scanned digests to the immutable release version
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ github.ref_name }}
+        run: |
+          for name in api marketdata realtime alertworker migrator nats-bootstrap; do
+            record="$RUNNER_TEMP/release-digests/release-${name}.json"
+            image_ref="$(jq -er '.image' "$record")"
+            digest="$(jq -er '.digest' "$record")"
+            docker buildx imagetools create --tag "$image_ref:$RELEASE_VERSION" "$image_ref@$digest"
+            promoted_digest="$(docker buildx imagetools inspect "$image_ref:$RELEASE_VERSION" --format '{{.Manifest.Digest}}')"
+            if [[ "$promoted_digest" != "$digest" ]]; then
+              echo "Promoted tag did not preserve the scanned digest for $name." >&2
+              exit 1
+            fi
+            echo "Published $image_ref@$digest"
+          done
+
+      - name: Sign and verify promoted image digests
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ github.ref_name }}
+        run: |
+          certificate_identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/ci.yml@refs/tags/${RELEASE_VERSION}"
+          for name in api marketdata realtime alertworker migrator nats-bootstrap; do
+            record="$RUNNER_TEMP/release-digests/release-${name}.json"
+            image_ref="$(jq -er '.image' "$record")"
+            digest="$(jq -er '.digest' "$record")"
+            cosign sign --yes "$image_ref@$digest"
+            cosign verify "$image_ref@$digest" \
+              --certificate-identity "$certificate_identity" \
+              --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+              >/dev/null
+            echo "Signed and verified $image_ref@$digest"
+          done
+
+      - name: Generate digest-pinned Helm values
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ github.ref_name }}
+        run: |
+          {
+            printf 'image:\n  tag: "%s"\n  pullPolicy: IfNotPresent\n  digests:\n' "$RELEASE_VERSION"
+            for name in api marketdata realtime alertworker migrator nats-bootstrap; do
+              record="$RUNNER_TEMP/release-digests/release-${name}.json"
+              chart_name="$(jq -er '.chartName' "$record")"
+              digest="$(jq -er '.digest' "$record")"
+              printf '    %s: "%s"\n' "$chart_name" "$digest"
+            done
+            printf 'images:\n'
+            for name in api marketdata realtime alertworker migrator nats-bootstrap; do
+              record="$RUNNER_TEMP/release-digests/release-${name}.json"
+              chart_name="$(jq -er '.chartName' "$record")"
+              image_ref="$(jq -er '.image' "$record")"
+              printf '  %s: "%s"\n' "$chart_name" "$image_ref"
+            done
+          } > "$RUNNER_TEMP/release-values.yaml"
+          {
+            printf '### GHCR release %s\n\n' "$RELEASE_VERSION"
+            printf 'Each image passed the Go/contract/secret gates and the high/critical vulnerability scan. Deploy using these scanned digests:\n\n'
+            printf '| Image | Digest | Commit |\n|---|---|---|\n'
+            for name in api marketdata realtime alertworker migrator nats-bootstrap; do
+              record="$RUNNER_TEMP/release-digests/release-${name}.json"
+              printf '| %s | `%s` | `%s` |\n' "$name" "$(jq -r '.digest' "$record")" "$(jq -r '.commit' "$record")"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload digest-pinned Helm release values
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chirypto-release-${{ github.ref_name }}
+          path: ${{ runner.temp }}/release-values.yaml
+          if-no-files-found: error
+          retention-days: 90

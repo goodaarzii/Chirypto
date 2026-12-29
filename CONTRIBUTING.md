@@ -46,7 +46,11 @@ Run these from the repository root in PowerShell or another shell. Before starti
 | `task infra:logs` | Follow dependency logs |
 | `task infra:down` | Stop dependencies while preserving data volumes |
 | `task db:migrate` | Apply available Goose migrations to the Public API, Market Data, and Alert Worker databases |
+| `task k8s:lint` | Lint and render the local Helm chart |
+| `task k8s:acceptance` | Run local kind smoke checks across a Helm upgrade and revision rollback |
 
 The other runtimes run as `task marketdata:run`, `task realtime:run`, and `task alertworker:run`. Legacy `task run-api` and `task run-*` aliases remain available. The Public API now includes the initial password-authentication endpoints; other product API routes, provider integrations, domain workers, and market/alert database schemas are not implemented. To intentionally remove all local database, Redis, and JetStream data, run `docker compose down --volumes --remove-orphans`; the normal `task infra:down` command does not delete volumes.
 
-GitHub Actions runs Go formatting, vet, tests, builds with version/commit metadata, `govulncheck`, OpenAPI lint and breaking checks, Protobuf lint/build/reproducibility/breaking checks, SQLC generation and Goose migration validation when configured, and Gitleaks. SQLC generation skips until `sqlc.yaml` exists; Goose validates each migration directory when it contains SQL migrations. Do not add placeholder domain schema merely to make those checks run.
+GitHub Actions runs Go formatting, vet, tests, builds with version/commit metadata, `govulncheck`, OpenAPI lint and breaking checks, Protobuf lint/build/reproducibility/breaking checks, Helm lint/render, SQLC generation and Goose migration validation when configured, and Gitleaks. SQLC generation skips until `sqlc.yaml` exists; Goose validates each migration directory when it contains SQL migrations. Do not add placeholder domain schema merely to make those checks run.
+
+Pushing a stable `vMAJOR.MINOR.PATCH` tag starts the GHCR release path after those checks pass. It builds and scans all six multi-architecture images, promotes the scanned digests, signs and verifies each digest with GitHub OIDC, and then uploads a digest-pinned Helm values artifact; an existing version tag is not overwritten. The release workflow does not deploy to a hosted environment. Configure protected `v*` tags and verify the GHCR workflow in the repository before relying on it; local deployment/rollback validation is `task k8s:acceptance`.

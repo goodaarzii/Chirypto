@@ -134,7 +134,7 @@ The local NATS JetStream store uses a named Compose volume but has no replicatio
 
 ### Current rollback boundary
 
-This repository has no selected production host, deployed release inventory, immutable application image/chart, or release pipeline to roll back. Compose runs PostgreSQL, Redis, NATS, and observability dependencies; the Go services are started as host processes through Taskfile tasks. Therefore this runbook defines decision checks, not executable production rollout commands.
+The repository now has a tag-gated GHCR release pipeline that produces digest-pinned image values, but no hosted deployment target or deployed release inventory is selected. Compose runs PostgreSQL, Redis, NATS, and observability dependencies; the Go services are also started as host processes through Taskfile tasks. The local kind acceptance command exercises Helm revision rollback with identical image contents, not a production release rollback. Therefore this runbook defines production decision checks, not executable hosted rollout commands.
 
 The repository has 26 current Goose migrations with `Down` sections, but several reverse operations drop tables and their data. A migration having a `Down` section does not demonstrate that an older application is compatible with the new schema or that rolling back preserves data. Do not use `goose down`, `task db:migrate`, a volume reset, or a database restore as a routine application rollback.
 
@@ -146,11 +146,11 @@ The repository has 26 current Goose migrations with `Down` sections, but several
 4. If a migration itself failed, preserve the database and migration state for review. Do not manually edit the Goose version table or rerun a partially applied migration without confirming its transaction and recovery behavior.
 5. After an approved application rollback or forward fix, verify readiness and one non-destructive representative operation, then inspect outbox/consumer behavior for duplicate or pending work. Record the artifact and schema versions and the verification result without including secrets or payloads.
 
-For local development, stop only the affected host process and use the repository owner's normal version-control review; do not run destructive Git commands to discard work. `task infra:down` stops dependency containers while preserving their named volumes, but it does not roll back application code or schema.
+For local development, stop only the affected host process and use the repository owner's normal version-control review; do not run destructive Git commands to discard work. `task k8s:acceptance` verifies local Helm rollout and rollback plus smoke checks; it does not prove compatibility between different application versions. `task infra:down` stops dependency containers while preserving their named volumes, but it does not roll back application code or schema.
 
 ### Production gap
 
-Before public deployment, the owner must select the deployment platform and define artifact retention, rollout/rollback authority, health gates, schema compatibility policy, migration failure handling, data restoration approval, and verification/communications. No production rollback has been executed or verified.
+Before public deployment, the owner must select the deployment platform and define artifact retention, rollout/rollback authority, health gates, schema compatibility policy, migration failure handling, data restoration approval, and verification/communications. The release workflow does not deploy to a hosted test or production environment, and no production rollback has been executed or verified. Protected Git tag rules, hosted environment approvals, secret-manager integration, and deployment-specific image-pull access must also be configured and reviewed before exposure.
 
 ## Credential rotation
 

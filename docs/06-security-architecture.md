@@ -142,8 +142,9 @@ The initial product does not fetch arbitrary user-supplied URLs. Keep it that wa
 - Default-deny ingress/egress NetworkPolicies with explicit DNS, ingress, DB, Redis, NATS and provider egress rules.
 - Verify CNI enforcement; a NetworkPolicy object alone is not proof that the cluster enforces policy.
 - Least-privilege RBAC and no wildcard verbs/resources without explicit justification.
-- Immutable image digests for release deployments.
-- Image/dependency scanning and SBOM.
+- Deploy release images by digest; the tag-gated GHCR workflow refuses to overwrite an existing version tag and emits a digest-pinned Helm values artifact.
+- Keep image builds behind Go, contract, dependency, and secret gates; scan each candidate digest for high/critical vulnerabilities before version-tag promotion.
+- Attach BuildKit SBOM and provenance attestations to release candidates; keylessly sign promoted image digests with GitHub OIDC and verify the exact workflow/tag identity before publishing deployable values. Keep the package-writing `GITHUB_TOKEN` scoped to release jobs rather than storing a registry credential.
 - Secrets not committed as plaintext manifests.
 - Admission controls and deployment review in later hardening phases.
 

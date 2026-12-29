@@ -255,7 +255,7 @@ tasks:
       - powershell -NoProfile -ExecutionPolicy Bypass -File scripts/k8s-security-test.ps1
 
   k8s:acceptance:
-    desc: Test API pod recovery and a local image-tag rolling update on kind.
+    desc: Test local Helm rollout, authenticated smoke checks, revision rollback, and post-rollback health on kind.
     cmds:
       - powershell -NoProfile -ExecutionPolicy Bypass -File scripts/k8s-acceptance.ps1
 

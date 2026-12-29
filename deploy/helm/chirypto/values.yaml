@@ -53,17 +53,17 @@ resourceQuotas:
       memory: 3Gi
 
 image:
-  tag: phase17-local
+  tag: dev
   pullPolicy: IfNotPresent
   digests: {}
 
 images:
-  api: chirypto/api
-  marketdata: chirypto/marketdata
-  realtime: chirypto/realtime
-  alertworker: chirypto/alertworker
-  migrator: chirypto/migrator
-  natsBootstrap: chirypto/nats-bootstrap
+  api: ghcr.io/goodaarzii/chirypto/api
+  marketdata: ghcr.io/goodaarzii/chirypto/marketdata
+  realtime: ghcr.io/goodaarzii/chirypto/realtime
+  alertworker: ghcr.io/goodaarzii/chirypto/alertworker
+  migrator: ghcr.io/goodaarzii/chirypto/migrator
+  natsBootstrap: ghcr.io/goodaarzii/chirypto/nats-bootstrap
 
 credentialsSecret: chirypto-runtime
 

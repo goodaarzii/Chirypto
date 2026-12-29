@@ -32,7 +32,7 @@ This is the project execution plan. The phases are intentionally granular and ge
 | 21 | Release candidate | End-to-end acceptance and operational handover |
 | 22 | Future expansion | News, on-chain, order book/trades only after review |
 
-**Current direction:** Phase 13 (Android and iOS clients) is intentionally deferred from the current delivery scope; it is not considered complete. Phase 14 is the next active phase. The owner has also chosen to defer production deployment until the final deployment/release stage; no production host has been selected. Agents should continue locally verifiable work without blocking on production evidence, keep deployment-dependent checks explicitly deferred and unverified (not passed), and revisit them before public exposure.
+**Current direction:** Phase 13 (Android and iOS clients) is intentionally deferred from the current delivery scope; it is not considered complete. The owner has explicitly directed work on Phase 19; that does not mark Phase 14 or any other unfinished phase complete, and this slice does not implement Phase 14 tasks. The owner has also chosen to defer production deployment until the final deployment/release stage; no production host has been selected. Agents should continue locally verifiable work without blocking on production evidence, keep deployment-dependent checks explicitly deferred and unverified (not passed), and revisit them before public exposure.
 
 ---
 
@@ -644,7 +644,7 @@ Apply and verify cluster/application security controls.
 - `task k8s:lint` passed Helm lint and template rendering.
 - `task k8s:up` passed against the local Cilium-backed `kind-chirypto` cluster: all application and data workloads became ready, HTTPS/readiness and authenticated WSS checks passed, and the live security test confirmed denied app/data paths, Collector-only approved-provider egress, denied unapproved egress, restricted workload RBAC, and Restricted Pod Security Admission enforcement.
 - `task k8s:acceptance` passed API pod recovery and a local image-tag rolling update; `task k8s:smoke` and `task k8s:security:test` passed again after the chart image was restored. The local Phase 18 exit criteria are met; production CNI enforcement, ingress/TLS, secrets, and deployment remain deferred and unverified.
-- No HPA is justified without local metrics or a measured scaling basis. The chart renders PDBs only for workloads with configured redundancy; the single-replica local cluster has none. Registry scanning remains Phase 19 work.
+- No HPA is justified without local metrics or a measured scaling basis. The chart renders PDBs only for workloads with configured redundancy; the single-replica local cluster has none. Registry scanning and digest promotion are now implemented in the Phase 19 workflow, but their GHCR execution remains unverified.
 
 ## Phase 19 — CI/CD and release engineering
 
@@ -672,6 +672,11 @@ Create a repeatable, auditable release path.
 - Failed tests block promotion.
 - Deployment and rollback are repeatable.
 - Secrets are not exposed in pipeline logs.
+
+### Implementation evidence (2026-12-30; Phase 19 remains open)
+- The GitHub Actions workflow gates GHCR candidate builds on CI and Gitleaks, builds six multi-architecture images with SBOM/provenance, scans both architecture-specific child digests with Trivy `v0.77.0`, and promotes version tags only after all scans. The promotion job now keylessly signs each promoted digest with GitHub OIDC and verifies the signature against the exact workflow/tag identity before publishing digest-pinned Helm values. Actionlint and local Go/Node dependency checks passed; no tag-triggered GHCR workflow run was performed in this session.
+- `task k8s:acceptance` passed against local `kind-chirypto`: a Helm upgrade and revision rollback both completed, and authenticated HTTPS/WSS smoke checks passed before and after rollback. This uses identical local image contents and does not verify a hosted deployment or cross-version migration compatibility.
+- Hosted test/production deployment, production manual approval, GHCR permission configuration, and remote release execution remain open; the new signing/verification gate has not yet been exercised in a hosted run, and the production target remains intentionally deferred.
 
 ## Phase 20 — Performance and resilience
 

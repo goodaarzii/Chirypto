@@ -7,6 +7,14 @@ image:
   tag: phase17-local
   pullPolicy: IfNotPresent
 
+images:
+  api: chirypto/api
+  marketdata: chirypto/marketdata
+  realtime: chirypto/realtime
+  alertworker: chirypto/alertworker
+  migrator: chirypto/migrator
+  natsBootstrap: chirypto/nats-bootstrap
+
 data:
   namespace: chirypto-data
 
