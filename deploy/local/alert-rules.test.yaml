@@ -1,0 +1,49 @@
+rule_files:
+  - /etc/prometheus/alert-rules.yaml
+
+evaluation_interval: 1m
+
+tests:
+  - name: service scrape alert observes its hold duration
+    interval: 1m
+    input_series:
+      - series: 'up{job="chirypto-api", instance="127.0.0.1:9093"}'
+        values: '1 0 0 0'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ChiryptoServiceScrapeDown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: ChiryptoServiceScrapeDown
+        exp_alerts:
+          - exp_labels:
+              alertname: ChiryptoServiceScrapeDown
+              job: chirypto-api
+              instance: 127.0.0.1:9093
+              severity: warning
+              review_status: provisional
+            exp_annotations:
+              summary: Chirypto service metrics target is down
+              description: Prometheus cannot scrape chirypto-api at 127.0.0.1:9093. Check that the host service is running and that its private metrics address is reachable from the Collector.
+
+  - name: API error alert fires only after sustained threshold and sample floor
+    interval: 1m
+    input_series:
+      - series: 'api_http_requests_total{route="GET /api/v1/assets", status_class="2xx"}'
+        values: '0 5 10 15 20 25 30 35 40 45 50'
+      - series: 'api_http_requests_total{route="GET /api/v1/assets", status_class="5xx"}'
+        values: '0 1 2 3 4 5 6 7 8 9 10'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: ChiryptoAPIHighServerErrorRatio
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: ChiryptoAPIHighServerErrorRatio
+        exp_alerts:
+          - exp_labels:
+              alertname: ChiryptoAPIHighServerErrorRatio
+              severity: warning
+              review_status: provisional
+            exp_annotations:
+              summary: API server-error ratio is elevated
+              description: More than 5% of at least 20 eligible API responses were 5xx in the recent window. Inspect API logs and dependency health; this local threshold is provisional and is not an adopted SLO.

@@ -1,0 +1,71 @@
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+  prometheus:
+    config:
+      global:
+        scrape_interval: 15s
+        scrape_timeout: 5s
+      scrape_configs:
+        - job_name: chirypto-api
+          static_configs:
+            - targets: ["${env:CHIRYPTO_OTEL_SCRAPE_HOST}:9093"]
+        - job_name: chirypto-marketdata
+          static_configs:
+            - targets: ["${env:CHIRYPTO_OTEL_SCRAPE_HOST}:9091"]
+        - job_name: chirypto-realtime
+          static_configs:
+            - targets: ["${env:CHIRYPTO_OTEL_SCRAPE_HOST}:9092"]
+        - job_name: chirypto-alertworker
+          static_configs:
+            - targets: ["${env:CHIRYPTO_OTEL_SCRAPE_HOST}:9094"]
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 384
+    spike_limit_mib: 64
+  queue_batch:
+    num_consumers: 1
+    sizer: requests
+    queue_size: 32
+    block_on_overflow: true
+    wait_for_result: false
+    batch:
+      enabled: true
+      sizer: items
+      min_size: 128
+      max_size: 256
+      flush_timeout: 1s
+
+exporters:
+  debug:
+    verbosity: basic
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    send_timestamps: true
+    resource_constant_labels:
+      included: [job]
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+service:
+  extensions: [health_check]
+  pipelines:
+    metrics:
+      receivers: [prometheus]
+      processors: [memory_limiter]
+      exporters: [prometheus]
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, queue_batch]
+      exporters: [debug]
+  telemetry:
+    logs:
+      level: info

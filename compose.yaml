@@ -10,7 +10,7 @@ services:
       CHIRYPTO_MARKET_DB_PASSWORD: ${CHIRYPTO_MARKET_DB_PASSWORD:?Set CHIRYPTO_MARKET_DB_PASSWORD in .env}
       CHIRYPTO_ALERT_DB_PASSWORD: ${CHIRYPTO_ALERT_DB_PASSWORD:?Set CHIRYPTO_ALERT_DB_PASSWORD in .env}
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${CHIRYPTO_POSTGRES_HOST_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql
       - ./db/init:/docker-entrypoint-initdb.d:ro
@@ -31,7 +31,7 @@ services:
     environment:
       CHIRYPTO_REDIS_PASSWORD: ${CHIRYPTO_REDIS_PASSWORD:?Set CHIRYPTO_REDIS_PASSWORD in .env}
     ports:
-      - "127.0.0.1:6379:6379"
+      - "127.0.0.1:${CHIRYPTO_REDIS_HOST_PORT:-6379}:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -47,14 +47,19 @@ services:
     command:
       - /bin/sh
       - -ec
-      - 'exec nats-server --jetstream --store_dir /data --http_port 8222 --user "$${CHIRYPTO_NATS_USER}" --pass "$${CHIRYPTO_NATS_PASSWORD}"'
+      - 'exec nats-server --config /etc/nats/nats.conf'
     environment:
-      CHIRYPTO_NATS_USER: ${CHIRYPTO_NATS_USER:?Set CHIRYPTO_NATS_USER in .env}
+      CHIRYPTO_NATS_USER: ${CHIRYPTO_NATS_USER:-chirypto_admin}
       CHIRYPTO_NATS_PASSWORD: ${CHIRYPTO_NATS_PASSWORD:?Set CHIRYPTO_NATS_PASSWORD in .env}
+      CHIRYPTO_NATS_API_PASSWORD: ${CHIRYPTO_NATS_API_PASSWORD:?Set CHIRYPTO_NATS_API_PASSWORD in .env}
+      CHIRYPTO_NATS_MARKETDATA_PASSWORD: ${CHIRYPTO_NATS_MARKETDATA_PASSWORD:?Set CHIRYPTO_NATS_MARKETDATA_PASSWORD in .env}
+      CHIRYPTO_NATS_REALTIME_PASSWORD: ${CHIRYPTO_NATS_REALTIME_PASSWORD:?Set CHIRYPTO_NATS_REALTIME_PASSWORD in .env}
+      CHIRYPTO_NATS_ALERTWORKER_PASSWORD: ${CHIRYPTO_NATS_ALERTWORKER_PASSWORD:?Set CHIRYPTO_NATS_ALERTWORKER_PASSWORD in .env}
     ports:
-      - "127.0.0.1:4222:4222"
+      - "127.0.0.1:${CHIRYPTO_NATS_HOST_PORT:-4222}:4222"
     volumes:
       - nats_data:/data
+      - ./db/nats/nats.conf:/etc/nats/nats.conf:ro
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null 'http://127.0.0.1:8222/healthz?js-enabled-only=true'"]
       interval: 5s
@@ -62,7 +67,338 @@ services:
       retries: 12
       start_period: 5s
 
+  nats-bootstrap:
+    image: chirypto/nats-bootstrap:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: nats-bootstrap
+    restart: "no"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      CHIRYPTO_NATS_ADMIN_URL: "nats://${CHIRYPTO_NATS_USER:-chirypto_admin}:${CHIRYPTO_NATS_PASSWORD:?Set CHIRYPTO_NATS_PASSWORD in .env}@nats:4222"
+    depends_on:
+      nats:
+        condition: service_healthy
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol-contrib/otel-collector.yaml"]
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 0.50
+    pids_limit: 128
+    environment:
+      CHIRYPTO_OTEL_SCRAPE_HOST: ${CHIRYPTO_OTEL_SCRAPE_HOST:-host.docker.internal}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+      - "127.0.0.1:8889:8889"
+    expose:
+      - "13133"
+    volumes:
+      - ./deploy/local/otel-collector.yaml:/etc/otelcol-contrib/otel-collector.yaml:ro
+    healthcheck:
+      test: ["CMD", "/otelcol-contrib", "validate", "--config=/etc/otelcol-contrib/otel-collector.yaml"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    restart: unless-stopped
+    user: "65534:65534"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 0.50
+    pids_limit: 128
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --storage.tsdb.retention.size=1GB
+    ports:
+      - "127.0.0.1:${CHIRYPTO_PROMETHEUS_HOST_PORT:-9090}:9090"
+    expose:
+      - "9090"
+    volumes:
+      - ./deploy/local/prometheus.yaml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/local/alert-rules.yaml:/etc/prometheus/alert-rules.yaml:ro
+      - ./deploy/local/alert-rules.test.yaml:/etc/prometheus/alert-rules.test.yaml:ro
+      - prometheus_data:/prometheus
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null 'http://127.0.0.1:9090/-/healthy'"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  grafana:
+    image: grafana/grafana:13.4.1
+    restart: unless-stopped
+    user: "472:0"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 0.50
+    pids_limit: 128
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${CHIRYPTO_GRAFANA_ADMIN_PASSWORD:?Set CHIRYPTO_GRAFANA_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_LOG_MODE: console
+      GF_SERVER_ROOT_URL: http://localhost:${CHIRYPTO_GRAFANA_HOST_PORT:-3001}/
+    ports:
+      - "127.0.0.1:${CHIRYPTO_GRAFANA_HOST_PORT:-3001}:3000"
+    expose:
+      - "3000"
+    volumes:
+      - ./deploy/local/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./docs/observability:/etc/grafana/dashboards/chirypto:ro
+      - grafana_data:/var/lib/grafana
+    tmpfs:
+      - /tmp
+    depends_on:
+      prometheus:
+        condition: service_healthy
+
+  migrate-app:
+    image: chirypto/migrator:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: migrator
+    command: ["-dir", "/migrations/app", "up"]
+    restart: "no"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      GOOSE_DRIVER: postgres
+      GOOSE_DBSTRING: "postgres://chirypto_app:${CHIRYPTO_APP_DB_PASSWORD:?Set CHIRYPTO_APP_DB_PASSWORD in .env}@postgres:5432/app_db?sslmode=disable"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  migrate-market:
+    image: chirypto/migrator:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: migrator
+    command: ["-dir", "/migrations/market", "up"]
+    restart: "no"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      GOOSE_DRIVER: postgres
+      GOOSE_DBSTRING: "postgres://chirypto_market:${CHIRYPTO_MARKET_DB_PASSWORD:?Set CHIRYPTO_MARKET_DB_PASSWORD in .env}@postgres:5432/market_db?sslmode=disable"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  migrate-alert:
+    image: chirypto/migrator:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: migrator
+    command: ["-dir", "/migrations/alert", "up"]
+    restart: "no"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      GOOSE_DRIVER: postgres
+      GOOSE_DBSTRING: "postgres://chirypto_alert:${CHIRYPTO_ALERT_DB_PASSWORD:?Set CHIRYPTO_ALERT_DB_PASSWORD in .env}@postgres:5432/alert_db?sslmode=disable"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    image: chirypto/api:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: api
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:${CHIRYPTO_API_HOST_PORT:-8080}:8080"
+    environment:
+      CHIRYPTO_ENVIRONMENT: development
+      CHIRYPTO_API_HTTP_ADDR: "0.0.0.0:8080"
+      CHIRYPTO_API_DATABASE_URL: "postgres://chirypto_app:${CHIRYPTO_APP_DB_PASSWORD:?Set CHIRYPTO_APP_DB_PASSWORD in .env}@postgres:5432/app_db?sslmode=disable"
+      CHIRYPTO_REDIS_URL: "redis://:${CHIRYPTO_REDIS_PASSWORD:?Set CHIRYPTO_REDIS_PASSWORD in .env}@redis:6379/0"
+      CHIRYPTO_API_NATS_URL: "nats://chirypto_api:${CHIRYPTO_NATS_API_PASSWORD:?Set CHIRYPTO_NATS_API_PASSWORD in .env}@nats:4222"
+      CHIRYPTO_MARKETDATA_GRPC_TARGET: marketdata:9090
+      CHIRYPTO_BROWSER_ALLOWED_ORIGINS: ${CHIRYPTO_BROWSER_ALLOWED_ORIGINS:-http://localhost:3000}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+      nats-bootstrap:
+        condition: service_completed_successfully
+      migrate-app:
+        condition: service_completed_successfully
+      marketdata:
+        condition: service_healthy
+
+  marketdata:
+    image: chirypto/marketdata:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: marketdata
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      CHIRYPTO_ENVIRONMENT: development
+      CHIRYPTO_MARKETDATA_HTTP_ADDR: "0.0.0.0:8081"
+      CHIRYPTO_MARKETDATA_GRPC_ADDR: "0.0.0.0:9090"
+      CHIRYPTO_MARKETDATA_DATABASE_URL: "postgres://chirypto_market:${CHIRYPTO_MARKET_DB_PASSWORD:?Set CHIRYPTO_MARKET_DB_PASSWORD in .env}@postgres:5432/market_db?sslmode=disable"
+      CHIRYPTO_REDIS_URL: "redis://:${CHIRYPTO_REDIS_PASSWORD:?Set CHIRYPTO_REDIS_PASSWORD in .env}@redis:6379/0"
+      CHIRYPTO_MARKETDATA_NATS_URL: "nats://chirypto_marketdata:${CHIRYPTO_NATS_MARKETDATA_PASSWORD:?Set CHIRYPTO_NATS_MARKETDATA_PASSWORD in .env}@nats:4222"
+      CHIRYPTO_MARKETDATA_POLL_ENABLED: "false"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+      nats-bootstrap:
+        condition: service_completed_successfully
+      migrate-market:
+        condition: service_completed_successfully
+
+  realtime:
+    image: chirypto/realtime:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: realtime
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:${CHIRYPTO_REALTIME_HOST_PORT:-8082}:8082"
+    environment:
+      CHIRYPTO_ENVIRONMENT: development
+      CHIRYPTO_REALTIME_HTTP_ADDR: "0.0.0.0:8082"
+      CHIRYPTO_REDIS_URL: "redis://:${CHIRYPTO_REDIS_PASSWORD:?Set CHIRYPTO_REDIS_PASSWORD in .env}@redis:6379/0"
+      CHIRYPTO_REALTIME_NATS_URL: "nats://chirypto_realtime:${CHIRYPTO_NATS_REALTIME_PASSWORD:?Set CHIRYPTO_NATS_REALTIME_PASSWORD in .env}@nats:4222"
+      CHIRYPTO_MARKETDATA_GRPC_TARGET: marketdata:9090
+      CHIRYPTO_BROWSER_ALLOWED_ORIGINS: ${CHIRYPTO_BROWSER_ALLOWED_ORIGINS:-http://localhost:3000}
+    depends_on:
+      redis:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+      nats-bootstrap:
+        condition: service_completed_successfully
+      marketdata:
+        condition: service_healthy
+
+  alertworker:
+    image: chirypto/alertworker:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: alertworker
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      CHIRYPTO_ENVIRONMENT: development
+      CHIRYPTO_ALERTWORKER_HTTP_ADDR: "0.0.0.0:8083"
+      CHIRYPTO_ALERTWORKER_DATABASE_URL: "postgres://chirypto_alert:${CHIRYPTO_ALERT_DB_PASSWORD:?Set CHIRYPTO_ALERT_DB_PASSWORD in .env}@postgres:5432/alert_db?sslmode=disable"
+      CHIRYPTO_ALERTWORKER_NATS_URL: "nats://chirypto_alertworker:${CHIRYPTO_NATS_ALERTWORKER_PASSWORD:?Set CHIRYPTO_NATS_ALERTWORKER_PASSWORD in .env}@nats:4222"
+      CHIRYPTO_MARKETDATA_GRPC_TARGET: marketdata:9090
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+      nats-bootstrap:
+        condition: service_completed_successfully
+      migrate-alert:
+        condition: service_completed_successfully
+      marketdata:
+        condition: service_healthy
+
+  e2e:
+    image: chirypto/container-test:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: container-test
+    profiles:
+      - e2e
+    restart: "no"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      CHIRYPTO_E2E_RUN: "1"
+    depends_on:
+      api:
+        condition: service_healthy
+      marketdata:
+        condition: service_healthy
+
 volumes:
   postgres_data:
   redis_data:
   nats_data:
+  prometheus_data:
+  grafana_data:

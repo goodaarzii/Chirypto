@@ -1,0 +1,135 @@
+groups:
+  - name: chirypto-scrape-health
+    rules:
+      - alert: ChiryptoCollectorScrapeDown
+        expr: up{job="chirypto-otel-collector"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          review_status: provisional
+        annotations:
+          summary: OpenTelemetry Collector scrape is unavailable
+          description: Check the local Collector container and its Prometheus-format endpoint before investigating downstream telemetry gaps.
+      - alert: ChiryptoServiceScrapeDown
+        expr: up{job=~"chirypto-(api|marketdata|realtime|alertworker)"} == 0
+        for: 2m
+        labels:
+          severity: warning
+          review_status: provisional
+        annotations:
+          summary: Chirypto service metrics target is down
+          description: Prometheus cannot scrape {{ $labels.job }} at {{ $labels.instance }}. Check that the host service is running and that its private metrics address is reachable from the Collector.
+
+  - name: chirypto-api
+    rules:
+      - alert: ChiryptoAPIHighServerErrorRatio
+        expr: |
+          (
+            sum(increase(api_http_requests_total{route!~"GET /health/(startup|live|ready)", status_class="5xx"}[5m]))
+            /
+            sum(increase(api_http_requests_total{route!~"GET /health/(startup|live|ready)", status_class=~"2xx|3xx|5xx"}[5m]))
+          ) > 0.05
+          and
+          sum(increase(api_http_requests_total{route!~"GET /health/(startup|live|ready)", status_class=~"2xx|3xx|5xx"}[5m])) >= 20
+        for: 5m
+        labels:
+          severity: warning
+          review_status: provisional
+        annotations:
+          summary: API server-error ratio is elevated
+          description: More than 5% of at least 20 eligible API responses were 5xx in the recent window. Inspect API logs and dependency health; this local threshold is provisional and is not an adopted SLO.
+
+  - name: chirypto-market-data
+    rules:
+      - alert: ChiryptoMarketProviderPollFailures
+        expr: |
+          (
+            sum by (provider, dataset) (increase(market_ingest_polls_total{outcome="failure"}[15m]))
+            /
+            sum by (provider, dataset) (increase(market_ingest_polls_total{outcome=~"success|failure"}[15m]))
+          ) > 0.5
+          and
+          sum by (provider, dataset) (increase(market_ingest_polls_total{outcome=~"success|failure"}[15m])) >= 3
+        for: 5m
+        labels:
+          severity: warning
+          review_status: provisional
+        annotations:
+          summary: Market Data provider polls are failing
+          description: More than half of at least three {{ $labels.dataset }} poll attempts for {{ $labels.provider }} failed. Check provider availability, quota, circuit state, and recent application logs; do not increase polling without checking provider limits.
+      - alert: ChiryptoMarketProviderCircuitOpen
+        expr: market_provider_circuit_state == 2
+        for: 2m
+        labels:
+          severity: warning
+          review_status: provisional
+        annotations:
+          summary: Market Data provider circuit is open
+          description: The {{ $labels.provider }} circuit has remained open. Review consecutive failures and provider availability/quota before changing retry or circuit settings.
+      - alert: ChiryptoMarketQuotesStale
+        expr: |
+          (
+            sum by (provider) (increase(market_quote_freshness_observations_total{freshness="stale"}[15m]))
+            /
+            sum by (provider) (increase(market_quote_freshness_observations_total[15m]))
+          ) > 0.1
+          and
+          sum by (provider) (increase(market_quote_freshness_observations_total[15m])) >= 20
+        for: 5m
+        labels:
+          severity: warning
+          review_status: provisional
+        annotations:
+          summary: Stale quote reads exceed the provisional threshold
+          description: More than 10% of at least 20 successful quote-read freshness observations for {{ $labels.provider }} were stale. Check provider polling, event timestamps, and circuit state; the metric is read-weighted, not per-asset inventory.
+
+  - name: chirypto-messaging-and-workers
+    rules:
+      - alert: ChiryptoNATSOperationFailures
+        expr: |
+          (
+            sum by (job, operation) (increase(nats_operations_total{outcome="failure"}[10m]))
+            /
+            sum by (job, operation) (increase(nats_operations_total{outcome=~"success|failure"}[10m]))
+          ) > 0.2
+          and
+          sum by (job, operation) (increase(nats_operations_total{outcome=~"success|failure"}[10m])) >= 5
+        for: 2m
+        labels:
+          severity: warning
+          review_status: provisional
+        annotations:
+          summary: NATS operation failure ratio is elevated
+          description: More than 20% of at least five {{ $labels.operation }} operations for {{ $labels.job }} failed. Check broker health, service connectivity, authorization, and operation-specific stream/subject configuration.
+      - alert: ChiryptoAlertWorkerProcessingFailures
+        expr: |
+          (
+            sum(increase(alertworker_processing_events_total{outcome="failure"}[10m]))
+            /
+            sum(increase(alertworker_processing_events_total{outcome=~"success|failure"}[10m]))
+          ) > 0.2
+          and
+          sum(increase(alertworker_processing_events_total{outcome=~"success|failure"}[10m])) >= 5
+        for: 5m
+        labels:
+          severity: warning
+          review_status: provisional
+        annotations:
+          summary: Alert Worker processing failures are elevated
+          description: More than 20% of at least five Alert Worker processing attempts failed. Check the worker and its database/NATS dependencies, then inspect retry and dead-letter outcomes; attempts are not unique events.
+      - alert: ChiryptoRealtimeQuoteDeliveryFailures
+        expr: |
+          (
+            sum(increase(realtime_websocket_quote_deliveries_total{outcome="failed"}[10m]))
+            /
+            sum(increase(realtime_websocket_quote_deliveries_total{outcome=~"sent|failed"}[10m]))
+          ) > 0.1
+          and
+          sum(increase(realtime_websocket_quote_deliveries_total{outcome=~"sent|failed"}[10m])) >= 10
+        for: 5m
+        labels:
+          severity: warning
+          review_status: provisional
+        annotations:
+          summary: Realtime server-side quote write failures are elevated
+          description: More than 10% of at least ten Realtime quote writes failed. Inspect gateway write errors and connection/load conditions; a successful write does not prove that a client received or applied the quote.

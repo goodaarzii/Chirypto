@@ -79,15 +79,19 @@ tasks:
       - go run ./cmd/alertworker
 
   infra:validate:
-    desc: Validate the local Docker Compose configuration.
+    desc: Validate Docker Compose, Collector, Prometheus configuration, and local alert rules.
     cmds:
       - docker compose config --quiet
+      - docker compose run --rm --no-deps otel-collector validate --config=/etc/otelcol-contrib/otel-collector.yaml
+      - docker compose run --rm --no-deps --entrypoint /bin/promtool prometheus check config /etc/prometheus/prometheus.yml
+      - docker compose run --rm --no-deps --entrypoint /bin/promtool prometheus check rules /etc/prometheus/alert-rules.yaml
+      - docker compose run --rm --no-deps --entrypoint /bin/promtool prometheus test rules /etc/prometheus/alert-rules.test.yaml
 
   infra:up:
     desc: Start local dependencies and wait for healthy status.
     cmds:
       - task: infra:validate
-      - docker compose up --detach --wait
+      - docker compose up --detach --build --wait postgres redis nats nats-bootstrap otel-collector prometheus grafana
 
   infra:status:
     desc: Show local dependency status and health.
@@ -119,6 +123,43 @@ tasks:
     desc: Stop local dependencies without deleting their data volumes.
     cmds:
       - docker compose down --remove-orphans
+
+  backend:build:
+    desc: Build backend service images plus the migration and NATS bootstrap images.
+    cmds:
+      - docker compose build api marketdata realtime alertworker migrate-app nats-bootstrap
+
+  backend:migrate:
+    desc: Run the three service-scoped database migrations in one-shot containers.
+    cmds:
+      - docker compose up --detach --wait postgres
+      - docker compose build migrate-app
+      - docker compose run --rm --no-deps migrate-app
+      - docker compose run --rm --no-deps migrate-market
+      - docker compose run --rm --no-deps migrate-alert
+
+  backend:up:
+    desc: Build and start the complete backend and dependencies through Compose.
+    cmds:
+      - task: infra:validate
+      - docker compose up --detach --build --wait api marketdata realtime alertworker
+
+  backend:status:
+    desc: Show backend and dependency container status and health.
+    cmds:
+      - docker compose ps
+
+  backend:down:
+    desc: Stop backend service containers without deleting local data volumes.
+    cmds:
+      - docker compose stop api marketdata realtime alertworker
+
+  backend:e2e:
+    desc: Seed synthetic market data and run the smoke test in the Compose network.
+    cmds:
+      - task: backend:up
+      - task: db:market:seed-demo
+      - docker compose --profile e2e run --build --rm e2e
 
   db:migrate:
     desc: Apply available Goose migrations to each service database.
@@ -157,6 +198,21 @@ tasks:
     cmds:
       - GOOSE_DBSTRING="postgres://chirypto_alert:$CHIRYPTO_ALERT_DB_PASSWORD@localhost:5432/alert_db?sslmode=disable" go run ./cmd/dbmigrate db/migrations/alert
 
+  db:backup:
+    desc: Create protected local custom-format backups for the three service databases.
+    cmds:
+      - powershell -NoProfile -ExecutionPolicy Bypass -File scripts/backup-postgres.ps1
+
+  db:backup:restore:test:
+    desc: Test Goose migrations and PostgreSQL backup/restore in an isolated loopback-only temporary container.
+    cmds:
+      - powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-postgres-backup-restore.ps1
+
+  infra:nats:recovery:test:
+    desc: Test JetStream persistence after NATS container recreation using a unique temporary volume.
+    cmds:
+      - powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-nats-jetstream-recovery.ps1
+
   run-api:
     desc: Compatibility alias for app:run.
     cmds:
@@ -176,3 +232,34 @@ tasks:
     desc: Compatibility alias for alertworker:run.
     cmds:
       - task: alertworker:run
+
+  k8s:lint:
+    desc: Lint and render the local Kubernetes Helm chart.
+    cmds:
+      - helm lint deploy/helm/chirypto --values deploy/helm/chirypto/values-local.yaml
+      - helm template chirypto deploy/helm/chirypto --namespace chirypto-app --values deploy/helm/chirypto/values-local.yaml
+
+  k8s:up:
+    desc: Build images and deploy the local backend to kind using the ignored .env file.
+    cmds:
+      - powershell -NoProfile -ExecutionPolicy Bypass -File scripts/k8s-up.ps1
+
+  k8s:smoke:
+    desc: Check local HTTPS routes and the protected WSS ingress path.
+    cmds:
+      - powershell -NoProfile -ExecutionPolicy Bypass -File scripts/k8s-smoke.ps1
+
+  k8s:acceptance:
+    desc: Test API pod recovery and a local image-tag rolling update on kind.
+    cmds:
+      - powershell -NoProfile -ExecutionPolicy Bypass -File scripts/k8s-acceptance.ps1
+
+  k8s:down:
+    desc: Remove the Helm release while keeping the local kind cluster and its data.
+    cmds:
+      - powershell -NoProfile -ExecutionPolicy Bypass -File scripts/k8s-down.ps1
+
+  k8s:delete:
+    desc: Remove the Helm release and delete the local kind cluster and its data.
+    cmds:
+      - powershell -NoProfile -ExecutionPolicy Bypass -File scripts/k8s-down.ps1 -DeleteCluster

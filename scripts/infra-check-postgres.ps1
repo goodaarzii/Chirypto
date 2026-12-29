@@ -8,8 +8,12 @@ if ($LASTEXITCODE -ne 0) {
 $postgresService = ($composeConfig | ConvertFrom-Json).services.postgres
 $postgresImage = [string]$postgresService.image
 $postgresEnvironment = $postgresService.environment
+$postgresPort = [string]($postgresService.ports | Where-Object { $_.target -eq 5432 -and $_.host_ip -eq '127.0.0.1' } | Select-Object -First 1 -ExpandProperty published)
 if ([string]::IsNullOrWhiteSpace($postgresImage)) {
     throw 'The PostgreSQL image is missing from the resolved Compose configuration.'
+}
+if ([string]::IsNullOrWhiteSpace($postgresPort)) {
+    throw 'The PostgreSQL host port is missing from the resolved Compose configuration.'
 }
 
 $previousPassword = $env:PGPASSWORD
@@ -26,7 +30,7 @@ try {
         }
 
         $env:PGPASSWORD = $connection.Password
-        & docker run --rm --add-host 'host.docker.internal:host-gateway' --env 'PGPASSWORD' $postgresImage 'psql' '-h' 'host.docker.internal' '-p' '5432' '-U' $connection.User '-d' $connection.Database '-w' '-c' 'SELECT current_user, current_database();'
+        & docker run --rm --add-host 'host.docker.internal:host-gateway' --env 'PGPASSWORD' $postgresImage 'psql' '-h' 'host.docker.internal' '-p' $postgresPort '-U' $connection.User '-d' $connection.Database '-w' '-c' 'SELECT current_user, current_database();'
         if ($LASTEXITCODE -ne 0) {
             throw "PostgreSQL role '$($connection.User)' could not connect through the published host port."
         }

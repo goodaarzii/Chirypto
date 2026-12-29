@@ -16,7 +16,10 @@ if ($existingVolumes.Count -gt 0 -or $existingContainers.Count -gt 0) {
     throw "The isolated acceptance project already has containers or volumes; inspect '$testProject' before retrying. No volumes were removed."
 }
 
-$originalServices = @(docker compose ps --services --filter status=running)
+$originalServices = @(
+    docker compose ps --services --filter status=running |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+)
 if ($LASTEXITCODE -ne 0) {
     throw 'Unable to inspect the current Compose stack before the acceptance run.'
 }
