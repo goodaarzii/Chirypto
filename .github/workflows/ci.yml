@@ -43,6 +43,9 @@ jobs:
       - name: Test GHCR release record validation
         run: bash ./scripts/test-release-record-validation.sh
 
+      - name: Test GHCR release tag validation
+        run: bash ./scripts/test-release-tag-validation.sh
+
       - name: Build service entry points
         run: go build -ldflags "-X github.com/goodaarzii/Chirypto/internal/platform/buildinfo.Version=${GITHUB_REF_NAME} -X github.com/goodaarzii/Chirypto/internal/platform/buildinfo.Commit=${GITHUB_SHA}" ./cmd/...
 
@@ -139,10 +142,7 @@ jobs:
         env:
           IMAGE_NAME: ${{ matrix.image }}
         run: |
-          if [[ ! "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo 'Release tags must use stable vMAJOR.MINOR.PATCH form.' >&2
-            exit 1
-          fi
+          bash ./scripts/validate-release-tag.sh "$GITHUB_REF_NAME"
           repository="${GITHUB_REPOSITORY,,}"
           image="ghcr.io/${repository}/${IMAGE_NAME}"
           echo "ref=$image" >> "$GITHUB_OUTPUT"

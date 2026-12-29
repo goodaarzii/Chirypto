@@ -10,6 +10,7 @@ Phase 19 needs a repeatable, auditable image release path. The repository alread
 ## Decision
 
 - Publish the six chart images to `ghcr.io/<owner>/<repository>/<image>` from stable `vMAJOR.MINOR.PATCH` tags.
+- Enforce the stable tag format before building release candidates, with CI fixtures covering canonical versions, prereleases, build metadata, and leading-zero components.
 - Gate image building on the existing Go, contract, dependency, and Gitleaks jobs. Build `linux/amd64` and `linux/arm64` candidates with source/version/commit OCI labels and BuildKit SBOM/provenance attestations; resolve and scan both child-manifest digests for high and critical vulnerabilities with Trivy `v0.77.0`.
 - Wait for every image scan before promoting any version tag. Validate each scan record's expected image, chart key, candidate tag, release version, commit, and digest before using it; refuse to overwrite an existing version tag and publish a workflow artifact with the scanned digests and Helm values that pin those digests.
 - Keep scan-record validation in a shared script and exercise it in CI with valid and malformed/mismatched fixtures before release jobs can run.
