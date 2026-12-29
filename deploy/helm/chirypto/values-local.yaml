@@ -1,0 +1,17 @@
+# Local kind-only settings. Secrets are created separately from the ignored root .env file.
+app:
+  environment: development
+  browserAllowedOrigins: https://localhost:8443
+
+image:
+  tag: phase17-local
+  pullPolicy: IfNotPresent
+
+data:
+  namespace: chirypto-data
+
+ingress:
+  enabled: true
+  className: traefik
+  host: localhost
+  tlsSecretName: chirypto-local-tls

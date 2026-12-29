@@ -1,0 +1,8 @@
+{{- if .Values.namespaces.createDataNamespace }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Values.data.namespace }}
+  labels:
+    app.kubernetes.io/part-of: {{ include "chirypto.name" . }}
+{{- end }}

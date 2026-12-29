@@ -1,0 +1,227 @@
+{{- if .Values.backend.enabled }}
+{{- $root := . }}
+{{- $postgres := printf "%s-postgres.%s.svc.cluster.local" (include "chirypto.fullname" $root) $root.Values.data.namespace }}
+{{- $redis := printf "%s-redis.%s.svc.cluster.local" (include "chirypto.fullname" $root) $root.Values.data.namespace }}
+{{- $nats := printf "%s-nats.%s.svc.cluster.local" (include "chirypto.fullname" $root) $root.Values.data.namespace }}
+{{- $marketQuery := printf "%s-market-query.%s.svc.cluster.local:9090" (include "chirypto.fullname" $root) $root.Release.Namespace }}
+{{- range $name, $workload := $root.Values.workloads }}
+{{- if $workload.enabled }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "chirypto.workloadName" (dict "root" $root "suffix" $name) }}
+  namespace: {{ $root.Release.Namespace }}
+  labels:
+    {{- include "chirypto.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+spec:
+  replicas: {{ $workload.replicas }}
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ $root.Release.Name }}
+      app.kubernetes.io/component: {{ $name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: {{ $root.Release.Name }}
+        app.kubernetes.io/component: {{ $name }}
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: {{ $name }}
+          image: {{ printf "%s:%s" (index $root.Values.images $workload.image) $root.Values.image.tag | quote }}
+          imagePullPolicy: {{ $root.Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ $workload.httpPort }}
+              protocol: TCP
+            {{- if $workload.grpcPort }}
+            - name: grpc
+              containerPort: {{ $workload.grpcPort }}
+              protocol: TCP
+            {{- end }}
+          env:
+            - name: CHIRYPTO_ENVIRONMENT
+              value: {{ $root.Values.app.environment | quote }}
+            {{- if eq $name "api" }}
+            - name: CHIRYPTO_API_HTTP_ADDR
+              value: "0.0.0.0:8080"
+            - name: CHIRYPTO_APP_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.credentialsSecret }}
+                  key: CHIRYPTO_APP_DB_PASSWORD
+            - name: CHIRYPTO_API_DATABASE_URL
+              value: "postgres://chirypto_app:$(CHIRYPTO_APP_DB_PASSWORD)@{{ $postgres }}:5432/app_db?sslmode=disable"
+            - name: CHIRYPTO_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.credentialsSecret }}
+                  key: CHIRYPTO_REDIS_PASSWORD
+            - name: CHIRYPTO_REDIS_URL
+              value: "redis://:$(CHIRYPTO_REDIS_PASSWORD)@{{ $redis }}:6379/0"
+            - name: CHIRYPTO_NATS_API_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.credentialsSecret }}
+                  key: CHIRYPTO_NATS_API_PASSWORD
+            - name: CHIRYPTO_API_NATS_URL
+              value: "nats://chirypto_api:$(CHIRYPTO_NATS_API_PASSWORD)@{{ $nats }}:4222"
+            - name: CHIRYPTO_MARKETDATA_GRPC_TARGET
+              value: {{ $marketQuery | quote }}
+            - name: CHIRYPTO_BROWSER_ALLOWED_ORIGINS
+              value: {{ $root.Values.app.browserAllowedOrigins | quote }}
+            - name: CHIRYPTO_AUTH_JWT_ACTIVE_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.credentialsSecret }}
+                  key: CHIRYPTO_AUTH_JWT_ACTIVE_KEY_ID
+            - name: CHIRYPTO_AUTH_JWT_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.credentialsSecret }}
+                  key: CHIRYPTO_AUTH_JWT_SIGNING_KEY
+            - name: CHIRYPTO_AUTH_JWT_PUBLIC_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.credentialsSecret }}
+                  key: CHIRYPTO_AUTH_JWT_PUBLIC_KEYS
+            - name: CHIRYPTO_AUTH_REFRESH_DERIVATION_ACTIVE_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.credentialsSecret }}
+                  key: CHIRYPTO_AUTH_REFRESH_DERIVATION_ACTIVE_KEY_ID
+            - name: CHIRYPTO_AUTH_REFRESH_DERIVATION_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.credentialsSecret }}
+                  key: CHIRYPTO_AUTH_REFRESH_DERIVATION_KEYS
+            - name: CHIRYPTO_TRUSTED_PROXY_CIDRS
+              value: ""
+            {{- else if or (eq $name "market-query") (eq $name "collector") }}
+            - name: CHIRYPTO_MARKETDATA_HTTP_ADDR
+              value: "0.0.0.0:8081"
+            - name: CHIRYPTO_MARKETDATA_GRPC_ADDR
+              value: "0.0.0.0:9090"
+            - name: CHIRYPTO_MARKET_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.credentialsSecret }}
+                  key: CHIRYPTO_MARKET_DB_PASSWORD
+            - name: CHIRYPTO_MARKETDATA_DATABASE_URL
+              value: "postgres://chirypto_market:$(CHIRYPTO_MARKET_DB_PASSWORD)@{{ $postgres }}:5432/market_db?sslmode=disable"
+            - name: CHIRYPTO_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.credentialsSecret }}
+                  key: CHIRYPTO_REDIS_PASSWORD
+            - name: CHIRYPTO_REDIS_URL
+              value: "redis://:$(CHIRYPTO_REDIS_PASSWORD)@{{ $redis }}:6379/0"
+            - name: CHIRYPTO_NATS_MARKETDATA_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.credentialsSecret }}
+                  key: CHIRYPTO_NATS_MARKETDATA_PASSWORD
+            - name: CHIRYPTO_MARKETDATA_NATS_URL
+              value: "nats://chirypto_marketdata:$(CHIRYPTO_NATS_MARKETDATA_PASSWORD)@{{ $nats }}:4222"
+            - name: CHIRYPTO_MARKETDATA_POLL_ENABLED
+              value: {{ ternary "true" "false" (eq $name "collector") | quote }}
+            {{- else if eq $name "realtime" }}
+            - name: CHIRYPTO_REALTIME_HTTP_ADDR
+              value: "0.0.0.0:8082"
+            - name: CHIRYPTO_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.credentialsSecret }}
+                  key: CHIRYPTO_REDIS_PASSWORD
+            - name: CHIRYPTO_REDIS_URL
+              value: "redis://:$(CHIRYPTO_REDIS_PASSWORD)@{{ $redis }}:6379/0"
+            - name: CHIRYPTO_NATS_REALTIME_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.credentialsSecret }}
+                  key: CHIRYPTO_NATS_REALTIME_PASSWORD
+            - name: CHIRYPTO_REALTIME_NATS_URL
+              value: "nats://chirypto_realtime:$(CHIRYPTO_NATS_REALTIME_PASSWORD)@{{ $nats }}:4222"
+            - name: CHIRYPTO_MARKETDATA_GRPC_TARGET
+              value: {{ $marketQuery | quote }}
+            - name: CHIRYPTO_BROWSER_ALLOWED_ORIGINS
+              value: {{ $root.Values.app.browserAllowedOrigins | quote }}
+            - name: CHIRYPTO_AUTH_JWT_PUBLIC_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.credentialsSecret }}
+                  key: CHIRYPTO_AUTH_JWT_PUBLIC_KEYS
+            - name: CHIRYPTO_TRUSTED_PROXY_CIDRS
+              value: ""
+            {{- else if eq $name "alertworker" }}
+            - name: CHIRYPTO_ALERTWORKER_HTTP_ADDR
+              value: "0.0.0.0:8083"
+            - name: CHIRYPTO_ALERT_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.credentialsSecret }}
+                  key: CHIRYPTO_ALERT_DB_PASSWORD
+            - name: CHIRYPTO_ALERTWORKER_DATABASE_URL
+              value: "postgres://chirypto_alert:$(CHIRYPTO_ALERT_DB_PASSWORD)@{{ $postgres }}:5432/alert_db?sslmode=disable"
+            - name: CHIRYPTO_NATS_ALERTWORKER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.credentialsSecret }}
+                  key: CHIRYPTO_NATS_ALERTWORKER_PASSWORD
+            - name: CHIRYPTO_ALERTWORKER_NATS_URL
+              value: "nats://chirypto_alertworker:$(CHIRYPTO_NATS_ALERTWORKER_PASSWORD)@{{ $nats }}:4222"
+            - name: CHIRYPTO_MARKETDATA_GRPC_TARGET
+              value: {{ $marketQuery | quote }}
+            {{- end }}
+          startupProbe:
+            httpGet:
+              path: /health/startup
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          resources:
+            {{- toYaml $workload.resources | nindent 12 }}
+{{- if $workload.service.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "chirypto.workloadName" (dict "root" $root "suffix" $name) }}
+  namespace: {{ $root.Release.Namespace }}
+  labels:
+    {{- include "chirypto.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/instance: {{ $root.Release.Name }}
+    app.kubernetes.io/component: {{ $name }}
+  ports:
+    {{- range $port := $workload.service.ports }}
+    - name: {{ $port.name }}
+      port: {{ $port.port }}
+      targetPort: {{ $port.targetPort }}
+      protocol: TCP
+    {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

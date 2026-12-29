@@ -1,0 +1,160 @@
+app:
+  environment: development
+  browserAllowedOrigins: https://localhost:8443
+
+image:
+  tag: phase17-local
+  pullPolicy: IfNotPresent
+
+images:
+  api: chirypto/api
+  marketdata: chirypto/marketdata
+  realtime: chirypto/realtime
+  alertworker: chirypto/alertworker
+  migrator: chirypto/migrator
+  natsBootstrap: chirypto/nats-bootstrap
+
+credentialsSecret: chirypto-runtime
+
+namespaces:
+  createDataNamespace: false
+
+data:
+  namespace: chirypto-data
+  postgres:
+    image: postgres:18.7-alpine
+    storage: 2Gi
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: "1"
+        memory: 1Gi
+  redis:
+    image: redis:8.10.3-alpine3.23
+    storage: 1Gi
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
+  nats:
+    image: nats:2.15.3-alpine
+    storage: 1Gi
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
+  waitImage: busybox:1.37.0
+
+backend:
+  enabled: true
+
+migrations:
+  enabled: true
+
+natsBootstrap:
+  enabled: true
+
+workloads:
+  api:
+    enabled: true
+    image: api
+    replicas: 1
+    httpPort: 8080
+    service:
+      enabled: true
+      ports:
+        - name: http
+          port: 8080
+          targetPort: http
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 1
+        memory: 512Mi
+  market-query:
+    enabled: true
+    image: marketdata
+    replicas: 1
+    httpPort: 8081
+    grpcPort: 9090
+    service:
+      enabled: true
+      ports:
+        - name: http
+          port: 8081
+          targetPort: http
+        - name: grpc
+          port: 9090
+          targetPort: grpc
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 1
+        memory: 512Mi
+  collector:
+    enabled: true
+    image: marketdata
+    replicas: 1
+    httpPort: 8081
+    grpcPort: 9090
+    service:
+      enabled: false
+      ports: []
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 1
+        memory: 512Mi
+  realtime:
+    enabled: true
+    image: realtime
+    replicas: 1
+    httpPort: 8082
+    service:
+      enabled: true
+      ports:
+        - name: http
+          port: 8082
+          targetPort: http
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 1
+        memory: 512Mi
+  alertworker:
+    enabled: true
+    image: alertworker
+    replicas: 1
+    httpPort: 8083
+    service:
+      enabled: false
+      ports: []
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 1
+        memory: 512Mi
+
+ingress:
+  enabled: true
+  className: traefik
+  host: localhost
+  tlsSecretName: chirypto-local-tls

@@ -1,0 +1,56 @@
+{{- if .Values.migrations.enabled }}
+{{- $root := . }}
+{{- range $service, $database := dict "app" (dict "user" "chirypto_app" "name" "app_db" "passwordKey" "CHIRYPTO_APP_DB_PASSWORD") "market" (dict "user" "chirypto_market" "name" "market_db" "passwordKey" "CHIRYPTO_MARKET_DB_PASSWORD") "alert" (dict "user" "chirypto_alert" "name" "alert_db" "passwordKey" "CHIRYPTO_ALERT_DB_PASSWORD") }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "chirypto.fullname" $root }}-migrate-{{ $service }}
+  namespace: {{ $root.Release.Namespace }}
+  labels:
+    {{- include "chirypto.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: migration
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: {{ $root.Release.Name }}
+        app.kubernetes.io/component: migration
+        chirypto.io/migration: {{ $service }}
+    spec:
+      restartPolicy: Never
+      initContainers:
+        - name: wait-for-postgres
+          image: {{ $root.Values.data.postgres.image | quote }}
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -ec
+            - until pg_isready -h {{ include "chirypto.fullname" $root }}-postgres.{{ $root.Values.data.namespace }}.svc.cluster.local -p 5432 -U chirypto_admin -d postgres; do sleep 2; done
+      containers:
+        - name: migrate-{{ $service }}
+          image: {{ printf "%s:%s" $root.Values.images.migrator $root.Values.image.tag | quote }}
+          imagePullPolicy: {{ $root.Values.image.pullPolicy }}
+          args: ["-dir", "/migrations/{{ $service }}", "up"]
+          env:
+            - name: GOOSE_DRIVER
+              value: postgres
+            - name: {{ $database.passwordKey }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.credentialsSecret }}
+                  key: {{ $database.passwordKey }}
+            - name: GOOSE_DBSTRING
+              value: "postgres://{{ $database.user }}:$({{ $database.passwordKey }})@{{ include "chirypto.fullname" $root }}-postgres.{{ $root.Values.data.namespace }}.svc.cluster.local:5432/{{ $database.name }}?sslmode=disable"
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+{{- end }}
+{{- end }}

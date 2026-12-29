@@ -21,8 +21,8 @@ This is the project execution plan. The phases are intentionally granular and ge
 | 10 | Watchlists and preferences | User-owned synchronized state |
 | 11 | Alerts and notifications | Durable event-driven alert processing |
 | 12 | Web client | Responsive market intelligence experience |
-| 13 | Android and iOS clients | KMP mobile applications |
-| 14 | Security hardening | Threat-model controls and negative testing |
+| 13 | Android and iOS clients (deferred) | KMP mobile applications (out of current scope) |
+| 14 | Security hardening (next active phase) | Threat-model controls and negative testing |
 | 15 | Observability and operations | Dashboards, SLOs, runbooks, recovery |
 | 16 | Containerization and Compose E2E | Every backend service runs as a container |
 | 17 | Kubernetes baseline | Local kind deployment with Helm |
@@ -31,6 +31,8 @@ This is the project execution plan. The phases are intentionally granular and ge
 | 20 | Performance and resilience | Load, soak, chaos/failure tests |
 | 21 | Release candidate | End-to-end acceptance and operational handover |
 | 22 | Future expansion | News, on-chain, order book/trades only after review |
+
+**Current direction:** Phase 13 (Android and iOS clients) is intentionally deferred from the current delivery scope; it is not considered complete. Phase 14 is the next active phase. The owner has also chosen to defer production deployment until the final deployment/release stage; no production host has been selected. Agents should continue locally verifiable work without blocking on production evidence, keep deployment-dependent checks explicitly deferred and unverified (not passed), and revisit them before public exposure.
 
 ---
 
@@ -466,7 +468,9 @@ Deliver a polished responsive web market terminal.
 - Market freshness/source is visible.
 - E2E tests cover important success and failure states.
 
-## Phase 13 — Android and iOS clients
+## Phase 13 — Android and iOS clients (deferred)
+
+**Status:** Intentionally deferred by the project owner. Android and iOS clients are out of the current delivery scope; the phase exit criteria below have not been met. This phase may be resumed later and is not a prerequisite for proceeding with Phase 14.
 
 ### Goal
 Build shared mobile capabilities with Kotlin Multiplatform and Compose Multiplatform while retaining native platform integration.
@@ -495,10 +499,10 @@ Build shared mobile capabilities with Kotlin Multiplatform and Compose Multiplat
 - Shared code has explicit platform boundaries.
 - Both platforms use the same API and event semantics.
 
-## Phase 14 — Security hardening
+## Phase 14 — Security hardening (next active phase)
 
 ### Goal
-Validate the threat model against the actual running application.
+Validate the threat model against the actual running application, starting with the implemented backend and web client. Mobile-specific client review is deferred until Phase 13 is resumed.
 
 ### Tasks
 1. Run OWASP API risk review.
@@ -516,6 +520,8 @@ Validate the threat model against the actual running application.
 13. Review log/trace redaction.
 14. Add security runbooks and credential rotation procedure.
 15. Record accepted risks and remediation tasks.
+
+**Deployment timing:** Production-only verification (such as live ingress/TLS, hosted web headers, production database grants, broker policy, and network egress) is deferred until the deployment/release stage. This is a sequencing decision, not a risk acceptance or evidence that these controls pass; record applicable items as open/deferred and return to them before public exposure. Image scanning and SBOM generation require the container image target from Phase 16.
 
 ### Exit criteria
 - No unresolved critical/high findings without explicit risk acceptance.
@@ -571,6 +577,12 @@ Build every backend component as a safe, reproducible container.
 - Containers run with least privilege.
 - App survives dependency restart according to documented behavior.
 
+### Local acceptance evidence (2026-12-28)
+- Local Phase 16 acceptance passed: `task backend:e2e` built and started the backend from fresh isolated Compose volumes, ran NATS stream provisioning and all three migrations, seeded synthetic Market Data, then passed the container-network smoke test through the Public API and Market Data service.
+- `go test ./...`, `go vet ./...`, and `task infra:validate` passed. PostgreSQL, Redis, and NATS restarts restored backend readiness without restarting app containers; the documented local persistence checks passed.
+- All seven local images ran as UID/GID `65532:65532` with read-only root filesystems and dropped capabilities. Trivy `0.76.2` reported zero findings; CycloneDX `1.7` SBOM generation and component counts are recorded in `docs/security-review-phase-14.md`.
+- This evidence is local only. Registry, immutable release image, signing/provenance, production secret, TLS, ingress, and deployment checks remain deferred and unverified.
+
 ## Phase 17 — Kubernetes baseline
 
 ### Goal
@@ -594,6 +606,11 @@ Run the backend on a local Kubernetes cluster.
 - All backend functions run on kind.
 - Ingress serves HTTPS/WSS in the documented local setup.
 - Workloads recover from ordinary pod restart.
+
+### Local acceptance evidence (2026-12-29)
+- `task k8s:lint` passed: the Helm chart linted and rendered successfully.
+- `task k8s:up` and `task k8s:smoke` passed against the local `kind-chirypto` cluster: all five backend Deployments and PostgreSQL/Redis/NATS StatefulSets were ready; HTTPS readiness and market API checks passed; unauthenticated WSS was rejected with the expected `401`; authenticated browser login, one-time ticket issuance, WSS upgrade, and session revocation passed. A repeat `task k8s:up` reused the existing runtime Secrets and passed the authenticated smoke again.
+- `task k8s:acceptance` passed API pod deletion/recovery and a local image-tag rolling update; authenticated WSS checks passed before and during the alternate image rollout, and the chart image was restored. The local Phase 17 exit criteria are met; production ingress, TLS, secrets, and deployment remain deferred and unverified.
 
 ## Phase 18 — Kubernetes hardening
 

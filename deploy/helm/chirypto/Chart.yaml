@@ -1,0 +1,6 @@
+apiVersion: v2
+name: chirypto
+description: Local-learning Helm chart for the Chirypto backend on kind.
+type: application
+version: 0.1.0
+appVersion: "phase17-local"
