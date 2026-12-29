@@ -297,15 +297,31 @@ jobs:
         env:
           RELEASE_VERSION: ${{ github.ref_name }}
         run: |
+          repository="${GITHUB_REPOSITORY,,}"
           for name in api marketdata realtime alertworker migrator nats-bootstrap; do
             record="$RUNNER_TEMP/release-digests/release-${name}.json"
             if [[ ! -f "$record" ]]; then
               echo "Missing scanned image record for $name; refusing partial release." >&2
               exit 1
             fi
-            jq -e --arg version "$RELEASE_VERSION" --arg commit "$GITHUB_SHA" \
-              '.version == $version and .commit == $commit and (.digest | test("^sha256:[0-9a-f]{64}$"))' \
-              "$record" >/dev/null
+            chart_name="$name"
+            if [[ "$name" == 'nats-bootstrap' ]]; then
+              chart_name='natsBootstrap'
+            fi
+            expected_image="ghcr.io/${repository}/${name}"
+            expected_candidate="candidate-${RELEASE_VERSION}-${GITHUB_SHA}"
+            if ! jq -e \
+              --arg name "$name" \
+              --arg image "$expected_image" \
+              --arg chart_name "$chart_name" \
+              --arg candidate "$expected_candidate" \
+              --arg version "$RELEASE_VERSION" \
+              --arg commit "$GITHUB_SHA" \
+              '.name == $name and .image == $image and .chartName == $chart_name and .candidate == $candidate and .version == $version and .commit == $commit and (.digest | test("^sha256:[0-9a-f]{64}$"))' \
+              "$record" >/dev/null; then
+              echo "Scanned image record for $name does not match expected release metadata." >&2
+              exit 1
+            fi
             image_ref="$(jq -er '.image' "$record")"
             digest="$(jq -er '.digest' "$record")"
             docker buildx imagetools inspect "$image_ref@$digest" >/dev/null
