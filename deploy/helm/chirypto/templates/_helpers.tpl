@@ -20,3 +20,13 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 {{- define "chirypto.workloadName" -}}
 {{- printf "%s-%s" (include "chirypto.fullname" .root) .suffix | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
+
+{{- define "chirypto.image" -}}
+{{- $repository := index .root.Values.images .name -}}
+{{- $digest := index .root.Values.image.digests .name | default "" -}}
+{{- if $digest -}}
+{{- printf "%s@%s" $repository $digest -}}
+{{- else -}}
+{{- printf "%s:%s" $repository .root.Values.image.tag -}}
+{{- end -}}
+{{- end -}}

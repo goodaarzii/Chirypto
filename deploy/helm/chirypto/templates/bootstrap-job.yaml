@@ -17,16 +17,36 @@ spec:
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: nats-bootstrap
     spec:
+      serviceAccountName: {{ include "chirypto.workloadName" (dict "root" . "suffix" "nats-bootstrap") }}
+      automountServiceAccountToken: false
       restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
       initContainers:
         - name: wait-for-nats
           image: {{ .Values.data.waitImage | quote }}
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
           command: ["/bin/sh", "-ec", "until nc -z {{ include "chirypto.fullname" . }}-nats.{{ .Values.data.namespace }}.svc.cluster.local 4222; do sleep 2; done"]
       containers:
         - name: nats-bootstrap
-          image: {{ printf "%s:%s" .Values.images.natsBootstrap .Values.image.tag | quote }}
+          image: {{ include "chirypto.image" (dict "root" . "name" "natsBootstrap") | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
           env:
             - name: CHIRYPTO_NATS_PASSWORD
               valueFrom:

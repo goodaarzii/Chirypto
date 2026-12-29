@@ -1,10 +1,61 @@
 app:
   environment: development
   browserAllowedOrigins: https://localhost:8443
+  providerEgressHost: api.coinlore.net
+
+networkPolicies:
+  enabled: true
+
+resourceQuotas:
+  enabled: true
+  app:
+    hard:
+      requests.cpu: "2"
+      requests.memory: 3Gi
+      limits.cpu: "8"
+      limits.memory: 8Gi
+      pods: "20"
+      services: "10"
+      secrets: "20"
+    containerDefaults:
+      cpu: 500m
+      memory: 256Mi
+    containerDefaultRequests:
+      cpu: 50m
+      memory: 64Mi
+    containerMax:
+      cpu: "2"
+      memory: 2Gi
+    podMax:
+      cpu: "4"
+      memory: 4Gi
+  data:
+    hard:
+      requests.cpu: "1"
+      requests.memory: 2Gi
+      limits.cpu: "4"
+      limits.memory: 4Gi
+      pods: "10"
+      services: "5"
+      persistentvolumeclaims: "3"
+      requests.storage: 4Gi
+    containerDefaults:
+      cpu: 250m
+      memory: 256Mi
+    containerDefaultRequests:
+      cpu: 50m
+      memory: 64Mi
+    containerMax:
+      cpu: "2"
+      memory: 2Gi
+    podMax:
+      cpu: "3"
+      memory: 3Gi
 
 image:
   tag: phase17-local
   pullPolicy: IfNotPresent
+  digests: {}
 
 images:
   api: chirypto/api
@@ -67,6 +118,9 @@ workloads:
     enabled: true
     image: api
     replicas: 1
+    pdb:
+      enabled: true
+      minAvailable: 1
     httpPort: 8080
     service:
       enabled: true
@@ -85,6 +139,9 @@ workloads:
     enabled: true
     image: marketdata
     replicas: 1
+    pdb:
+      enabled: false
+      minAvailable: 1
     httpPort: 8081
     grpcPort: 9090
     service:
@@ -107,6 +164,9 @@ workloads:
     enabled: true
     image: marketdata
     replicas: 1
+    pdb:
+      enabled: false
+      minAvailable: 1
     httpPort: 8081
     grpcPort: 9090
     service:
@@ -123,6 +183,10 @@ workloads:
     enabled: true
     image: realtime
     replicas: 1
+    terminationGracePeriodSeconds: 45
+    pdb:
+      enabled: true
+      minAvailable: 1
     httpPort: 8082
     service:
       enabled: true
@@ -141,6 +205,9 @@ workloads:
     enabled: true
     image: alertworker
     replicas: 1
+    pdb:
+      enabled: false
+      minAvailable: 1
     httpPort: 8083
     service:
       enabled: false
@@ -155,6 +222,7 @@ workloads:
 
 ingress:
   enabled: true
+  namespace: traefik
   className: traefik
   host: localhost
   tlsSecretName: chirypto-local-tls

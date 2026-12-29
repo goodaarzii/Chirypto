@@ -145,6 +145,34 @@ func TestHandshakeEnforcesSharedActiveConnectionLimit(t *testing.T) {
 	defer reconnected.CloseNow()
 }
 
+func TestServerShutdownClosesWebSocketWithGoingAway(t *testing.T) {
+	verifier, privateKey := newTestVerifier(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	token := signTestToken(t, privateKey, issuedAt, issuedAt.Add(5*time.Minute))
+	serviceContext, cancelService := context.WithCancel(context.Background())
+	defer cancelService()
+	server := httptest.NewServer(NewHandlerWithHubAndAssetLookupAndMetricsAndUserAssetLimiter(
+		serviceContext, verifier, apprealtime.NewHub(), testAssetLookup{}, nil, newTestUserAssetLimiter(),
+	))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	connection, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + token}},
+	})
+	if err != nil {
+		t.Fatalf("dial realtime websocket: %v", err)
+	}
+	defer connection.CloseNow()
+
+	cancelService()
+	_, _, err = connection.Read(ctx)
+	var closeErr websocket.CloseError
+	if !errors.As(err, &closeErr) || closeErr.Code != websocket.StatusGoingAway {
+		t.Fatalf("shutdown close = %v, want WebSocket status %d", err, websocket.StatusGoingAway)
+	}
+}
+
 func TestHandshakeFailsClosedWhenConnectionLimitUnavailable(t *testing.T) {
 	verifier, privateKey := newTestVerifier(t)
 	issuedAt := time.Now().UTC().Truncate(time.Second)

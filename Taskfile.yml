@@ -249,6 +249,11 @@ tasks:
     cmds:
       - powershell -NoProfile -ExecutionPolicy Bypass -File scripts/k8s-smoke.ps1
 
+  k8s:security:test:
+    desc: Verify Kubernetes policy denials, Restricted Pod Security, and workload hardening.
+    cmds:
+      - powershell -NoProfile -ExecutionPolicy Bypass -File scripts/k8s-security-test.ps1
+
   k8s:acceptance:
     desc: Test API pod recovery and a local image-tag rolling update on kind.
     cmds:

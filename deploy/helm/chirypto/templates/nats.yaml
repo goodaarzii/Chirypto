@@ -49,11 +49,27 @@ spec:
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: nats
     spec:
+      serviceAccountName: {{ include "chirypto.workloadName" (dict "root" . "suffix" "nats") }}
+      automountServiceAccountToken: false
       terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: nats
           image: {{ .Values.data.nats.image | quote }}
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
           command: ["/bin/sh", "-ec"]
           args:
             - exec nats-server --config /etc/nats/nats.conf
@@ -122,10 +138,14 @@ spec:
               readOnly: true
             - name: nats-data
               mountPath: /data
+            - name: nats-tmp
+              mountPath: /tmp
       volumes:
         - name: nats-config
           configMap:
             name: {{ include "chirypto.fullname" . }}-nats-config
+        - name: nats-tmp
+          emptyDir: {}
   volumeClaimTemplates:
     - metadata:
         name: nats-data

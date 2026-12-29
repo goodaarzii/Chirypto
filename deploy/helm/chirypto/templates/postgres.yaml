@@ -49,11 +49,27 @@ spec:
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: postgres
     spec:
+      serviceAccountName: {{ include "chirypto.workloadName" (dict "root" . "suffix" "postgres") }}
+      automountServiceAccountToken: false
       terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: postgres
           image: {{ .Values.data.postgres.image | quote }}
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
           ports:
             - name: postgres
               containerPort: 5432
@@ -106,11 +122,19 @@ spec:
           volumeMounts:
             - name: postgres-data
               mountPath: /var/lib/postgresql
+            - name: postgres-tmp
+              mountPath: /tmp
+            - name: postgres-socket
+              mountPath: /var/run/postgresql
             - name: postgres-init
               mountPath: /docker-entrypoint-initdb.d/01-create-service-databases.sql
               subPath: 01-create-service-databases.sql
               readOnly: true
       volumes:
+        - name: postgres-tmp
+          emptyDir: {}
+        - name: postgres-socket
+          emptyDir: {}
         - name: postgres-init
           configMap:
             name: {{ include "chirypto.fullname" . }}-postgres-init

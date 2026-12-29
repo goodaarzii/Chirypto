@@ -434,6 +434,20 @@ func newHandlerWithBrowserTicketPolicy(ctx context.Context, verifier *authjwt.Ve
 		connection.SetReadLimit(maxClientMessageBytes)
 		connectionContext, cancel := context.WithDeadline(ctx, verified.ExpiresAt)
 		defer cancel()
+		handlerDone := make(chan struct{})
+		shutdownDone := make(chan struct{})
+		go func() {
+			defer close(shutdownDone)
+			select {
+			case <-connectionContext.Done():
+			case <-handlerDone:
+			}
+			if ctx.Err() != nil {
+				_ = connection.Close(websocket.StatusGoingAway, "server shutting down")
+			} else if connectionContext.Err() != nil {
+				_ = connection.Close(websocket.StatusPolicyViolation, "session expired")
+			}
+		}()
 		client := hub.Register()
 		if metrics != nil {
 			metrics.ConnectionOpened()
@@ -446,6 +460,8 @@ func newHandlerWithBrowserTicketPolicy(ctx context.Context, verifier *authjwt.Ve
 			writeMessages(writerContext, connection, client, heartbeatInterval, heartbeatTimeout, metrics)
 		}()
 		defer func() {
+			close(handlerDone)
+			<-shutdownDone
 			cancelWriter()
 			client.Close()
 			<-writerDone
@@ -468,7 +484,7 @@ func newHandlerWithBrowserTicketPolicy(ctx context.Context, verifier *authjwt.Ve
 		}
 		inboundMessages := newInboundMessageLimiter(messageRatePerSecond, messageBurst)
 		for {
-			frameType, payload, err := connection.Read(connectionContext)
+			frameType, payload, err := connection.Read(context.Background())
 			if err != nil {
 				return
 			}
@@ -691,7 +707,9 @@ func writeMessages(ctx context.Context, connection *websocket.Conn, client *appr
 			cancel()
 			if err != nil {
 				client.Close()
-				_ = connection.CloseNow()
+				if ctx.Err() == nil {
+					_ = connection.CloseNow()
+				}
 				return
 			}
 		case delivery := <-client.Deliveries():
@@ -721,7 +739,9 @@ func writeMessages(ctx context.Context, connection *websocket.Conn, client *appr
 			}
 			if err != nil {
 				client.Close()
-				_ = connection.CloseNow()
+				if ctx.Err() == nil {
+					_ = connection.CloseNow()
+				}
 				return
 			}
 		}

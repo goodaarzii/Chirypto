@@ -124,9 +124,36 @@ $clusters = @(& kind get clusters)
 if ($LASTEXITCODE -ne 0) {
     throw 'Could not list kind clusters.'
 }
-if ($clusters -notcontains $ClusterName) {
+$clusterExists = $clusters -contains $ClusterName
+if (-not $clusterExists) {
     Invoke-Checked 'kind' @('create', 'cluster', '--name', $ClusterName, '--config', $ClusterConfig, '--wait', '5m')
 }
+else {
+    $kindnetDaemonSet = & kubectl --context $Context --namespace kube-system get daemonset kindnet --ignore-not-found --output=name
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Could not inspect the existing cluster CNI.'
+    }
+    if (-not [string]::IsNullOrWhiteSpace(($kindnetDaemonSet -join ''))) {
+        throw 'This existing kind cluster uses the default CNI; run task k8s:delete to recreate it with the Phase 18 Cilium configuration.'
+    }
+}
+
+Invoke-Checked 'helm' @('repo', 'add', 'cilium', 'https://helm.cilium.io/', '--force-update')
+Invoke-Checked 'helm' @('repo', 'update', 'cilium')
+Invoke-Checked 'helm' @(
+    'upgrade', '--install', 'cilium', 'cilium/cilium',
+    '--version', '1.20.5',
+    '--kube-context', $Context,
+    '--namespace', 'kube-system',
+    '--set', 'operator.replicas=1',
+    '--set', 'kubeProxyReplacement=true',
+    '--set', "k8sServiceHost=${ClusterName}-control-plane",
+    '--set', 'k8sServicePort=6443',
+    '--set', 'ipam.mode=kubernetes',
+    '--wait', '--timeout', '10m'
+)
+Invoke-Checked 'kubectl' @('--context', $Context, 'wait', '--for=condition=Established', 'crd/ciliumnetworkpolicies.cilium.io', '--timeout=2m')
+Invoke-Checked 'kubectl' @('--context', $Context, '--namespace', 'kube-system', 'rollout', 'status', 'daemonset/cilium', '--timeout=5m')
 
 foreach ($image in $images) {
     Invoke-Checked 'kind' @('load', 'docker-image', $image.Name, '--name', $ClusterName)
@@ -141,6 +168,16 @@ foreach ($namespace in @($AppNamespace, $DataNamespace)) {
     if ($LASTEXITCODE -ne 0) {
         throw "Could not apply namespace $namespace."
     }
+    Invoke-Checked 'kubectl' @(
+        '--context', $Context, 'label', 'namespace', $namespace,
+        'pod-security.kubernetes.io/enforce=restricted',
+        'pod-security.kubernetes.io/enforce-version=latest',
+        'pod-security.kubernetes.io/audit=restricted',
+        'pod-security.kubernetes.io/audit-version=latest',
+        'pod-security.kubernetes.io/warn=restricted',
+        'pod-security.kubernetes.io/warn-version=latest',
+        '--overwrite'
+    )
 }
 
 $localAuthSecretKeys = @(
@@ -275,3 +312,4 @@ Invoke-Checked 'helm' ($helmBaseArguments + @('--set', 'backend.enabled=false', 
 Invoke-Checked 'helm' ($helmBaseArguments + @('--set', 'backend.enabled=true', '--set', 'migrations.enabled=false'))
 
 & (Join-Path $PSScriptRoot 'k8s-smoke.ps1') -Context $Context
+& (Join-Path $PSScriptRoot 'k8s-security-test.ps1') -Context $Context

@@ -28,11 +28,25 @@ spec:
         app.kubernetes.io/instance: {{ $root.Release.Name }}
         app.kubernetes.io/component: {{ $name }}
     spec:
-      terminationGracePeriodSeconds: 30
+      serviceAccountName: {{ include "chirypto.workloadName" (dict "root" $root "suffix" $name) }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ $workload.terminationGracePeriodSeconds | default 30 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: {{ $name }}
-          image: {{ printf "%s:%s" (index $root.Values.images $workload.image) $root.Values.image.tag | quote }}
+          image: {{ include "chirypto.image" (dict "root" $root "name" $workload.image) | quote }}
           imagePullPolicy: {{ $root.Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
           ports:
             - name: http
               containerPort: {{ $workload.httpPort }}
@@ -199,6 +213,23 @@ spec:
             failureThreshold: 6
           resources:
             {{- toYaml $workload.resources | nindent 12 }}
+{{- if and $workload.pdb.enabled (gt ($workload.replicas | int) ($workload.pdb.minAvailable | int)) }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "chirypto.workloadName" (dict "root" $root "suffix" $name) }}
+  namespace: {{ $root.Release.Namespace }}
+  labels:
+    {{- include "chirypto.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+spec:
+  minAvailable: {{ $workload.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ $root.Release.Name }}
+      app.kubernetes.io/component: {{ $name }}
+{{- end }}
 {{- if $workload.service.enabled }}
 ---
 apiVersion: v1
