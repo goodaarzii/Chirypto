@@ -32,7 +32,12 @@ jobs:
           cache-dependency-path: go.mod
 
       - name: Verify Go formatting
-        run: test -z "$(gofmt -l $(git ls-files '*.go'))"
+        run: |
+          unformatted="$(gofmt -l $(git ls-files '*.go'))"
+          if [[ -n "$unformatted" ]]; then
+            printf 'Go formatting check failed for:\n%s\n' "$unformatted" >&2
+            exit 1
+          fi
 
       - name: Vet Go packages
         run: go vet ./...
