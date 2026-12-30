@@ -26,7 +26,7 @@ Phase 19 needs a repeatable, auditable image release path. The repository alread
 - The workflow is not a cross-package transaction. A GHCR or runner failure during final tag promotion can leave some version tags published; the workflow emits no complete release-values artifact unless all promotions succeed. Operators must inspect the run and existing tags before any recovery attempt.
 - The workflow prevents tag reuse through its collision check, but repository owners must configure a `v*` Git tag ruleset and restrict package administration to prevent out-of-band tag deletion or replacement.
 - The ephemeral kind job verifies the released digest-pinned images and Helm rollback mechanics, but it does not provide a persistent hosted test environment or verify migration compatibility across different application versions. Production deployment and its required-reviewer environment remain deferred.
-- No long-lived signing key is stored; GitHub's short-lived OIDC-backed identity is used for signatures. A hosted tag-triggered release has not yet demonstrated that the repository's GHCR permissions, OIDC trust, signatures, and verification gate work end to end.
+- No long-lived signing key is stored; GitHub's short-lived OIDC-backed identity is used for signatures. The first hosted attempt (`v0.1.1`, commit `6c70803`) passed CI and built/scanned five images, but the migrator build failed because `go install` cannot cross-compile with `GOBIN` set. Promotion, signing, artifact publication, and hosted deployment were skipped; the fix uses `go build -o` and passed a local two-platform Buildx build. The immutable failed tag is not reused.
 
 ## Operator verification
 

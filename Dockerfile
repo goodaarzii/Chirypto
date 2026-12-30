@@ -75,8 +75,9 @@ RUN go mod init example.com/chirypto-migrator && \
         -require=golang.org/x/net@v0.65.0
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    GOBIN=/out GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} CGO_ENABLED=0 \
-    go install -mod=mod -trimpath github.com/pressly/goose/v3/cmd/goose
+    mkdir -p /out && \
+    GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} CGO_ENABLED=0 \
+    go build -mod=mod -trimpath -o /out/goose github.com/pressly/goose/v3/cmd/goose
 
 FROM go-builder AS nats-bootstrap-build
 ARG TARGETOS
